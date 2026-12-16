@@ -8,9 +8,27 @@ PROJECT_DIR="$(pwd)"
 source "${PROJECT_DIR}/scripts/ui-lib.sh"
 
 # --- 設定読み込み ---
-if [ -f "config.env" ]; then
-  set -a; source "config.env"; set +a
-fi
+normalize_config_env() {
+  local config_file="$1"
+  if [ -f "$config_file" ]; then
+    if grep -q $'\r' "$config_file" 2>/dev/null; then
+      perl -0pi -e 's/\r\n/\n/g; s/\r/\n/g' "$config_file" 2>/dev/null || sed -i 's/\r$//' "$config_file"
+    fi
+    set -a
+    source "$config_file"
+    set +a
+    return 0
+  fi
+
+  if [ -f "${PROJECT_DIR}/config.env.example" ]; then
+    cp "${PROJECT_DIR}/config.env.example" "$config_file"
+    chmod 600 "$config_file"
+    set -a
+    source "$config_file"
+    set +a
+  fi
+}
+normalize_config_env "${PROJECT_DIR}/config.env"
 
 PORT="${PORT:-3000}"
 
@@ -31,17 +49,43 @@ echo ""
 # 停止操作をしたら画面もまとめて閉じるようにし、見た目にも分かりやすくする。
 # ============================================================================
 close_kiosk_windows() {
-  # 1. 生徒側の貸出・返却キオスク画面（index.html を --app= で開いているプロセス）
-  #    pgrep -f は部分一致するため、board.html（拡張ディスプレイ用の別ウィンドウ）
-  #    を巻き込まないよう明示的に除外する。
-  local _kiosk_pids="" _p _cmdline
-  for _p in $(pgrep -f -- "app=http://localhost:${PORT}/" 2>/dev/null); do
-    _cmdline="$(tr '\0' ' ' < "/proc/${_p}/cmdline" 2>/dev/null)"
-    case "$_cmdline" in
-      *board.html*) continue ;;
-      *) _kiosk_pids="${_kiosk_pids} ${_p}" ;;
-    esac
-  done
+  # kiosk-autostart.sh はブラウザが終了するとクラッシュ復旧として再起動する。
+  # stop操作を意図した終了として supervisor に伝え、停止後の勝手な再表示を防ぐ。
+  mkdir -p "${PROJECT_DIR}/logs"
+  touch "${PROJECT_DIR}/logs/kiosk-exit-requested.flag"
+
+  # 1. 専用ウィンドウクラスで開いたキオスク／ボード（ボードから遷移した管理画面を含む）を閉じる。
+  #    アプリのウィンドウクラスに限定するため、他のブラウザーやターミナルには触れない。
+  local _window_id _desktop _window_class _window_title
+  local _wmctrl_available=0
+  if command -v wmctrl >/dev/null 2>&1; then
+    _wmctrl_available=1
+    while read -r _window_id _desktop _window_class _window_title; do
+      case "$_window_class" in
+        *DeviceLendingKiosk*|*DeviceLendingBoard*)
+          wmctrl -ic "$_window_id" 2>/dev/null || true
+          ;;
+      esac
+    done < <(wmctrl -lx 2>/dev/null || true)
+  fi
+
+  # 2. アプリの localhost URL で起動されたブラウザーだけを閉じる。
+  #    先頭URL一致で /admin.html や /board.html も対象にし、管理画面を残さない。
+  #    wmctrl がある環境では専用ウィンドウだけを閉じた後、同じブラウザー内の
+  #    個人用タブまで巻き込まないよう、URL によるプロセス終了は行わない。
+  local _kiosk_pids="" _p _cmdline _browser
+  if [ "$_wmctrl_available" -eq 0 ]; then
+    for _browser in chromium chromium-browser google-chrome google-chrome-stable firefox; do
+      for _p in $(pgrep -u "$(id -u)" -x -- "$_browser" 2>/dev/null || true); do
+        [ -n "$_p" ] || continue
+        [ -r "/proc/${_p}/cmdline" ] || continue
+        _cmdline="$(tr '\0' ' ' < "/proc/${_p}/cmdline" 2>/dev/null || true)"
+        if printf '%s' "$_cmdline" | grep -Eq -- "http://(localhost|127\\.0\\.0\\.1):${PORT}/"; then
+          _kiosk_pids="${_kiosk_pids} ${_p}"
+        fi
+      done
+    done
+  fi
   _kiosk_pids="${_kiosk_pids# }"
 
   if [ -n "$_kiosk_pids" ]; then
@@ -57,16 +101,10 @@ close_kiosk_windows() {
     success "キオスク画面を閉じました"
   fi
 
-  # 2. サブモニター（拡張ディスプレイ）に表示中のボード画面（board.html）の
-  #    ブラウザプロセスだけを閉じる。
-  #    board-watch.sh 監視デーモン自体はここでは止めない
-  #    （ログイン時自動起動の常駐プロセスであり、「サーバーを停止する」操作の
-  #    たびに監視まで止めてしまうと、次にサブモニターを挿し直しても自動検出が
-  #    働かなくなってしまうため）。サーバーが止まっている間はボード画面自体が
-  #    表示するデータを取得できないので、監視は動いたままでも実害はなく、
-  #    再度 start すれば自然にボード画面も復帰する。
+  # 3. サブモニターのボード専用プロファイルを閉じる。board-watch.sh は動作を続けるが、
+  #    サーバーが応答しない間は画面を起動しない。再度 start すれば自動復帰する。
   local _board_browser_pids
-  _board_browser_pids="$(pgrep -f -- "--user-data-dir=${HOME}/.config/device-lending-board-profile" 2>/dev/null || true)"
+  _board_browser_pids="$(pgrep -u "$(id -u)" -f -- "--user-data-dir=${HOME}/.config/device-lending-board-profile" 2>/dev/null || true)"
 
   if [ -n "$_board_browser_pids" ]; then
     info "サブモニター（拡張ディスプレイ）表示を閉じています..."
@@ -109,12 +147,37 @@ if command -v systemctl >/dev/null 2>&1 \
 fi
 
 # --- プロセス検索（systemd未使用の場合のフォールバック） ---
+# server.js の部分一致で別の Node プロセスを拾わないよう、実行コマンドを
+# 確認してから対象 PID を決める。
+match_server_pid() {
+  local pid="${1:-}"
+  [ -n "$pid" ] || return 1
+
+  local cmd=""
+  if [ -r "/proc/${pid}/cmdline" ]; then
+    cmd=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)
+  else
+    cmd=$(ps -o args= -p "$pid" 2>/dev/null || true)
+  fi
+  [ -n "$cmd" ] || return 1
+
+  echo "$cmd" | grep -Eq "(^|[[:space:]])node([[:space:]]+.*)?server\\.js([[:space:]]+.*)?--port[[:space:]]+${PORT}([[:space:]]|$)" || return 1
+  case "$cmd" in
+    *"${PROJECT_DIR}/server.js"*|*"server.js"*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 PIDS=""
 
 # 1. PIDファイルから確認
 if [ -f "$PID_FILE" ]; then
   _PID=$(cat "$PID_FILE" 2>/dev/null)
-  if [ -n "$_PID" ] && kill -0 "$_PID" 2>/dev/null; then
+  if [ -n "$_PID" ] && kill -0 "$_PID" 2>/dev/null && match_server_pid "$_PID"; then
     PIDS="$_PID"
   else
     rm -f "$PID_FILE"
@@ -123,7 +186,12 @@ fi
 
 # 2. プロセス検索でフォールバック
 if [ -z "$PIDS" ]; then
-  PIDS=$(pgrep -f "node .*server\.js.*--port $PORT" 2>/dev/null || true)
+  while IFS= read -r _PID; do
+    [ -n "$_PID" ] || continue
+    if match_server_pid "$_PID"; then
+      PIDS="${PIDS}${PIDS:+ }${_PID}"
+    fi
+  done < <(pgrep -f -- "node .*server\.js" 2>/dev/null || true)
 fi
 
 if [ -z "$PIDS" ]; then

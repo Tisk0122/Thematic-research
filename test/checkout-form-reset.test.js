@@ -27,7 +27,6 @@ test('clears all checkout inputs and resets related selection state', () => {
                 return [activeField];
             },
         },
-        resetDobPickerInput(id) { calls.push(['dob', id]); },
         resetGradeSelection() { calls.push(['grade']); },
         resetNameKeyboardMode() { calls.push(['keyboard']); },
     });
@@ -39,7 +38,7 @@ test('clears all checkout inputs and resets related selection state', () => {
     }
     assert.equal(elements.get('co-email-part').value, '');
     assert.deepEqual(activeField.removedClasses, ['is-active']);
-    assert.deepEqual(calls, [['dob', 'co-dob'], ['grade'], ['keyboard']]);
+    assert.deepEqual(calls, [['grade'], ['keyboard']]);
 });
 
 test('handles optional checkout fields that are not present', () => {

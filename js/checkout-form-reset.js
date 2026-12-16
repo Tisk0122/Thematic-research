@@ -8,7 +8,6 @@
 })(globalThis, function () {
   return function resetCheckoutForm({
     doc = document,
-    resetDobPickerInput,
     resetGradeSelection,
     resetNameKeyboardMode,
   } = {}) {
@@ -25,7 +24,6 @@
     doc.querySelectorAll('#row-co-name .name-input-field')
       .forEach(field => field.classList.remove('is-active'));
 
-    if (typeof resetDobPickerInput === 'function') resetDobPickerInput('co-dob');
     if (typeof resetGradeSelection === 'function') resetGradeSelection();
     if (typeof resetNameKeyboardMode === 'function') resetNameKeyboardMode();
   };

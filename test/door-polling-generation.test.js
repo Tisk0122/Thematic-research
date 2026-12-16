@@ -18,3 +18,15 @@ test('ui.js: 外部から停止された古い開始サイクルの poll/SSE は
   assert.equal((body.match(/if \(_isStale\(\)\) return/g) || []).length, 4);
   assert.match(src.slice(stop, stop + 200), /_doorPollGeneration\+\+;/);
 });
+
+test('ui.js: 扉閉鎖完了時のコールバックは非同期失敗でも未処理拒否にならない', () => {
+  assert.match(body, /Promise\.resolve\(\)\s*\.then\(\(\) => onClosed\(\)\)/);
+  assert.match(body, /console\.error\('\[DoorPoll\] close callback failed:', err\);/);
+});
+
+test('ui.js: 扉ページから離れた古い状態は判定を止め、閉鎖待ちを再開しない', () => {
+  assert.match(body, /const isDoorPage = activePage === 'page-checkout-door' \|\| activePage === 'page-return-door';/);
+  assert.doesNotMatch(body, /activePage === '(?:checkout|return)-door'/);
+  assert.match(body, /if \(!isDoorPage\) \{\s*closedStartTime = null;\s*hasOpened = false;\s*return false;\s*\}/s);
+  assert.match(body, /if \(!isDoorPage\) \{\s*if \(!_isStale\(\)\) \{\s*closedStartTime = null;\s*hasOpened = false;\s*_finish\(\);\s*\}\s*return;\s*\}/s);
+});

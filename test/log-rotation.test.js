@@ -23,7 +23,7 @@ const vm = require('node:vm');
 const SERVER = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
 const MAX_LOG_SIZE = 5 * 1024 * 1024;
 
-function buildPruneLog() {
+function buildPruneLog({ fileSystem = fsp, slog = () => { } } = {}) {
   const match = /^(?:async )?function\s+_pruneLogFile\s*\(/m.exec(SERVER);
   assert.ok(match, '_pruneLogFile が server.js に見つかりません');
   const lines = SERVER.slice(match.index).split('\n');
@@ -38,12 +38,12 @@ function buildPruneLog() {
 
   const context = {
     fs,
-    fsp,
+    fsp: fileSystem,
     path,
     MAX_LOG_SIZE,
     MAX_LOG_GENERATIONS: Number(genMatch[1]),
     // 実際の slog は LOG_FILE へ書きに行くため、ここでは黙らせる
-    slog: () => { }
+    slog
   };
   vm.runInNewContext(extracted.join('\n') + '\nglobalThis.pruneLogFile = _pruneLogFile;', context);
   return context;
@@ -149,4 +149,25 @@ test('半減方式(後半の行だけ残す)は廃止され、rename による�
     '現行ファイルを .1 へ rename する');
   assert.ok(SERVER.includes('for (let i = MAX_LOG_GENERATIONS - 1; i >= 1; i--)'),
     '世代を1つずつずらすループがある');
+});
+
+test('ログローテーション失敗をエラーログに記録する', async () => {
+  const logged = [];
+  const ctx = buildPruneLog({
+    fileSystem: {
+      ...fsp,
+      rename: async () => { throw new Error('disk full'); }
+    },
+    slog: (...args) => logged.push(args)
+  });
+  const { dir, file } = makeTempLog('ROTATION-FAILURE\n', MAX_LOG_SIZE);
+  try {
+    await ctx.pruneLogFile(file);
+    assert.ok(fs.existsSync(file), '失敗時も元のログファイルを保持する');
+    assert.equal(logged.length, 1);
+    assert.equal(logged[0][0], 'ERROR');
+    assert.match(logged[0][1], /audit\.jsonl.*disk full/);
+  } finally {
+    cleanup(dir);
+  }
 });

@@ -7,10 +7,31 @@ cd "$(dirname "$0")/.."
 PROJECT_DIR="$(pwd)"
 source "${PROJECT_DIR}/scripts/ui-lib.sh"
 
-if [ -f "config.env" ]; then
-  set -a
-  source "config.env"
-  set +a
+normalize_config_env() {
+  local config_file="$1"
+  if [ -f "$config_file" ]; then
+    if grep -q $'\r' "$config_file" 2>/dev/null; then
+      perl -0pi -e 's/\r\n/\n/g; s/\r/\n/g' "$config_file" 2>/dev/null || sed -i 's/\r$//' "$config_file"
+    fi
+    set -a
+    source "$config_file"
+    set +a
+    return 0
+  fi
+
+  if [ -f "${PROJECT_DIR}/config.env.example" ]; then
+    cp "${PROJECT_DIR}/config.env.example" "$config_file"
+    chmod 600 "$config_file"
+    set -a
+    source "$config_file"
+    set +a
+  fi
+}
+normalize_config_env "${PROJECT_DIR}/config.env"
+
+if ! node "${PROJECT_DIR}/scripts/startup-check.js"; then
+  echo "起動前チェックに失敗したため、サーバーは起動しません。" >&2
+  exit 1
 fi
 
 # systemd は StandardOutput=append: でファイルを開くが、ディレクトリは

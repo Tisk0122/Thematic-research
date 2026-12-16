@@ -12,6 +12,9 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS active_loans (
   id             TEXT PRIMARY KEY,
   name           TEXT NOT NULL,
+  grade          TEXT NOT NULL DEFAULT '',
+  class_name     TEXT NOT NULL DEFAULT '',
+  attendance_number TEXT NOT NULL DEFAULT '',
   email          TEXT NOT NULL DEFAULT '',
   device_id      TEXT NOT NULL,
   dob            TEXT NOT NULL DEFAULT '',       -- 'YYYY-MM-DD' 正規化済み
@@ -19,7 +22,8 @@ CREATE TABLE IF NOT EXISTS active_loans (
   session_id     TEXT NOT NULL DEFAULT '',
   return_verify_required INTEGER NOT NULL DEFAULT 0,
   unlock_authorized INTEGER NOT NULL DEFAULT 0,
-  return_verified_at TEXT NOT NULL DEFAULT ''
+  return_verified_at TEXT NOT NULL DEFAULT '',
+  overdue_processed_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_active_device ON active_loans(device_id);
 CREATE INDEX IF NOT EXISTS idx_active_email  ON active_loans(email);
@@ -28,6 +32,9 @@ CREATE INDEX IF NOT EXISTS idx_active_email  ON active_loans(email);
 CREATE TABLE IF NOT EXISTS history (
   id             TEXT PRIMARY KEY,
   name           TEXT NOT NULL,
+  grade          TEXT NOT NULL DEFAULT '',
+  class_name     TEXT NOT NULL DEFAULT '',
+  attendance_number TEXT NOT NULL DEFAULT '',
   email          TEXT NOT NULL DEFAULT '',
   device_id      TEXT NOT NULL,
   dob            TEXT NOT NULL DEFAULT '',
@@ -36,11 +43,14 @@ CREATE TABLE IF NOT EXISTS history (
   return_time    TEXT NOT NULL DEFAULT '',
   return_session_id TEXT NOT NULL DEFAULT '',
   return_verify_required INTEGER NOT NULL DEFAULT 0,
-  status         TEXT NOT NULL DEFAULT '貸出中'   -- 貸出中 / 返却済 / 延滞返却
+  status         TEXT NOT NULL DEFAULT '貸出中',  -- 貸出中 / 返却済 / 延滞返却
+  user_rating    INTEGER                         -- 返却時の利用評価（1:困った / 2:ふつう / 3:よかった）
 );
 CREATE INDEX IF NOT EXISTS idx_history_email ON history(email);
 -- 端末ごとの使用回数集計・最終返却時刻の取得（自動選定ロジック）を高速化する
 CREATE INDEX IF NOT EXISTS idx_history_device ON history(device_id);
+CREATE INDEX IF NOT EXISTS idx_history_checkout_time ON history(checkout_time);
+CREATE INDEX IF NOT EXISTS idx_history_return_time ON history(return_time);
 
 -- ブラックリスト
 CREATE TABLE IF NOT EXISTS blacklist (
@@ -76,6 +86,7 @@ CREATE TABLE IF NOT EXISTS failures (
   loan_id      TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_failures_device ON failures(device_id);
+CREATE INDEX IF NOT EXISTS idx_failures_reported_at ON failures(reported_at);
 
 -- 運用設定（1行のみ。GASの PropertiesService 相当）
 CREATE TABLE IF NOT EXISTS settings (
@@ -107,7 +118,10 @@ CREATE TABLE IF NOT EXISTS sync_state (
   last_error_at          TEXT,
   consecutive_failures   INTEGER NOT NULL DEFAULT 0,
   last_nonempty_count    INTEGER NOT NULL DEFAULT 0,
-  empty_sync_blocked     INTEGER NOT NULL DEFAULT 0
+  empty_sync_blocked     INTEGER NOT NULL DEFAULT 0,
+  -- 管理画面の「全履歴削除」の直後だけ、貸出記録シートを完全置換する
+  -- ための指示。同期に成功したら 0 に戻す。
+  pending_history_replace  INTEGER NOT NULL DEFAULT 0
 );
 
 -- 生徒本人宛メール（貸出確認・返却確認）の送信キュー。

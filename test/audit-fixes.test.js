@@ -3,9 +3,11 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
 const dbSrc = fs.readFileSync(path.join(__dirname, '..', 'local-db', 'db.js'), 'utf8');
+const startScriptSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'start.sh'), 'utf8');
 
 // Fix 1: allowDefaultPassword デッドコードの削除
 test('server: verifySession は allowDefaultPassword 引数を持たない（デッドコード除去）', () => {
@@ -19,6 +21,44 @@ test('server: /api/change-admin-password と /api/security-status の verifySess
   const calls = [...serverSrc.matchAll(/verifySession\([^)]*true[^)]*\)/g)];
   assert.strictEqual(calls.length, 0,
     `verifySession に true を渡している呼び出しが ${calls.length} 件残っています: ${calls.map(c => c[0]).join(', ')}`);
+});
+
+test('server: 初期パスワードのままではパスワード変更以外の管理APIを拒否する', () => {
+  const match = serverSrc.match(/function verifySession\(req, queryToken\) \{[\s\S]*?\n\}/);
+  assert.ok(match, 'verifySession が見つかりません');
+  const context = {
+    _adminSessions: new Map([['session-token', { expires: new Date(Date.now() + 60_000) }]]),
+    ADMIN_PASSWORD: '12345678',
+    _DEFAULT_ADMIN_PASSWORD: '735657',
+    ADMIN_PASSWORD_IS_INITIAL: true,
+    PORT: 3000,
+    URL,
+    SESSION_TTL: 30 * 60 * 1000
+  };
+  vm.createContext(context);
+  vm.runInContext(`${match[0]}; globalThis.verifySession = verifySession;`, context);
+  const request = (url) => ({
+    url,
+    headers: { authorization: `Bearer ${'session-token'}` }
+  });
+
+  assert.equal(context.verifySession(request('/api/security-status')), true);
+  assert.equal(context.verifySession(request('/api/change-admin-password')), true);
+  assert.equal(context.verifySession(request('/api/health-status')), false);
+  assert.equal(context.verifySession(request('/api/remote-settings')), false);
+
+  // 初期パスワードを変更すると通常の管理APIが許可される。
+  context.ADMIN_PASSWORD_IS_INITIAL = false;
+  assert.equal(context.verifySession(request('/api/health-status')), true);
+
+  // 旧既定値は設定漏れの判定にのみ使い、認証には使わない。
+  assert.match(serverSrc, /let ADMIN_PASSWORD_IS_INITIAL = !hasConfiguredAdminPassword\(\);/);
+  assert.doesNotMatch(serverSrc, /if \(ADMIN_PASSWORD === _DEFAULT_ADMIN_PASSWORD\)/);
+});
+
+test('start.sh は管理者パスワードを起動出力へ表示しない', () => {
+  assert.doesNotMatch(startScriptSrc, /管理者パスワード:\s*\$\{C_CYAN\}\$\{_EFFECTIVE_PW\}/);
+  assert.match(startScriptSrc, /管理者パスワードはセキュリティ上表示しません/);
 });
 
 // Fix 2: active_loans.device_id UNIQUE インデックスのマイグレーション

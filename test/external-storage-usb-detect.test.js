@@ -10,15 +10,36 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'external-storage.js')
 
 // lsblk の実出力に近い形: USBディスク(sda, tran=usb)と、
 // その1つ目のパーティション(sda1, tranは空)が /mnt/ext/usb にマウントされている。
-function lsblkOut(noTranOnPartition = true) {
+function lsblkOut(noTranOnPartition = true, mountpoint = '/mnt/ext/usb') {
   return JSON.stringify({
     blockdevices: [{
       name: 'sda',
       tran: 'usb',
+      fstype: null,
       mountpoints: [null],
       children: [{
         name: 'sda1',
         tran: noTranOnPartition ? '' : 'usb',
+        fstype: 'vfat',
+        mountpoints: mountpoint ? [mountpoint] : []
+      }]
+    }]
+  });
+}
+
+function lsblkOutRemovableParentOnly() {
+  return JSON.stringify({
+    blockdevices: [{
+      name: 'sda',
+      tran: '',
+      rm: true,
+      fstype: null,
+      mountpoints: [null],
+      children: [{
+        name: 'sda1',
+        tran: '',
+        rm: false,
+        fstype: 'vfat',
         mountpoints: ['/mnt/ext/usb']
       }]
     }]
@@ -57,7 +78,13 @@ function loadStorageModule(opts) {
         }
         return Promise.resolve({ isDirectory: () => true, dev: dirDev(dir) });
       },
-      writeFile(p, data) { writes.push(p); return Promise.resolve(); },
+      writeFile(p, data) {
+        writes.push(p);
+        if (p.endsWith('.device-lending-storage')) {
+          markedRoots.add(p.slice(0, -'.device-lending-storage'.length).replace(/\/+$/, ''));
+        }
+        return Promise.resolve();
+      },
       unlink() { return Promise.resolve(); }
     },
     readdirSync(dir) { return (dir === '/media' || dir === '/run/media') ? [] : []; },
@@ -82,9 +109,21 @@ function loadStorageModule(opts) {
     })
   };
 
+  let lsblkCalls = 0;
   const childProcess = {
-    execFile: (_file, _args, _opts, callback) =>
-      callback(null, { stdout: opts.lsblkOut === undefined ? lsblkOut() : opts.lsblkOut, stderr: '' }),
+    execFile: (file, args, _opts, callback) => {
+      if (file === 'udisksctl') {
+        mountedMps.add('/mnt/ext/usb');
+        callback(null, { stdout: 'Mounted /dev/sda1 at /mnt/ext/usb.\n', stderr: '' });
+        return;
+      }
+      assert.ok(args[1].includes('FSTYPE'), '自動マウントと自動採用に必要なファイルシステム情報を取得する');
+      const sequence = opts.lsblkSequence;
+      const stdout = sequence
+        ? sequence[Math.min(lsblkCalls++, sequence.length - 1)]
+        : (opts.lsblkOut === undefined ? lsblkOut() : opts.lsblkOut);
+      callback(null, { stdout, stderr: '' });
+    },
     execFileSync: () => ''
   };
 
@@ -133,6 +172,45 @@ test('lsblk: マーカーが無いUSBマウントは採用せず、検出しな�
     root: null,
     source: null
   });
+});
+
+test('lsblk: autoAdopt有効時はマーカーのないUSBを自動採用する', async () => {
+  const { storage, writesRef } = loadStorageModule({ markedRoots: [] });
+  const result = await storage.detect({ autoAdopt: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    found: true,
+    root: '/mnt/ext/usb',
+    source: 'lsblk'
+  });
+  assert.ok(writesRef.includes('/mnt/ext/usb/.device-lending-storage'));
+});
+
+test('lsblk: 親ディスクのRMフラグを継承してパーティションを自動採用する', async () => {
+  const { storage, writesRef } = loadStorageModule({
+    markedRoots: [],
+    lsblkOut: lsblkOutRemovableParentOnly()
+  });
+  const result = await storage.detect({ autoAdopt: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    found: true,
+    root: '/mnt/ext/usb',
+    source: 'lsblk'
+  });
+  assert.ok(writesRef.includes('/mnt/ext/usb/.device-lending-storage'));
+});
+
+test('初回挿入: 未マウントUSBを自動マウントし、初回から保存先として採用する', async () => {
+  const { storage, writesRef } = loadStorageModule({
+    markedRoots: [],
+    lsblkSequence: [lsblkOut(true, null)]
+  });
+  const result = await storage.detect({ autoAdopt: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    found: true,
+    root: '/mnt/ext/usb',
+    source: 'lsblk'
+  });
+  assert.ok(writesRef.includes('/mnt/ext/usb/.device-lending-storage'));
 });
 
 test('inspectDetection: マーカー欠落の候補を理由付きで報告する', async () => {

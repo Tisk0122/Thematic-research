@@ -28,28 +28,28 @@ vm.runInNewContext([
     'globalThis.isKioskReturnVerificationRequired = isReturnVerificationRequiredForLoan;',
 ].join('\n\n'), context);
 
-test('返却認証が貸出時にオフだった貸出は、後から設定をオンにしても生年月日を求めない', () => {
+test('返却認証が貸出時にオフだった貸出は、後から設定をオンにしても認証を求めない', () => {
     assert.equal(context.isReturnVerificationRequired(
         { return_verify_required: 0 },
         { returnVerify: true }
     ), false);
 });
 
-test('貸出時に認証が必要でも現在の設定がオフなら生年月日を求めない', () => {
+test('貸出時に認証が必要でも現在の設定がオフなら認証を求めない', () => {
     assert.equal(context.isReturnVerificationRequired(
         { return_verify_required: 1 },
         { returnVerify: false }
     ), false);
 });
 
-test('貸出時と現在の両方で認証が有効なら生年月日を照合する', () => {
+test('貸出時と現在の両方で認証が有効なら入力照合を求める', () => {
     assert.equal(context.isReturnVerificationRequired(
         { return_verify_required: 1 },
         { returnVerify: true }
     ), true);
 });
 
-test('キオスクは貸出時と現在の設定が両方有効な場合だけ生年月日入力を表示する', () => {
+test('キオスクは貸出時と現在の設定が両方有効な場合だけ本人確認を表示する', () => {
     context._sysSettings.returnVerify = true;
     assert.equal(context.isKioskReturnVerificationRequired({ returnVerifyRequired: true }), true);
     assert.equal(context.isKioskReturnVerificationRequired({ returnVerifyRequired: false }), false);

@@ -1,0 +1,182 @@
+    /* ============================================================
+       案A 共通ユーティリティ（貸出確認・返却確認で共用）
+       ============================================================ */
+
+    /* アバター＋名前の横並び行 */
+    .confirm-name-row--a {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 10px;
+    }
+
+    /* 「選び直す／戻る」ゴーストリンクボタン */
+    .confirm-reselect-btn--a {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: none;
+      border: none;
+      color: var(--gray-600, #64748b);
+      font-size: 13px;
+      font-family: inherit;
+      cursor: pointer;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      padding: 4px 0;
+      font-weight: 500;
+      align-self: flex-start;
+    }
+    .confirm-reselect-btn--a:hover {
+      color: var(--gray-800, #334155);
+    }
+
+    /* 左パネルのサブテキスト */
+    .confirm-info-note--a {
+      font-size: 14px;
+      color: var(--gray-600, #475569);
+      line-height: 1.7;
+      padding: 0 2px;
+    }
+    .confirm-info-note--a strong {
+      color: var(--gray-900, #0f172a);
+    }
+
+    /* ── ① 返却本人確認（#page-return-confirm）：右パネル完結型 ── */
+
+    .return-confirm-layout--a {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, .83fr) minmax(0, 1.17fr);
+      gap: 0;
+      min-height: 0;
+    }
+    .return-confirm-left--a {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 18px;
+      padding-right: 32px;
+    }
+    .confirm-box--a {
+      background: white;
+      border: 1.5px solid var(--border, #e2e8f0);
+      border-radius: 18px;
+      padding: 22px 26px;
+      text-align: left;
+      box-shadow: 0 4px 16px rgba(0,0,0,.07);
+    }
+    .confirm-avatar--a {
+      width: 52px; height: 52px;
+      border-radius: 50%;
+      background: #eff6ff; color: #1d4ed8;
+      display: flex; align-items: center; justify-content: center;
+      flex-shrink: 0;
+    }
+    .confirm-name--a {
+      font-size: clamp(24px, 2.4vw, 36px);
+      font-weight: 800; letter-spacing: -0.02em;
+      line-height: 1.1; color: var(--gray-900, #0f172a);
+    }
+    .confirm-meta--a {
+      font-size: 13px; color: var(--gray-600, #64748b);
+      line-height: 1.6; margin-bottom: 6px;
+    }
+    .confirm-device-tag--a { font-size: 13px; }
+
+    /* 右パネル：操作エリア */
+    .return-confirm-right--a {
+      background: #f8fafc;
+      border-left: 2px solid #e2e8f0;
+      display: flex; flex-direction: column;
+      padding: 24px 28px; gap: 10px; justify-content: center;
+    }
+    .dob-right-label--a {
+      font-size: 15px; font-weight: 700; color: var(--gray-700, #334155);
+    }
+    /* 入力欄（返却） */
+    .dob-main-input--a {
+      height: 64px !important; font-size: 32px !important;
+      font-weight: 700 !important; letter-spacing: 0.12em !important;
+      border-color: #bfdbfe !important; border-width: 2px !important;
+      color: #1d4ed8 !important;
+    }
+    .dob-main-input--a::placeholder {
+      color: #bfdbfe !important; font-weight: 400 !important;
+    }
+    /* 右パネル内の dob-keypad-heading は非表示 */
+    .return-confirm-right--a .dob-keypad-heading { display: none; }
+
+    /* ── ② 貸出本人確認（#page-checkout-confirm）：2カラム確認画面 ── */
+
+    .checkout-confirm-layout--a {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 0;
+      min-height: 0;
+    }
+    .checkout-confirm-left--a {
+      display: flex; flex-direction: column;
+      justify-content: center; gap: 18px; padding: 24px 32px 24px 0;
+    }
+    .confirm-box--co-a {
+      text-align: left; padding: 28px 30px; border-radius: 18px;
+    }
+    .confirm-avatar--co-a {
+      width: 52px; height: 52px; border-radius: 50%;
+      background: #eff6ff; color: #1d4ed8;
+      display: flex; align-items: center; justify-content: center;
+      flex-shrink: 0; margin: 0;
+    }
+    .confirm-name--co-a {
+      font-size: clamp(24px, 2.4vw, 36px);
+      font-weight: 800; letter-spacing: -0.02em;
+      line-height: 1.1; color: var(--gray-900, #0f172a); margin-bottom: 0;
+    }
+    .confirm-meta--co-a {
+      font-size: 15px; color: var(--gray-600, #64748b);
+      line-height: 1.8; margin-bottom: 0; margin-top: 14px;
+    }
+    /* 右パネル */
+    .checkout-confirm-right--a {
+      background: #f8fafc; border-left: 2px solid #e2e8f0;
+      display: flex; flex-direction: column;
+      padding: 24px 32px; gap: 16px; justify-content: center;
+    }
+    .confirm-question--co-a {
+      font-size: 20px; font-weight: 700;
+      color: var(--gray-800, #1e293b); line-height: 1.5; margin-bottom: 4px;
+    }
+
+
+    .dob-entry-panel--guide {
+      display: flex; flex-direction: column;
+      justify-content: center; gap: 12px;
+    }
+    .dob-guide-title--a {
+      font-size: 17px; font-weight: 700;
+      color: var(--gray-800, #1e293b); line-height: 1.4;
+    }
+    .dob-guide-note--a {
+      font-size: 14px; color: var(--gray-600, #475569); line-height: 1.7;
+    }
+    /* 右パネル（dob-entry-layout--a 内の dob-keypad-panel） */
+    .dob-entry-layout--a .dob-keypad-panel {
+      background: #f8fafc !important;
+      border-left: 2px solid #e2e8f0 !important;
+      display: flex; flex-direction: column;
+      gap: 10px; justify-content: center;
+      padding-left: 28px !important;
+    }
+    /* 入力欄（貸出dob） */
+    .dob-entry-layout--a .dob-main-input--a {
+      height: 64px !important; font-size: 32px !important;
+      font-weight: 700 !important; letter-spacing: 0.12em !important;
+      border-color: #bfdbfe !important; border-width: 2px !important;
+      color: #1d4ed8 !important;
+    }
+    .dob-entry-layout--a .dob-main-input--a::placeholder {
+      color: #bfdbfe !important; font-weight: 400 !important;
+    }
+    .dob-entry-layout--a .dob-keypad-heading { display: none; }

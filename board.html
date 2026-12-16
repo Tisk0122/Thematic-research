@@ -27,26 +27,12 @@
     <div class="board-boot-text">貸出状況ボードを起動しています…</div>
   </div>
 
-  <!-- 運用設定でボード表示自体がオフの場合に表示 -->
-  <div class="board-disabled" id="board-disabled" style="display:none;">
-    <div class="board-disabled-mark">
-      <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-        stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="10" />
-        <line x1="4.9" y1="4.9" x2="19.1" y2="19.1" />
-      </svg>
-    </div>
-    <div class="board-disabled-title">サブモニター表示はオフになっています</div>
-    <div class="board-disabled-desc">管理画面「運用設定」→「サブモニター表示」から有効にできます。</div>
-  </div>
-
-  <!-- 接続が切れた時に画面全体を覆わず、控えめに知らせる帯 -->
-  <div class="board-offline-banner" id="board-offline-banner" role="status">
-    <span class="board-offline-dot"></span>
-    <span>サーバーへの接続を再試行しています…（最終取得: <span id="board-offline-since">-</span>）</span>
-  </div>
-
   <div class="board-shell" id="board-shell" style="display:none;">
+
+    <div class="board-slide-progress" id="board-slide-progress" role="progressbar"
+      aria-label="次の画面まで" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
+      <span class="board-slide-progress-fill" id="board-slide-progress-fill"></span>
+    </div>
 
     <!-- ============ 共通ヘッダー ============ -->
     <header class="board-header">
@@ -60,6 +46,7 @@
           </svg>
         </span>
         <span class="board-brand-text">端末貸出状況ボード</span>
+        <span class="board-test-mode" id="board-test-mode" hidden>テストモード：一時データ表示中</span>
       </div>
 
       <div class="board-header-spacer"></div>
@@ -69,15 +56,60 @@
           <span class="board-chip-dot"></span><span class="board-chip-label">施錠装置</span>
         </span>
         <span class="board-chip" id="chip-sync">
-          <span class="board-chip-dot"></span><span class="board-chip-label">スプレッドシート同期</span>
+          <span class="board-chip-dot"></span>
+          <span class="board-sync-copy">
+            <span class="board-chip-label">スプレッドシート同期</span>
+            <span class="board-sync-state" id="chip-sync-state">確認中</span>
+            <strong class="board-sync-countdown" id="chip-sync-countdown">確認中…</strong>
+            <small class="board-sync-last" id="chip-sync-last">最終成功 --:--</small>
+          </span>
         </span>
       </div>
 
       <div class="board-clock">
-        <div class="board-clock-time" id="board-clock-time">--:--</div>
+        <div class="board-clock-time" id="board-clock-time">--:--:--</div>
         <div class="board-clock-date" id="board-clock-date">----年--月--日（-）</div>
       </div>
+
+      <a class="board-admin-link" href="admin.html">
+        <span>管理画面</span>
+      </a>
     </header>
+
+    <!-- 貸出休止・メンテナンスなど、管理者が設定した運用状態を最優先で表示 -->
+    <div class="board-mode-notices" id="board-mode-notices" hidden>
+      <div class="board-mode-notice is-maintenance" id="board-mode-maintenance" role="status" hidden>
+        <span class="board-mode-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+          </svg>
+        </span>
+        <span class="board-mode-copy">
+          <span class="board-mode-label">メンテナンスモード</span>
+          <span class="board-mode-detail">システム保守点検中です。貸出・返却はできません。</span>
+        </span>
+      </div>
+      <div class="board-mode-notice is-suspended" id="board-mode-suspended" role="status" hidden>
+        <span class="board-mode-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="4" width="4" height="16" rx="1" />
+            <rect x="14" y="4" width="4" height="16" rx="1" />
+          </svg>
+        </span>
+        <span class="board-mode-copy">
+          <span class="board-mode-label">貸出休止中</span>
+          <span class="board-mode-detail">新規の貸出を一時停止しています。返却は可能です。</span>
+        </span>
+        <span class="board-mode-until" id="board-mode-suspended-until"></span>
+      </div>
+    </div>
+
+    <div class="board-offline-banner" id="board-offline-banner" role="status">
+      <span class="board-offline-dot"></span>
+      <span>サーバーへの接続を再試行しています…（最終取得: <span id="board-offline-since">-</span>）</span>
+    </div>
 
     <!-- ============ スライド本体 ============ -->
     <main class="board-slides" id="board-slides">
@@ -101,6 +133,7 @@
           <div class="board-tile board-tile-danger" id="tile-broken-card">
             <div class="board-tile-value" id="tile-broken">-</div>
             <div class="board-tile-label">故障中</div>
+            <div class="board-tile-detail" id="tile-broken-devices" hidden></div>
           </div>
         </div>
         <div class="board-overview-foot">
@@ -120,7 +153,7 @@
         <div class="board-empty" id="devices-empty" style="display:none;">端末ごとの状態を取得できません</div>
       </section>
 
-      <!-- スライド3: 貸出中一覧 -->
+      <!-- スライド3: 貸出中一覧（氏名・学年・学級・出席番号を表示。メールアドレスは表示しない） -->
       <section class="board-slide" data-slide="loans">
         <h1 class="board-slide-title">貸出中の端末 <span class="board-slide-title-sub" id="loans-count-sub"></span></h1>
         <div class="board-loans-grid" id="loans-grid">
@@ -138,37 +171,83 @@
         </div>
       </section>
 
-      <!-- スライド4: 故障端末（データがある時のみ表示） -->
-      <section class="board-slide" data-slide="failures">
-        <h1 class="board-slide-title">故障端末 <span class="board-slide-title-sub" id="failures-count-sub"></span></h1>
-        <div class="board-loans-grid" id="failures-grid"></div>
+      <!-- スライド4: 本日の貸出・返却記録 -->
+      <section class="board-slide" data-slide="today-activity">
+        <h1 class="board-slide-title">本日の貸出・返却 <span class="board-slide-title-sub" id="today-activity-count"></span></h1>
+        <div class="board-activity-grid" id="today-activity-grid"></div>
+        <div class="board-empty" id="today-activity-empty" style="display:none;">本日の貸出・返却記録はありません</div>
       </section>
 
-      <!-- スライド5: 貸出制限（件数のみ表示。氏名等の個人情報はサブモニターに出さない） -->
+      <!-- スライド5: 故障端末（データがある時のみ表示） -->
+      <section class="board-slide" data-slide="failures">
+        <h1 class="board-slide-title">故障端末 <span class="board-slide-title-sub" id="failures-count-sub"></span></h1>
+        <p class="board-slide-hint">原因・対応状況は管理画面で確認できます</p>
+        <div class="board-loans-grid" id="failures-grid"></div>
+        <div class="board-empty" id="failures-empty" style="display:none;">現在、故障中の端末はありません</div>
+      </section>
+
+      <!-- スライド6: 貸出制限中の利用者（管理画面の設定が有効な場合のみ表示） -->
       <section class="board-slide" data-slide="blacklist">
-        <h1 class="board-slide-title">貸出制限中</h1>
-        <div class="board-tiles" style="justify-content:center;">
-          <div class="board-tile board-tile-danger" style="max-width:280px;">
-            <div class="board-tile-value" id="blacklist-count-display">-</div>
-            <div class="board-tile-label">貸出制限中の利用者数</div>
+        <h1 class="board-slide-title">貸出制限中 <span class="board-slide-title-sub" id="blacklist-count-sub"></span></h1>
+        <p class="board-slide-hint">対象者を確認し、詳細は管理画面で対応してください</p>
+        <div class="board-blacklist-grid" id="blacklist-grid"></div>
+        <div class="board-empty" id="blacklist-empty" style="display:none;"></div>
+      </section>
+
+      <!-- スライド7: 過去7日間の貸出実績 -->
+      <section class="board-slide" data-slide="analytics">
+        <h1 class="board-slide-title">貸出実績 <span class="board-slide-title-sub">過去7日間</span></h1>
+        <div class="board-analytics-status" id="analytics-status" role="status" aria-live="polite">貸出実績を読み込んでいます…</div>
+        <section class="board-analytics-section" aria-labelledby="analytics-lending-title">
+          <h2 class="board-analytics-section-title" id="analytics-lending-title">貸出の状況</h2>
+          <div class="board-analytics-metrics">
+            <div class="board-analytics-card">
+              <div class="board-analytics-value" id="analytics-lending-loans">-</div>
+              <div class="board-analytics-label">貸出件数</div>
+            </div>
+            <div class="board-analytics-card">
+              <div class="board-analytics-value" id="analytics-lending-returns">-</div>
+              <div class="board-analytics-label">返却件数</div>
+            </div>
+            <div class="board-analytics-card board-analytics-card-warn">
+              <div class="board-analytics-value" id="analytics-lending-overdue-returns">-</div>
+              <div class="board-analytics-label">延滞返却</div>
+            </div>
+            <div class="board-analytics-card">
+              <div class="board-analytics-value" id="analytics-lending-overdue-rate">-</div>
+              <div class="board-analytics-label">返却件数に対する延滞率</div>
+            </div>
           </div>
-        </div>
-        <div class="board-empty" id="blacklist-empty" style="display:none;">
-          <div>現在、貸出制限中の利用者はいません</div>
-        </div>
-        <!-- 氏名・メールアドレス等の個人情報はサブモニターに表示しない。
-             詳細は管理画面「ブラックリスト」タブで確認してください。 -->
+          <p class="board-analytics-note">返却件数には、期間前に貸し出した端末の返却も含みます。</p>
+        </section>
+        <div class="board-analytics-updated" id="analytics-updated"></div>
       </section>
 
     </main>
 
     <!-- ============ フッター: スライド進行インジケータ ============ -->
     <footer class="board-footer">
-      <div class="board-dots" id="board-dots"></div>
+      <nav class="board-navigation" aria-label="ボード画面の切り替え">
+        <button class="board-nav-button" id="board-prev-slide" type="button" aria-label="前の画面へ">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="m15 18-6-6 6-6" />
+          </svg>
+          <span>前の画面</span>
+        </button>
+        <span class="board-slide-position" id="board-slide-position" aria-live="polite">-- / --</span>
+        <div class="board-dots" id="board-dots" aria-hidden="true"></div>
+        <button class="board-nav-button" id="board-next-slide" type="button" aria-label="次の画面へ">
+          <span>次の画面</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="m9 18 6-6-6-6" />
+          </svg>
+        </button>
+      </nav>
       <div class="board-updated">最終更新 <span id="board-updated-at">-</span></div>
     </footer>
   </div>
 
+  <script src="js/fullscreen.js"></script>
   <script src="js/board.js"></script>
 </body>
 

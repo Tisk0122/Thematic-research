@@ -29,6 +29,17 @@ const SHEET_ACTIVE    = '貸出中';
 const SHEET_BLACKLIST = 'ブラックリスト';
 const SHEET_USERS     = 'ユーザー管理';
 const SHEET_FAILURES  = '故障一覧';
+// 生徒本人宛の貸出・返却確認メールの送信結果を、1通ごとに1行で残す
+// (送信できたら「本物」、送信できなかったら「本物ではない」と判定する)。
+const SHEET_EMAIL_VERIFY = 'メールアドレス検証';
+// 最後にスプレッドシート同期が成功/失敗した日時を、先生がシート上で
+// 確認できるようにするための専用シート。同期処理そのものの成否には
+// 影響させない（書き込み失敗は警告ログのみ）。
+const SHEET_SYNC_STATUS = '同期状態';
+const SYNC_STATUS_LAST_SUCCESS_KEY = 'SYNC_STATUS_LAST_SUCCESS';
+const SYNC_STATUS_LAST_ATTEMPT_KEY = 'SYNC_STATUS_LAST_ATTEMPT';
+const SYNC_STATUS_LAST_RESULT_KEY = 'SYNC_STATUS_LAST_RESULT';
+const SYNC_STATUS_LAST_ERROR_KEY = 'SYNC_STATUS_LAST_ERROR';
 
 const ALL_DEVICES = [
   'CB-01','CB-02','CB-03','CB-04','CB-05',
@@ -214,6 +225,7 @@ function _authorizeRequest(action, params) {
 }
 
 const DEFAULT_SETTINGS = {
+  classOptions: ['A', 'B', 'C', 'D', 'E', 'F'],
   emailPatterns: [
     { label: '1年生', template: '2026_6043_{{input}}@g.miyazaki-c.ed.jp', length: 4, inputType: 'digits' },
     { label: '2年生', template: '6043_2025_{{input}}@g.miyazaki-c.ed.jp', length: 4, inputType: 'digits' },
@@ -221,28 +233,30 @@ const DEFAULT_SETTINGS = {
   ],
   checkoutFields: 'all',
   returnVerify: true,
+  returnVerifyMethod: 'dob',
   idleTimeoutEnabled: true,
-  blThreshold: 3,
+  idleTimeoutMinutes: 2,
+  blThreshold: 1,
   blDuration: 1,
   blReoffense: 'double',
   maintenanceMode: false,
   lendingSuspended: false,
   lendingSuspendedUntil: '',
+  overdueGlobalSuspensionEnabled: true,
+  overdueGlobalSuspensionDays: 7,
+  overdueLendingSuspendedUntil: '',
   enableDebugLogs: false,
-  returnDeadlineHour: 16,
+  returnDeadlineHour: 17,
   returnDeadlineMinute: 0,
   gracePeriodMinutes: 0,
-  recordingRetentionDays: 30,
+  recordingRetentionDays: 21,
   // 返却時のログアウト確認をカメラで自動で行うかどうか。
   // ChromeOSの更新でログアウト画面の見た目が変わると機械学習による自動認識が
   // できなくなるため、管理者がオフにして手動確認方式へ切り替えられる。既定はオン。
   logoutCameraCheckEnabled: true,
 
-  // --- 即時アラート（故障報告・ブラックリスト登録・延滞発生のたびにGmailで通知） ---
-  // 既定で無効。管理者が設定画面で明示的にONにするまでメールは送信されない。
-  // ONにした場合、宛先(notifyEmailAddress)を未設定のままにしておくと、
-  // このGASプロジェクトのオーナー(デプロイした先生のGoogleアカウント)へ
-  // 自動的に届く。個別に宛先を設定したい場合のみ入力すればよい。
+  // --- 即時アラート（故障報告・ブラックリスト登録・延滞発生のたびにメール通知） ---
+  // 宛先を明示し、管理者が有効にした場合のみ送信する。
   notifyEmailEnabled: false,
   notifyEmailAddress: '',
   notifyOnOverdue: true,
@@ -250,22 +264,22 @@ const DEFAULT_SETTINGS = {
   notifyOnBlacklist: true,
 
   // --- 先生向け定期レポート（管理者が指定した時刻に、現在の返却状況や故障台数などをまとめて送信） ---
-  // 既定で無効。即時アラートと同様、宛先未設定時はGASオーナーへ自動フォールバックする。
+  // 宛先を明示し、管理者が有効にした場合のみ送信する。
   teacherReportEnabled: false,
   teacherReportAddress: '',
-  teacherReportTimes: ['08:30', '16:30'],
+  teacherReportTimes: ['07:30', '17:00'],
 
   // --- 生徒本人宛の貸出・返却確認メール ---
   // 先生向けの通知とは別系統。宛先は生徒自身が入力/選択したメールアドレスのみで、
   // GASオーナーへのフォールバックは行わない(本人のアドレスが無ければ送らない)。
-  // こちらも既定は無効。
-  notifyUserOnCheckout: false,
+  // 貸出完了メールは既定で有効、返却完了メールは既定で無効。
+  notifyUserOnCheckout: true,
   notifyUserOnReturn: false
 };
 
 const COLOR = {
-  headerHistory: '#1d4ed8',  // 濃い青（貸出記録シート）
-  headerActive:  '#15803d',  // 濃い緑（貸出中シート）
+  headerHistory: '#1e3a8a',  // 全シート共通のネイビー
+  headerActive:  '#1e3a8a',
   headerText:    '#ffffff',  // 白文字
 
   rowEven:       '#f8fafc',  // ほぼ white
@@ -273,8 +287,10 @@ const COLOR = {
 
   statusLoan:    '#dbeafe',  // 薄青（貸出中）
   statusReturn:  '#dcfce7',  // 薄緑（返却済）
+  statusLate:    '#fee2e2',  // 薄赤（延滞返却）
   statusLoanText:   '#1e40af',
   statusReturnText: '#14532d',
+  statusLateText:   '#991b1b',
 
   deviceBg:      '#eff6ff',
   deviceText:    '#1d4ed8',
@@ -290,13 +306,18 @@ function createJsonResponse(data) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
+function createJsonpResponse(callback, data) {
+  return ContentService
+    .createTextOutput(callback + '(' + JSON.stringify(data) + ');')
+    .setMimeType(ContentService.MimeType.JAVASCRIPT);
+}
+
 function doPost(e) {
   let result;
   try {
     let action, params;
     const ct = (e.postData && e.postData.type) ? e.postData.type : '';
-    // text/plain は、USBで持ち運ぶ単体HTML(remote-settings.html)がブラウザの事前確認(CORSプリフライト)を
-    // 避けるために使う形式。本文はJSON。
+    // 旧版のUSB用HTMLが送るtext/plain形式も引き続き受け付ける。本文はJSON。
     if (ct.indexOf('application/json') !== -1 || ct.indexOf('text/plain') !== -1) {
       const body = JSON.parse(e.postData.contents);
       action = body.action || e.parameter.action;
@@ -311,7 +332,7 @@ function doPost(e) {
       }
     }
     // 依頼画面(USB用HTML)からの操作は、同期トークンではなく「操作キー」で認証する
-    // (各関数の先頭で検証。GETでは受け付けない)。
+    // (各関数の先頭で検証)。
     if (RS_OPERATOR_ACTIONS.indexOf(action) >= 0) {
       result = dispatch(action, params);
     } else {
@@ -324,6 +345,36 @@ function doPost(e) {
 }
 
 function doGet(e) {
+  const callback = e.parameter.callback;
+
+  if (callback !== undefined) {
+    if (!/^[A-Za-z_$][0-9A-Za-z_$]{0,63}$/.test(callback)) {
+      return createJsonResponse({ success: false, message: 'JSONP callback の形式が不正です。' });
+    }
+
+    let result;
+    try {
+      const params = JSON.parse(e.parameter.body || '');
+      if (!params || typeof params !== 'object' || Array.isArray(params) || typeof params.action !== 'string') {
+        throw new Error('リクエスト形式が不正です');
+      }
+      const action = params.action;
+      if (RS_OPERATOR_ACTIONS.indexOf(action) >= 0) {
+        result = dispatch(action, params);
+      } else if (action === 'issueRemoteOperatorKey' ||
+          action === 'listRemoteOperatorKeys' ||
+          action === 'revokeRemoteOperatorKey' ||
+          action === 'revokeAllRemoteOperatorKeys') {
+        result = _authorizeRequest(action, params) || dispatch(action, params);
+      } else {
+        result = { success: false, message: 'JSONP では許可されていないアクションです。' };
+      }
+    } catch (err) {
+      result = { success: false, message: 'サーバーエラー: ' + err.message };
+    }
+    return createJsonpResponse(callback, result);
+  }
+
   const action = e.parameter.action;
 
   if (!action) {
@@ -333,7 +384,12 @@ function doGet(e) {
     });
   }
   if (action === 'issueRemoteOperatorKey') {
-    return createJsonResponse({ success: false, message: 'キー発行はPOSTでのみ受け付けます。' });
+    return createJsonResponse({ success: false, message: 'キー発行にはPOSTまたは認証付きJSONPを使用してください。' });
+  }
+  if (action === 'listRemoteOperatorKeys' ||
+      action === 'revokeRemoteOperatorKey' ||
+      action === 'revokeAllRemoteOperatorKeys') {
+    return createJsonResponse({ success: false, message: 'この操作にはPOSTまたは認証付きJSONPを使用してください。' });
   }
 
   let result;
@@ -362,6 +418,7 @@ function dispatch(action, params) {
     case 'editHistoryEntry':   return editHistoryEntry(params);
     case 'deleteHistoryEntry': return deleteHistoryEntry(params);
     case 'getUsers':           return getUsers(params);
+    case 'getEmailVerifications': return getEmailVerifications(params);
     case 'updateUser':         return updateUser(params);
     case 'deleteUser':         return deleteUser(params);
     case 'checkoutAuto':       return checkoutAuto(params);
@@ -380,6 +437,9 @@ function dispatch(action, params) {
     case 'remoteSettingsStatus': return remoteSettingsStatus(params);
     case 'remoteSettingsCancel': return remoteSettingsCancel(params);
     case 'issueRemoteOperatorKey': return issueRemoteOperatorKeyApi(params);
+    case 'listRemoteOperatorKeys': return listRemoteOperatorKeysApi();
+    case 'revokeRemoteOperatorKey': return revokeRemoteOperatorKeyApi(params);
+    case 'revokeAllRemoteOperatorKeys': return revokeAllRemoteOperatorKeysApi();
     default:
       return { success: false, message: '不明なアクション: ' + action };
   }
@@ -449,6 +509,17 @@ function getRemoteSettings() {
   }
 }
 
+function _enforceExclusiveOperatingModes(merged, incoming) {
+  if (!merged.maintenanceMode || !merged.lendingSuspended) return null;
+  if (incoming.maintenanceMode === true && incoming.lendingSuspended === true) {
+    return 'システムメンテナンスと貸出休止は同時に有効にできません';
+  }
+  if (incoming.maintenanceMode === true) merged.lendingSuspended = false;
+  else if (incoming.lendingSuspended === true) merged.maintenanceMode = false;
+  else merged.lendingSuspended = false;
+  return null;
+}
+
 function updateRemoteSettings(params) {
   const { passcode, data, updatedBy } = params || {};
 
@@ -475,6 +546,16 @@ function updateRemoteSettings(params) {
   }
 
   const merged = Object.assign({}, DEFAULT_SETTINGS, current, incoming);
+  const operatingModeError = _enforceExclusiveOperatingModes(merged, incoming);
+  if (operatingModeError) return { success: false, message: operatingModeError };
+  if (incoming.classOptions !== undefined) {
+    if (!Array.isArray(incoming.classOptions) || incoming.classOptions.length < 1 || incoming.classOptions.length > 20
+      || incoming.classOptions.some(value => typeof value !== 'string' || !value.trim() || value.trim().length > 12)
+      || new Set(incoming.classOptions.map(value => value.trim().toLocaleLowerCase())).size !== incoming.classOptions.length) {
+      return { success: false, message: '学級の候補は重複のない1〜20件の文字列で指定してください' };
+    }
+    merged.classOptions = incoming.classOptions.map(value => value.trim());
+  }
   if (incoming.lendingSuspendedUntil !== undefined && incoming.lendingSuspendedUntil !== '' &&
       !_rsValidDateOnly(incoming.lendingSuspendedUntil)) {
     return { success: false, message: '貸出休止期限は有効な日付で指定してください' };
@@ -492,16 +573,7 @@ function updateRemoteSettings(params) {
 
   props.setProperty(SETTINGS_PROP_KEY, JSON.stringify(wrapper));
 
-  try {
-    _syncOverdueEmailTrigger(merged);
-  } catch (e) {
-    console.error('[updateRemoteSettings] 延滞アラートのトリガー設定エラー: ' + e.message);
-  }
-  try {
-    _syncTeacherReportTriggers(merged);
-  } catch (e) {
-    console.error('[updateRemoteSettings] 先生向けレポートのトリガー設定エラー: ' + e.message);
-  }
+  _syncSettingsTriggers(merged, '[updateRemoteSettings]');
 
   return { success: true, message: '設定を保存しました', updatedAt: wrapper.updatedAt, settings: merged };
 }
@@ -512,8 +584,16 @@ function updateRemoteSettings(params) {
 // server.js 側の local-db/sync.js が、書き込み系操作の直後および
 // 一定間隔ごとに、SQLite上の全データのスナップショットをまるごと
 // POSTしてくる。差分計算はせず、各シートのヘッダー行を残したまま
-// データ行を全て削除してから書き直す「丸ごと置き換え」方式にする
-// (件数が少ない学校規模の運用では、これが最も壊れにくい)。
+// データ行を書き直す方式にする(件数が少ない学校規模の運用では、
+// これが最も壊れにくい)。
+//
+// 【過去の記録を消さない】
+// 書き直すとき、シート上にあって今回のスナップショットに無い行は
+// 「ローカルDB側で自動削除された過去の記録」とみなして残す。
+// 期限切れブラックリスト・期限切れユーザー管理などはローカルでは
+// 自動削除されるが、スプレッドシートには履歴として残り続ける。
+// ローカルで「全履歴削除」を実行したときだけ、params.replaceHistory を
+// 受け取って貸出記録を完全置換する。
 //
 // 認証は初回ペアリング方式のトークンで行う（上部の説明を参照）。
 // スクリプトプロパティに記録済みのトークンとリクエストのtokenが
@@ -536,16 +616,83 @@ function _syncTriggersIfSettingsChanged(settings) {
   const s = settings || {};
   const sig = JSON.stringify([
     !!s.notifyEmailEnabled, s.notifyOnOverdue !== false,
-    !!s.teacherReportEnabled, Array.isArray(s.teacherReportTimes) ? s.teacherReportTimes : []
+    String(s.notifyEmailAddress || '').trim(),
+    !!s.teacherReportEnabled, String(s.teacherReportAddress || '').trim(),
+    Array.isArray(s.teacherReportTimes) ? s.teacherReportTimes : []
   ]);
   const props = PropertiesService.getScriptProperties();
   if (props.getProperty('TRIGGER_SETTINGS_SIG') === sig) return;
+  if (_syncSettingsTriggers(s, '[syncFromLocal]')) {
+    props.setProperty('TRIGGER_SETTINGS_SIG', sig);
+  }
+}
+
+function _syncSettingsTriggers(settings, logPrefix) {
+  const triggers = ScriptApp.getProjectTriggers();
+  const s = settings || {};
+  const wantsOverdue = !!s.notifyEmailEnabled && s.notifyOnOverdue !== false &&
+    !!_resolveNotifyRecipients(s);
+  const wantsTeacherReport = !!s.teacherReportEnabled && !!_resolveTeacherReportRecipients(s);
+  const teacherReportCount = wantsTeacherReport
+    ? (Array.isArray(s.teacherReportTimes) ? s.teacherReportTimes : [])
+      .map(_parseHhMm).filter(Boolean).slice(0, TEACHER_REPORT_MAX_TIMES).length
+    : 0;
+  const managedHandlers = new Set([NOTIFY_TRIGGER_HANDLER, TEACHER_REPORT_TRIGGER_HANDLER]);
+  const unmanagedCount = triggers.filter(t => !managedHandlers.has(t.getHandlerFunction())).length;
+  if (unmanagedCount + Number(wantsOverdue) + teacherReportCount > 20) {
+    console.error(logPrefix + ' トリガー上限により設定を反映できません: 既存=' +
+      unmanagedCount + ', 必要=' + (Number(wantsOverdue) + teacherReportCount) + ', 上限=20');
+    return false;
+  }
+
   let ok = true;
-  try { _syncOverdueEmailTrigger(s); }
-  catch (e) { ok = false; console.error('[syncFromLocal] 延滞アラートのトリガー設定エラー: ' + e.message); }
-  try { _syncTeacherReportTriggers(s); }
-  catch (e) { ok = false; console.error('[syncFromLocal] 先生向けレポートのトリガー設定エラー: ' + e.message); }
-  if (ok) props.setProperty('TRIGGER_SETTINGS_SIG', sig);
+  try { _syncOverdueEmailTrigger(settings, triggers); }
+  catch (e) { ok = false; console.error(logPrefix + ' 延滞アラートのトリガー設定エラー: ' + e.message); }
+  try { _syncTeacherReportTriggers(settings, triggers); }
+  catch (e) { ok = false; console.error(logPrefix + ' 先生向けレポートのトリガー設定エラー: ' + e.message); }
+  return ok;
+}
+
+// 同期状態シートを更新する。同期の成否をスプレッドシート上で
+// 確認できるようにするが、この書き込み自体の失敗で同期を止めない。
+function _recordSyncStatus(result, errorMessage) {
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const now = new Date();
+    const tz = (Session.getScriptTimeZone && Session.getScriptTimeZone()) || 'Asia/Tokyo';
+    const nowText = Utilities.formatDate(now, tz, 'yyyy/MM/dd HH:mm:ss');
+    const isSuccess = result === 'success';
+    let lastSuccess = props.getProperty(SYNC_STATUS_LAST_SUCCESS_KEY) || '';
+
+    if (isSuccess) {
+      lastSuccess = nowText;
+      props.setProperty(SYNC_STATUS_LAST_SUCCESS_KEY, lastSuccess);
+      props.setProperty(SYNC_STATUS_LAST_ERROR_KEY, '');
+    } else {
+      props.setProperty(SYNC_STATUS_LAST_ERROR_KEY, String(errorMessage || ''));
+    }
+    props.setProperty(SYNC_STATUS_LAST_ATTEMPT_KEY, nowText);
+    props.setProperty(SYNC_STATUS_LAST_RESULT_KEY, isSuccess ? 'success' : 'failure');
+
+    const sh = getSheet(SHEET_SYNC_STATUS);
+    if (sh.getLastRow() === 0) {
+      sh.appendRow(['項目', '内容']);
+      _formatSyncStatusSheet(sh);
+    }
+    if (sh.getMaxRows() < 6) {
+      sh.insertRowsAfter(sh.getMaxRows(), 6 - sh.getMaxRows());
+    }
+    sh.getRange(2, 1, 5, 2).setValues([
+      ['最終成功日時', lastSuccess || '（まだ成功していません）'],
+      ['最終試行日時', nowText],
+      ['最終結果', isSuccess ? '成功' : '失敗'],
+      ['最終エラー', isSuccess ? '' : String(errorMessage || '')],
+      ['最終同期元', 'ローカルサーバー']
+    ]);
+  } catch (e) {
+    // 状態表示の失敗で本来の同期結果を壊さない。
+    console.warn('[sync-status] 同期状態シートを更新できません: ' + (e && e.message ? e.message : e));
+  }
 }
 
 function syncFromLocal(params) {
@@ -563,8 +710,14 @@ function syncFromLocal(params) {
   try {
     lock.waitLock(20000);
   } catch (e) {
+    _recordSyncStatus('failure', '他の同期処理が実行中のため待機がタイムアウトしました');
     return { success: false, message: '他の同期処理が実行中のため待機がタイムアウトしました' };
   }
+
+  // 通常の同期は、シート上に残っている過去の行を保持したまま書き直す。
+  // ローカルで「全履歴削除」をしたとき(params.replaceHistory)だけ、
+  // 貸出記録を完全置換して、ローカルに無い行も消す。
+  const replaceHistory = params.replaceHistory === true;
 
   try {
     const errors = [];
@@ -572,7 +725,7 @@ function syncFromLocal(params) {
     try { _replaceActiveSheet(params.active || []); }
     catch (e) { errors.push('貸出中: ' + e.message); }
 
-    try { _replaceHistorySheet(params.history || []); }
+    try { _replaceHistorySheet(params.history || [], replaceHistory); }
     catch (e) { errors.push('貸出記録: ' + e.message); }
 
     try { _replaceBlacklistSheet(params.blacklist || []); }
@@ -599,46 +752,228 @@ function syncFromLocal(params) {
     }
 
     if (errors.length > 0) {
-      return { success: false, message: '一部の同期に失敗しました: ' + errors.join(' / ') };
+      const message = '一部の同期に失敗しました: ' + errors.join(' / ');
+      _recordSyncStatus('failure', message);
+      return { success: false, message: message };
     }
-    return { success: true, message: '同期しました', syncedAt: new Date().toISOString() };
+
+    // ── リモート設定の郵便受けポーリングを同一リクエストに相乗り ──
+    // syncFromLocal と remoteSettingsSync を別々に呼ぶと GAS への HTTP 呼び出しが
+    // 2 倍になってレート制限に近づく。params.rsSync が true のときだけ相乗りし、
+    // 結果を rsSync フィールドに入れて返す。これにより 2 回のリクエストが 1 回に減る。
+    let rsSyncResult = null;
+    if (params.rsSync) {
+      try {
+        rsSyncResult = _remoteSettingsSyncInner(params.rsResults, params.rsPolicy);
+      } catch (e) {
+        rsSyncResult = { success: false, message: 'リモート設定の取得中にエラーが発生しました: ' + e.message };
+      }
+    }
+
+    _recordSyncStatus('success', '');
+    const response = { success: true, message: '同期しました', syncedAt: new Date().toISOString() };
+    if (rsSyncResult !== null) response.rsSync = rsSyncResult;
+    return response;
+  } catch (e) {
+    _recordSyncStatus('failure', e && e.message ? e.message : String(e));
+    throw e;
   } finally {
     lock.releaseLock();
   }
 }
 
-// シートのヘッダー行(1行目)だけを残し、データ行を全削除する。
+// remoteSettingsSync のコアロジックを切り出した内部関数。
+// syncFromLocal から相乗り呼び出しされる場合と、単独の remoteSettingsSync から
+// 呼ばれる場合の両方で使う。ロック取得は呼び出し元が担う。
+function _remoteSettingsSyncInner(resultsParam, policyParam) {
+  _rsSavePolicy(policyParam);
+  const sh = _rsRequestSheet();
+  let rows = _rsReadRequests(sh);
+  const byId = {};
+  rows.forEach(function (r) { byId[String(r.v[RS_COL.id - 1])] = r; });
+
+  const results = Array.isArray(resultsParam) ? resultsParam.slice(0, 50) : [];
+  results.forEach(function (res) {
+    const r = res && byId[String(res.id)];
+    if (!r || RS_REPORT_STATES.indexOf(res.state) < 0) return;
+    const cur = String(r.v[RS_COL.state - 1]);
+    if (RS_OPEN_STATES.indexOf(cur) < 0) return;
+    if (res.state === 'received') {
+      if (cur === 'sent') _rsSetState(sh, r.row, 'received');
+      return;
+    }
+    let result = String(res.note || '');
+    if (Array.isArray(res.appliedKeys) && res.appliedKeys.length > 0) {
+      const labels = res.appliedKeys.map(function (k) { return RS_SCHEMA[k] ? RS_SCHEMA[k].label : k; }).join('、');
+      result = '適用: ' + labels + (result ? ' / ' + result : '');
+    }
+    _rsSetState(sh, r.row, res.state, { decidedAt: res.decidedAt || '', decidedBy: res.decidedBy || '', result: result });
+  });
+
+  rows = _rsReadRequests(sh);
+  const nowMs = Date.now();
+  const requests = [];
+  const cancelIds = [];
+  rows.forEach(function (r) {
+    const state = String(r.v[RS_COL.state - 1]);
+    if (state === 'sent' || state === 'received') {
+      const data = _rsParse(r.v[RS_COL.json - 1]);
+      if (data && Date.parse(data.expiresAt) <= nowMs) {
+        _rsSetState(sh, r.row, 'expired', { result: '期限内に承認されませんでした' });
+        return;
+      }
+      if (state === 'sent' && data) requests.push(data);
+    } else if (state === 'cancel_requested') {
+      cancelIds.push(String(r.v[RS_COL.id - 1]));
+    }
+  });
+  return { success: true, requests: requests, cancelIds: cancelIds, serverTime: new Date().toISOString() };
+}
+
+// シートのヘッダー行(1行目)だけを残し、データ行の内容・背景色・文字色・太字をすべてリセットする。
+// clearContent() のみだと背景色や書式が残り、データが0件になった後も空行に色が残り続けるため、
+// setBackground(null) / setFontColor(null) / setFontWeight('normal') も一緒にリセットする。
 function _clearSheetRows(sh) {
   const lastRow = sh.getLastRow();
   if (lastRow > 1) {
-    sh.getRange(2, 1, lastRow - 1, sh.getLastColumn() || 1).clearContent();
+    const lastCol = Math.max(sh.getLastColumn(), 1);
+    const range = sh.getRange(2, 1, lastRow - 1, lastCol);
+    range.clearContent();
+    range.setBackground(null);     // 背景色をデフォルト(白)にリセット
+    range.setFontColor(null);      // 文字色をデフォルトにリセット
+    range.setFontWeight('normal'); // 太字をリセット
   }
 }
 
+// セル値を比較用の文字列にする。日付は「同じ瞬間か」で比較し、
+// 文字列として固定するために付けた先頭のアポストロフィは無視する。
+// (シートから読み戻した値と、書き込む直前の値が同じ行かどうかを
+//  判定するために使う。ここがずれると毎回の同期で同じ行が増えてしまう)
+function _sheetCellSignature(value) {
+  if (value === null || value === undefined) return '';
+  if (Object.prototype.toString.call(value) === '[object Date]') {
+    const time = value.getTime();
+    return '@' + (isFinite(time) ? time : 'invalid');
+  }
+  return String(value).replace(/^'/, '');
+}
+
+// 中身が空の行(書式だけの行)かどうか。
+function _rowIsBlank(row, cols) {
+  for (let i = 0; i < cols; i++) {
+    if (_sheetCellSignature(row[i]) !== '') return false;
+  }
+  return true;
+}
+
+// 日時セルを比較用の文字列にする。DateでもISO文字列でも
+// 同じ瞬間なら同じ値になるようにする。
+function _sheetDateSignature(value) {
+  if (value === null || value === undefined || value === '') return '';
+  if (Object.prototype.toString.call(value) === '[object Date]') {
+    const time = value.getTime();
+    return isFinite(time) ? String(time) : '';
+  }
+  const parsed = Date.parse(String(value));
+  return isNaN(parsed) ? String(value) : String(parsed);
+}
+
+// シートに既にある行のうち、今回のスナップショットに無い行を末尾に残す。
+// ローカルDB側の自動削除(期限切れブラックリスト・期限切れユーザー管理など)
+// やDBの入れ替えでローカルから消えた行も、スプレッドシートには残す。
+//
+// keyOf は「同じ記録かどうか」を判定するキー(記録IDなど)。
+// 行の全セル比較ではないので、同じ記録の内容が更新された場合は
+// 古い行を残さず、今回の内容で置き換わる。
+function _mergePreservedRows(sh, values, cols, keyOf) {
+  const lastRow = sh.getLastRow();
+  if (lastRow <= 1) return values;
+  const existingCols = Math.max(cols, sh.getLastColumn() || cols);
+  const existing = sh.getRange(2, 1, lastRow - 1, existingCols).getValues();
+  const incoming = new Set(values.map(row => keyOf(row)));
+  const seen = new Set();
+  const preserved = [];
+  existing.forEach(raw => {
+    const row = raw.slice(0, cols);
+    // 中身が空の行(書式だけの行)は残さない。
+    if (_rowIsBlank(row, cols)) return;
+    const key = keyOf(row);
+    if (incoming.has(key) || seen.has(key)) return;
+    seen.add(key);
+    preserved.push(row);
+  });
+  return values.concat(preserved);
+}
+
+// 「貸出記録」の同一性キー(記録ID)。
+function _historyRowKey(row) {
+  return _sheetCellSignature(row[0]);
+}
+
+// 「ブラックリスト」の同一性キー(メールアドレス + 登録日時)。
+function _blacklistRowKey(row) {
+  return [_sheetCellSignature(row[0]), _sheetDateSignature(row[3])].join('\u0002');
+}
+
+// 「ユーザー管理」の同一性キー(メールアドレス + 名前)。
+function _usersRowKey(row) {
+  return [_sheetCellSignature(row[0]), _sheetCellSignature(row[1])].join('\u0002');
+}
+
+// 「故障一覧」の同一性キー(端末番号 + 報告日時 + 記録ID)。
+function _failureRowKey(row) {
+  return [
+    _sheetCellSignature(row[0]),
+    _sheetDateSignature(row[1]),
+    _sheetCellSignature(row[6])
+  ].join('\u0002');
+}
+
+// ヘッダー行を残したままデータ行をすべて消してから書き直す。
+// values が空の場合はデータ行を消すだけ。シートの行数が足りなければ
+// 先に増やす(足りないまま setValues すると範囲外エラーで、消した後の
+// 空シートが残ってしまうため)。
+function _writeSheetData(sh, values, cols) {
+  const requiredRows = values.length + 1;
+  if (sh.getMaxRows() < requiredRows) {
+    sh.insertRowsAfter(sh.getMaxRows(), requiredRows - sh.getMaxRows());
+  }
+  _clearSheetRows(sh);
+  const batchSize = 2000;
+  for (let offset = 0; offset < values.length; offset += batchSize) {
+    const batch = values.slice(offset, offset + batchSize);
+    sh.getRange(offset + 2, 1, batch.length, cols).setValues(batch);
+  }
+}
+
+// 「貸出中」は今の状態を映すシートなので、返却済みになった行は残さない
+// (返却した記録は「貸出記録」側に残る)。
 function _replaceActiveSheet(rows) {
   const sh = getSheet(SHEET_ACTIVE);
-  _clearSheetRows(sh);
-  if (!rows.length) return;
   const values = rows.map(r => [
     r.id || '',
     sheetSafeText(r.name),
+    r.grade || '',
+    r.className || '',
+    r.attendanceNumber ? "'" + r.attendanceNumber : '',
     r.email ? "'" + r.email : '',
     r.deviceId || '',
     r.dob || '',
     r.checkoutTime ? new Date(r.checkoutTime) : '',
     r.sessionId || ''
   ]);
-  sh.getRange(2, 1, values.length, values[0].length).setValues(values);
-  _formatActiveSheet(sh);
+  _writeSheetData(sh, values, 10);
+  _formatActiveSheet(sh); // データ0件でも書式・列幅をリセットする
 }
 
-function _replaceHistorySheet(rows) {
+function _replaceHistorySheet(rows, replaceAll) {
   const sh = getSheet(SHEET_HISTORY);
-  _clearSheetRows(sh);
-  if (!rows.length) return;
   const values = rows.map(r => [
     r.id || '',
     sheetSafeText(r.name),
+    r.grade || '',
+    r.className || '',
+    r.attendanceNumber ? "'" + r.attendanceNumber : '',
     r.email ? "'" + r.email : '',
     r.deviceId || '',
     r.dob || '',
@@ -647,23 +982,23 @@ function _replaceHistorySheet(rows) {
     r.returnTime ? new Date(r.returnTime) : '',
     r.status || ''
   ]);
-  const requiredRows = values.length + 1;
-  const currentRows = sh.getMaxRows();
-  if (currentRows < requiredRows) {
-    sh.insertRowsAfter(currentRows, requiredRows - currentRows);
-  }
-  const batchSize = 2000;
-  for (let offset = 0; offset < values.length; offset += batchSize) {
-    const batch = values.slice(offset, offset + batchSize);
-    sh.getRange(offset + 2, 1, batch.length, values[0].length).setValues(batch);
-  }
-  _formatHistorySheet(sh);
+  // 通常はシート上の過去の行を残したまま書き直す。
+  // 全履歴削除が指示されたとき(replaceAll)だけ完全置換する。
+  const finalValues = replaceAll ? values : _mergePreservedRows(sh, values, 12, _historyRowKey);
+  // 書き込み前に状態列の古い入力規則（許可値が少ないセルレベルの規則）を
+  // クリアする。クリアしないと '延滞返却' など新しい許可値の書き込みが
+  // 「次のいずれかを選択してください: 貸出中 / 返却済」で拒否され、
+  // _formatHistorySheet による規則更新が実行されないまま失敗し続ける。
+  try {
+    const validationRange = sh.getRange(2, 12, Math.max(sh.getMaxRows() - 1, 1), 1);
+    if (typeof validationRange.clearDataValidations === 'function') validationRange.clearDataValidations();
+  } catch (e) { /* 規則クリア失敗は書き込みを妨げない */ }
+  _writeSheetData(sh, finalValues, 12);
+  _formatHistorySheet(sh); // データ0件でも書式・列幅をリセットする
 }
 
 function _replaceBlacklistSheet(rows) {
   const sh = getSheet(SHEET_BLACKLIST);
-  _clearSheetRows(sh);
-  if (!rows.length) return;
   const values = rows.map(r => [
     r.email ? "'" + r.email : '',
     sheetSafeText(r.name),
@@ -672,14 +1007,13 @@ function _replaceBlacklistSheet(rows) {
     r.expiry || '',
     r.violations || 0
   ]);
-  sh.getRange(2, 1, values.length, values[0].length).setValues(values);
+  const finalValues = _mergePreservedRows(sh, values, 6, _blacklistRowKey);
+  _writeSheetData(sh, finalValues, 6);
   _formatBlacklistSheet(sh);
 }
 
 function _replaceUsersSheet(rows) {
   const sh = getSheet(SHEET_USERS);
-  _clearSheetRows(sh);
-  if (!rows.length) return;
   const values = rows.map(r => [
     r.email ? "'" + r.email : '',
     sheetSafeText(r.name),
@@ -687,14 +1021,13 @@ function _replaceUsersSheet(rows) {
     r.penaltyCount || 0,
     r.restrictedUntil || ''
   ]);
-  sh.getRange(2, 1, values.length, values[0].length).setValues(values);
+  const finalValues = _mergePreservedRows(sh, values, 5, _usersRowKey);
+  _writeSheetData(sh, finalValues, 5);
   _formatUsersSheet(sh);
 }
 
 function _replaceFailuresSheet(rows) {
   const sh = getSheet(SHEET_FAILURES);
-  _clearSheetRows(sh);
-  if (!rows.length) return;
   const values = rows.map(r => [
     r.deviceId || '',
     r.reportedAt ? new Date(r.reportedAt) : '',
@@ -704,7 +1037,12 @@ function _replaceFailuresSheet(rows) {
     r.status || '',
     r.loanId || ''
   ]);
-  sh.getRange(2, 1, values.length, values[0].length).setValues(values);
+  const finalValues = _mergePreservedRows(sh, values, 7, _failureRowKey);
+  try {
+    const validationRange = sh.getRange(2, 6, Math.max(sh.getMaxRows() - 1, 1), 1);
+    if (typeof validationRange.clearDataValidations === 'function') validationRange.clearDataValidations();
+  } catch (e) { /* 規則クリア失敗は書き込みを妨げない */ }
+  _writeSheetData(sh, finalValues, 7);
   _formatFailuresSheet(sh);
 }
 
@@ -764,20 +1102,54 @@ function getSheet(name) {
     initSheetHeader(sh, name);
     applySheetFormat(sh, name);
   }
+  if (name === SHEET_HISTORY || name === SHEET_ACTIVE) _ensureLoanSheetSchema(sh, name);
   return sh;
+}
+
+function _loanSheetHeaders(name) {
+  return name === SHEET_HISTORY
+    ? ['記録ID', '名前', '学年', '学級', '出席番号', 'メールアドレス', '端末番号', '生年月日', '貸出日時', 'セッションID', '返却日時', '状態']
+    : ['記録ID', '名前', '学年', '学級', '出席番号', 'メールアドレス', '端末番号', '生年月日', '貸出日時', 'セッションID'];
+}
+
+function _ensureLoanSheetSchema(sh, name) {
+  const expected = _loanSheetHeaders(name);
+  const headers = sh.getRange(1, 1, 1, Math.min(sh.getLastColumn() || expected.length, expected.length)).getValues()[0];
+  if (expected.every((value, index) => headers[index] === value)) return;
+
+  const legacy = name === SHEET_HISTORY
+    ? ['記録ID', '名前', 'メールアドレス', '端末番号', '生年月日', '貸出日時', 'セッションID', '返却日時', '状態']
+    : ['記録ID', '名前', 'メールアドレス', '端末番号', '生年月日', '貸出日時', 'セッションID'];
+  const isLegacy = legacy.every((value, index) => headers[index] === value);
+  if (isLegacy) {
+    sh.insertColumnsAfter(2, 3);
+    sh.getRange(1, 1, 1, expected.length).setValues([expected]);
+    applySheetFormat(sh, name);
+    return;
+  }
+  if (headers.every((value, index) => !value || value === expected[index])) {
+    sh.getRange(1, 1, 1, expected.length).setValues([expected]);
+    applySheetFormat(sh, name);
+    return;
+  }
+  throw new Error(name + 'シートの列構成を認識できません。ヘッダーを確認してください。');
 }
 
 function initSheetHeader(sh, name) {
   if (name === SHEET_HISTORY) {
-    sh.appendRow(['記録ID','名前','メールアドレス','端末番号','生年月日','貸出日時','セッションID','返却日時','状態']);
+    sh.appendRow(_loanSheetHeaders(name));
   } else if (name === SHEET_ACTIVE) {
-    sh.appendRow(['記録ID','名前','メールアドレス','端末番号','生年月日','貸出日時','セッションID']);
+    sh.appendRow(_loanSheetHeaders(name));
   } else if (name === SHEET_BLACKLIST) {
     sh.appendRow(['メールアドレス','名前','理由','登録日時','解除予定日','違反歴']);
   } else if (name === SHEET_USERS) {
     sh.appendRow(['メールアドレス','名前','延滞回数','ペナルティ回数','最終ペナルティ解除日']);
   } else if (name === SHEET_FAILURES) {
     sh.appendRow(['端末番号', '報告日時', '名前', 'メールアドレス', '完了日時', '状態', '記録ID']);
+  } else if (name === SHEET_EMAIL_VERIFY) {
+    sh.appendRow(['記録日時', '種別', '名前', 'メールアドレス', '送信結果', '判定', '理由']);
+  } else if (name === SHEET_SYNC_STATUS) {
+    sh.appendRow(['項目', '内容']);
   }
 }
 
@@ -792,6 +1164,10 @@ function applySheetFormat(sh, name) {
     _formatUsersSheet(sh);
   } else if (name === SHEET_FAILURES) {
     _formatFailuresSheet(sh);
+  } else if (name === SHEET_EMAIL_VERIFY) {
+    _formatEmailVerifySheet(sh);
+  } else if (name === SHEET_SYNC_STATUS) {
+    _formatSyncStatusSheet(sh);
   }
 }
 
@@ -812,6 +1188,8 @@ function rebuildAllSheetFormats() {
     SHEET_BLACKLIST,
     SHEET_USERS,
     SHEET_FAILURES,
+    SHEET_EMAIL_VERIFY,
+    SHEET_SYNC_STATUS,
   ];
 
   targets.forEach(name => {
@@ -819,27 +1197,28 @@ function rebuildAllSheetFormats() {
     applySheetFormat(sh, name);
   });
 
+  const spreadsheet = getSpreadsheet();
+  const remoteInput = spreadsheet.getSheetByName(SHEET_RS_INPUT);
+  if (remoteInput) _formatRemoteSettingsInputSheet(remoteInput);
+  const remoteRequests = spreadsheet.getSheetByName(SHEET_RS_REQUESTS);
+  if (remoteRequests) _formatRemoteSettingsRequestSheet(remoteRequests);
+
   SpreadsheetApp.flush();
   console.log('全シートのデザイン・列幅を最新の設定で再適用しました。');
 }
 
-// 記録ID・セッションID・メールアドレスは、生成規則(UUIDの桁数、メール
-// ドメインの長さ)が変わっても常に1行で全文が読める幅を保つため、固定幅
-// ではなく実際のセル内容に合わせて自動調整する。ただしヘッダーだけで
-// データ行が無い（初回作成直後など）場合に幅が縮みすぎないよう、
-// colWidths側で設定した値を下限としても使う。
-function _autoResizeColumnsMinWidth(sh, cols, minWidth) {
-  cols.forEach(col => {
-    try {
-      sh.autoResizeColumn(col);
-      if (sh.getColumnWidth(col) < minWidth) {
-        sh.setColumnWidth(col, minWidth);
-      }
-    } catch (e) {
-      // 万一自動調整に失敗しても、colWidthsで設定済みの固定幅のまま
-      // 書式適用処理全体を止めないようにする。
-    }
-  });
+// ------------------------------------------------------------
+// 【手動実行用】状態列の入力規則を強制リセットする
+// ------------------------------------------------------------
+// rebuildAllSheetFormats でも修正されるが、syncFromLocal の次回実行まで
+// 待てない場合や、特定のセルに古い規則が残り続けている場合に使う。
+// スクリプトエディタのプルダウンから fixStatusValidation を選んで実行すること。
+// データは一切変更されない（入力規則のみリセットする）。
+function fixStatusValidation() {
+  const sh = getSheet(SHEET_HISTORY);
+  _setStatusValidation(sh, 12, ['貸出中', '返却済', '延滞返却', '返却済(管理者による強制返却)', '準備中を管理者が解除']);
+  SpreadsheetApp.flush();
+  console.log('[fixStatusValidation] 貸出記録シートの状態列入力規則を修正しました。');
 }
 
 // ------------------------------------------------------------
@@ -887,16 +1266,67 @@ function _protectHeaderRow(sh, totalCols) {
   protection.setWarningOnly(true); // ブロックはせず、警告ダイアログのみ表示
 }
 
+function _applyStandardSheetStyle(sh, totalCols, columnWidths, filterCols, configureTable) {
+  const palette = _sheetPalette(sh);
+  const maxRows = Math.max(sh.getMaxRows(), 2);
+  const table = sh.getRange(1, 1, maxRows, totalCols);
+  table.setFontFamily('Noto Sans JP, Arial, sans-serif')
+    .setFontSize(10)
+    .setFontColor('#0f172a')
+    .setVerticalAlignment('middle')
+    .setWrapStrategy(SpreadsheetApp.WrapStrategy.CLIP);
+
+  const header = sh.getRange(1, 1, 1, totalCols);
+  header.setBackground(palette.header)
+    .setFontColor(COLOR.headerText)
+    .setFontWeight('bold')
+    .setFontSize(11)
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle')
+    .setWrapStrategy(SpreadsheetApp.WrapStrategy.CLIP)
+    .setBorder(true, true, true, true, false, false,
+      palette.border, SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
+  sh.setRowHeight(1, 46);
+
+  columnWidths.forEach((width, index) => sh.setColumnWidth(index + 1, width));
+  sh.setTabColor(palette.tab);
+  if (configureTable !== false) {
+    sh.setFrozenRows(1);
+    sh.setHiddenGridlines(true);
+    _applyTableBorders(sh, totalCols, maxRows - 1);
+    const interactiveCols = filterCols || totalCols;
+    _setupBasicFilter(sh, interactiveCols);
+    _protectHeaderRow(sh, interactiveCols);
+  }
+
+  const lastRow = sh.getLastRow();
+  if (lastRow > 1) sh.setRowHeights(2, lastRow - 1, 34);
+  _fitSheetColumns(sh, totalCols);
+}
+
 // 状態列などをドロップダウン選択式にし、手入力による表記ゆれ
 // （例:「返却済み」「返却済 」など）を防いで集計・条件付き書式が
 // 常に正しく機能するようにする。
 function _setStatusValidation(sh, col, values) {
+  // setAllowInvalid(true): リスト外の値でも書き込みを拒否しない（赤枠で警告するのみ）。
+  // システムが書き込む値（'返却済(管理者による強制返却)' 等）がリストに含まれていない場合に
+  // 同期エラーになるのを防ぐため、常に true にする。
+  //
+  // 【バグ修正】Googleスプレッドシートはセルレベルの入力規則が範囲レベルより
+  // 優先される仕様がある。旧バージョンで setAllowInvalid(false) や選択肢が
+  // 少ない規則をセル単位で設定していた場合、列全体に新しい規則を上書きしても
+  // 該当セルだけ古い規則が残り続け、同期時に「次のいずれかを選択してください:
+  // 貸出中 / 返却済」というエラーで書き込みを拒否される原因になっていた。
+  // 新しい規則を設定する前に既存の入力規則を一度完全にクリアすることで、
+  // セルレベルの古い規則が残る問題を解消する。
+  const range = sh.getRange(2, col, Math.max(sh.getMaxRows() - 1, 1), 1);
+  range.clearDataValidations();
   const rule = SpreadsheetApp.newDataValidation()
     .requireValueInList(values, true)
-    .setAllowInvalid(false)
+    .setAllowInvalid(true)
     .setHelpText('次のいずれかを選択してください: ' + values.join(' / '))
     .build();
-  sh.getRange(2, col, Math.max(sh.getMaxRows() - 1, 1), 1).setDataValidation(rule);
+  range.setDataValidation(rule);
 }
 
 // 内部的な列（記録ID・セッションIDなど）のヘッダーに注記を付け、
@@ -906,8 +1336,123 @@ function _setHeaderNote(sh, col, note) {
   sh.getRange(1, col).setNote(note);
 }
 
+const _SHEET_COLUMN_MIN_WIDTH_PX = 72;
+const _SHEET_COLUMN_MAX_WIDTH_PX = 700;
+const _SHEET_COLUMN_TEXT_PADDING_PX = 32;
+
+function _estimateSheetTextWidthPx(value, fontSize) {
+  const size = Number(fontSize) || 10;
+  const text = value === null || value === undefined ? '' : String(value);
+  let lineWidth = 0;
+  let maxLineWidth = 0;
+
+  Array.from(text).forEach(character => {
+    if (character === '\n' || character === '\r') {
+      maxLineWidth = Math.max(maxLineWidth, lineWidth);
+      lineWidth = 0;
+      return;
+    }
+
+    const codePoint = character.codePointAt(0);
+    if ((codePoint >= 0x0300 && codePoint <= 0x036f)
+      || (codePoint >= 0xfe00 && codePoint <= 0xfe0f)) return;
+
+    if (codePoint === 0x20) {
+      lineWidth += size * 0.42;
+    } else if (codePoint <= 0x7f) {
+      lineWidth += size * 0.78;
+    } else if (codePoint >= 0xff61 && codePoint <= 0xff9f) {
+      lineWidth += size * 0.65;
+    } else {
+      lineWidth += size * 1.4;
+    }
+  });
+
+  return Math.ceil(Math.max(maxLineWidth, lineWidth));
+}
+
+function _fitSheetColumns(sh, totalCols) {
+  const lastRow = sh.getLastRow();
+  if (lastRow < 1 || totalCols < 1) return;
+
+  // ① Sheets の自動調整でまずネイティブの幅を確定させる。
+  sh.autoResizeColumns(1, totalCols);
+
+  // ② 自動調整後の実測幅を記録する（後で下限として使う）。
+  const autoWidths = Array.from({ length: totalCols }, (_, i) => sh.getColumnWidth(i + 1));
+
+  // ③ 表示値から日本語・全角文字の幅を推定し、各列の必要幅を算出する。
+  const values = sh.getRange(1, 1, lastRow, totalCols).getDisplayValues();
+  const requiredWidths = Array(totalCols).fill(_SHEET_COLUMN_MIN_WIDTH_PX);
+  const rowsWithWrappedContent = new Set();
+
+  values.forEach((row, rowIndex) => {
+    row.forEach((value, colIndex) => {
+      const textWidth = _estimateSheetTextWidthPx(value, rowIndex === 0 ? 11 : 10);
+      const requiredWidth = textWidth + _SHEET_COLUMN_TEXT_PADDING_PX;
+      requiredWidths[colIndex] = Math.max(requiredWidths[colIndex], requiredWidth);
+      if (rowIndex > 0 && requiredWidth > _SHEET_COLUMN_MAX_WIDTH_PX) {
+        rowsWithWrappedContent.add(rowIndex + 1);
+      }
+    });
+  });
+
+  // ④ 自動調整幅・推定幅・事前設定幅の中で最大のものを採用し、上限で丸める。
+  requiredWidths.forEach((requiredWidth, index) => {
+    const width = Math.min(
+      _SHEET_COLUMN_MAX_WIDTH_PX,
+      Math.max(requiredWidth, autoWidths[index])
+    );
+    sh.setColumnWidth(index + 1, width);
+  });
+
+  // ⑤ 長文セルは折り返し表示にする。短いセルは CLIP のまま（_applyStandardSheetStyle が設定済み）。
+  if (rowsWithWrappedContent.size > 0) {
+    const wrappedRows = Array.from(rowsWithWrappedContent).sort((a, b) => a - b);
+    wrappedRows.forEach(rowIndex => {
+      sh.getRange(rowIndex, 1, 1, totalCols)
+        .setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP);
+    });
+
+    // 折り返しが発生した行のみ行高を内容に合わせて自動調整する。
+    let start = wrappedRows[0];
+    let previous = start;
+    wrappedRows.slice(1).forEach(row => {
+      if (row === previous + 1) {
+        previous = row;
+        return;
+      }
+      sh.autoResizeRows(start, previous - start + 1);
+      start = row;
+      previous = row;
+    });
+    sh.autoResizeRows(start, previous - start + 1);
+  }
+
+  // ⑥ ヘッダー行は常に固定高さ(46px)に戻す。
+  sh.setRowHeight(1, 46);
+}
+
+function _sheetPalette(sh) {
+  const palettes = {
+    '貸出記録': { header: '#1e3a8a', border: '#1e40af', tab: '#2563eb' },
+    '貸出中': { header: '#166534', border: '#15803d', tab: '#16a34a' },
+    'ブラックリスト': { header: '#991b1b', border: '#b91c1c', tab: '#dc2626' },
+    'ユーザー管理': { header: '#334155', border: '#475569', tab: '#64748b' },
+    '故障一覧': { header: '#9a3412', border: '#c2410c', tab: '#f97316' },
+    'メールアドレス検証': { header: '#115e59', border: '#0f766e', tab: '#14b8a6' },
+    'リモート設定入力': { header: '#155e75', border: '#0e7490', tab: '#06b6d4' },
+    'リモート設定依頼': { header: '#5b21b6', border: '#6d28d9', tab: '#8b5cf6' }
+  };
+  return palettes[sh.getName()] || {
+    header: COLOR.headerHistory,
+    border: COLOR.headerBorder,
+    tab: COLOR.headerHistory
+  };
+}
+
 function _formatHistorySheet(sh) {
-  const totalCols = 9;
+  const totalCols = 12;
   const usedRows = Math.max(1, sh.getLastRow());
 
   const hdr = sh.getRange(1, 1, 1, totalCols);
@@ -921,30 +1466,21 @@ function _formatHistorySheet(sh) {
                 COLOR.headerBorder, SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
   sh.setRowHeight(1, 40);
 
-  // 記録ID・セッションIDはともにUUID（例: 550e8400-e29b-41d4-a716-446655440000,
-  // 36文字）、メールアドレスは学校のメール規則（ドメインを含めて30文字台後半に
-  // なることがある）が、途中で切れずに1行で表示できる幅を確保する。
-  // この固定値はデータが無い（シート作成直後）場合の最低幅として使われ、
-  // 実際のデータ投入後は _autoResizeColumnsMinWidth() が内容に合わせて
-  // 自動的に幅を広げる（メールドメインの変更などにも追従できる）。
-  const colWidths = [250, 150, 300, 100, 110, 160, 250, 160, 110];
-  colWidths.forEach((w, i) => sh.setColumnWidth(i + 1, w));
-  _autoResizeColumnsMinWidth(sh, [1, 7], 250);  // 記録ID・セッションID
-  _autoResizeColumnsMinWidth(sh, [3], 300);     // メールアドレス
+  const colWidths = [280, 160, 80, 80, 100, 340, 100, 125, 170, 280, 170, 130];
   sh.getRange(1, 1, usedRows, 1).setHorizontalAlignment('left');   // 記録ID
   sh.getRange(1, 2, usedRows, 1).setHorizontalAlignment('left');   // 名前
-  sh.getRange(1, 3, usedRows, 1).setHorizontalAlignment('left')
+  sh.getRange(1, 3, usedRows, 3).setHorizontalAlignment('center'); // 学年・学級・出席番号
+  sh.getRange(1, 5, usedRows, 1).setNumberFormat('@');             // 出席番号（先頭の0を保持）
+  sh.getRange(1, 6, usedRows, 1).setHorizontalAlignment('left')
                                        .setNumberFormat('@');           // メールアドレス（文字列として保持）
-  sh.getRange(1, 4, usedRows, 1).setHorizontalAlignment('center'); // 端末番号
-  sh.getRange(1, 5, usedRows, 1).setHorizontalAlignment('center'); // 生年月日
-  sh.getRange(1, 6, usedRows, 1).setHorizontalAlignment('center'); // 貸出日時
-  sh.getRange(1, 7, usedRows, 1).setHorizontalAlignment('left');   // セッションID
-  sh.getRange(1, 8, usedRows, 1).setHorizontalAlignment('center'); // 返却日時
-  sh.getRange(1, 9, usedRows, 1).setHorizontalAlignment('center'); // 状態
+  sh.getRange(1, 7, usedRows, 2).setHorizontalAlignment('center'); // 端末番号・生年月日
+  sh.getRange(1, 9, usedRows, 1).setHorizontalAlignment('center'); // 貸出日時
+  sh.getRange(1, 10, usedRows, 1).setHorizontalAlignment('left');  // セッションID
+  sh.getRange(1, 11, usedRows, 2).setHorizontalAlignment('center');// 返却日時・状態
 
   if (usedRows > 1) {
-    sh.getRange(2, 6, usedRows - 1, 1).setNumberFormat('yyyy/MM/dd HH:mm');
-    sh.getRange(2, 8, usedRows - 1, 1).setNumberFormat('yyyy/MM/dd HH:mm');
+    sh.getRange(2, 9, usedRows - 1, 1).setNumberFormat('yyyy/MM/dd HH:mm');
+    sh.getRange(2, 11, usedRows - 1, 1).setNumberFormat('yyyy/MM/dd HH:mm');
   }
 
   sh.setFrozenRows(1);
@@ -955,25 +1491,22 @@ function _formatHistorySheet(sh) {
     .setFontSize(11)
     .setVerticalAlignment('middle');
 
-  if (usedRows > 1) {
-    sh.setRowHeightsForced(2, usedRows - 1, 34);
-  }
-
   sh.setHiddenGridlines(true);
   _applyTableBorders(sh, totalCols, usedRows - 1);
   _setupBasicFilter(sh, totalCols);
   _protectHeaderRow(sh, totalCols);
-  _setStatusValidation(sh, 9, ['貸出中', '返却済']);
+  _setStatusValidation(sh, 12, ['貸出中', '返却済', '延滞返却', '返却済(管理者による強制返却)', '準備中を管理者が解除']);
   _setHeaderNote(sh, 1, 'システムが自動採番する内部ID。手動で編集・削除しないでください。');
-  _setHeaderNote(sh, 7, '貸出セッションを識別する内部ID。手動で編集しないでください。');
+  _setHeaderNote(sh, 10, '貸出セッションを識別する内部ID。手動で編集しないでください。');
   sh.setTabColor(COLOR.headerHistory);
 
+  _applyStandardSheetStyle(sh, totalCols, colWidths, null, false);
   _refreshHistoryRowStyles(sh);
 }
 
 function _formatBlacklistSheet(sh) {
   const totalCols = 6;
-  const tabColor = '#991b1b'; // 濃い赤
+  const tabColor = '#dc2626';
 
   const hdr = sh.getRange(1, 1, 1, totalCols);
   hdr.setBackground(tabColor)
@@ -986,15 +1519,11 @@ function _formatBlacklistSheet(sh) {
                 '#7f1d1d', SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
   sh.setRowHeight(1, 40);
 
-  // メールアドレスはドメインを含めて長くなりうるため、実際の内容に合わせて自動調整する。
-  const colWidths = [300, 150, 340, 165, 140, 110];
-  colWidths.forEach((w, i) => sh.setColumnWidth(i + 1, w));
-  _autoResizeColumnsMinWidth(sh, [1], 300); // メールアドレス
+  const colWidths = [340, 160, 440, 170, 170, 110];
   sh.getRange(1, 1, sh.getMaxRows(), 1).setHorizontalAlignment('left')
                                        .setNumberFormat('@');           // メールアドレス（文字列として保持）
   sh.getRange(1, 2, sh.getMaxRows(), 1).setHorizontalAlignment('left');
-  sh.getRange(1, 3, sh.getMaxRows(), 1).setHorizontalAlignment('left')
-                                       .setWrap(true);                 // 理由（長文でも折り返して全文表示）
+  sh.getRange(1, 3, sh.getMaxRows(), 1).setHorizontalAlignment('left'); // 理由（1行表示）
   sh.getRange(1, 4, sh.getMaxRows(), 1).setHorizontalAlignment('center');
   sh.getRange(1, 5, sh.getMaxRows(), 1).setHorizontalAlignment('center');
   sh.getRange(1, 6, sh.getMaxRows(), 1).setHorizontalAlignment('center');
@@ -1010,10 +1539,6 @@ function _formatBlacklistSheet(sh) {
     .setFontSize(11)
     .setVerticalAlignment('middle');
 
-  if (sh.getMaxRows() > 1) {
-    sh.setRowHeightsForced(2, sh.getMaxRows() - 1, 34);
-  }
-
   sh.setHiddenGridlines(true);
   _applyTableBorders(sh, totalCols, sh.getMaxRows() - 1);
   _setupBasicFilter(sh, totalCols);
@@ -1021,6 +1546,7 @@ function _formatBlacklistSheet(sh) {
   _setHeaderNote(sh, 1, '生徒を一意に識別するメールアドレス（キー列）。');
   sh.setTabColor(tabColor);
 
+  _applyStandardSheetStyle(sh, totalCols, colWidths, null, false);
   _refreshBlacklistRowStyles(sh);
 }
 
@@ -1030,15 +1556,17 @@ function _refreshBlacklistRowStyles(sh) {
 
   for (let i = 0; i < lastRow - 1; i++) {
     const row    = i + 2;
-    const isEven = (i % 2 === 0);
-    const rowBg  = isEven ? COLOR.rowEven : COLOR.rowOdd;
-    sh.getRange(row, 1, 1, 6).setBackground(rowBg);
+    const rowBg  = i % 2 === 0 ? '#fff7f7' : '#ffffff';
+    sh.getRange(row, 1, 1, 6)
+      .setBackground(rowBg)
+      .setFontColor('#7f1d1d');
   }
+  _fitSheetColumns(sh, 6);
 }
 
 function _formatUsersSheet(sh) {
   const totalCols = 5;
-  const tabColor = '#334155';
+  const tabColor = '#64748b';
 
   const hdr = sh.getRange(1, 1, 1, totalCols);
   hdr.setBackground(tabColor)
@@ -1051,11 +1579,7 @@ function _formatUsersSheet(sh) {
                 '#0f172a', SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
   sh.setRowHeight(1, 40);
 
-  // 「最終ペナルティ解除日」「ペナルティ回数」まで含めて、ヘッダー文字列が
-  // 折り返さずに収まる幅を確保する。メールアドレスは実際の内容に合わせて自動調整する。
-  const colWidths = [300, 150, 110, 150, 190];
-  colWidths.forEach((w, i) => sh.setColumnWidth(i + 1, w));
-  _autoResizeColumnsMinWidth(sh, [1], 300); // メールアドレス
+  const colWidths = [340, 160, 120, 150, 200];
 
   sh.getRange(1, 1, sh.getMaxRows(), 1).setNumberFormat('@').setHorizontalAlignment('left'); // メールアドレス
   sh.getRange(1, 2, sh.getMaxRows(), 1).setHorizontalAlignment('left');                       // 名前
@@ -1071,10 +1595,6 @@ function _formatUsersSheet(sh) {
     .setFontSize(11)
     .setVerticalAlignment('middle');
 
-  if (sh.getMaxRows() > 1) {
-    sh.setRowHeightsForced(2, sh.getMaxRows() - 1, 34);
-  }
-
   sh.setHiddenGridlines(true);
   _applyTableBorders(sh, totalCols, sh.getMaxRows() - 1);
   _setupBasicFilter(sh, totalCols);
@@ -1082,6 +1602,7 @@ function _formatUsersSheet(sh) {
   _setHeaderNote(sh, 1, '生徒を一意に識別するメールアドレス（キー列）。');
   sh.setTabColor(tabColor);
 
+  _applyStandardSheetStyle(sh, totalCols, colWidths, null, false);
   _refreshUsersRowStyles(sh);
 }
 
@@ -1089,17 +1610,125 @@ function _refreshUsersRowStyles(sh) {
   const lastRow = sh.getLastRow();
   if (lastRow < 2) return;
 
+  const values = sh.getRange(2, 1, lastRow - 1, 5).getValues();
   for (let i = 0; i < lastRow - 1; i++) {
     const row    = i + 2;
     const isEven = (i % 2 === 0);
     const rowBg  = isEven ? COLOR.rowEven : COLOR.rowOdd;
     sh.getRange(row, 1, 1, 5).setBackground(rowBg);
+
+    [2, 3].forEach(col => {
+      if (Number(values[i][col]) > 0) {
+        sh.getRange(row, col + 1)
+          .setBackground('#fef3c7')
+          .setFontColor('#92400e')
+          .setFontWeight('bold');
+      }
+    });
   }
+  _fitSheetColumns(sh, 5);
+}
+
+// 「メールアドレス検証」シート(送信結果を追記し続けるだけの記録用シート)。
+function _formatEmailVerifySheet(sh) {
+  const totalCols = 7;
+  const tabColor = '#14b8a6';
+
+  const hdr = sh.getRange(1, 1, 1, totalCols);
+  hdr.setBackground(tabColor)
+     .setFontColor(COLOR.headerText)
+     .setFontWeight('bold')
+     .setFontSize(11)
+     .setHorizontalAlignment('center')
+     .setVerticalAlignment('middle')
+     .setBorder(true, true, true, true, false, false,
+                '#134e4a', SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
+  sh.setRowHeight(1, 40);
+
+  const colWidths = [170, 120, 160, 340, 180, 140, 440];
+
+  sh.getRange(1, 1, sh.getMaxRows(), 1).setHorizontalAlignment('center'); // 記録日時
+  sh.getRange(1, 2, sh.getMaxRows(), 2).setHorizontalAlignment('left');   // 種別・名前
+  sh.getRange(1, 4, sh.getMaxRows(), 1).setNumberFormat('@').setHorizontalAlignment('left'); // メールアドレス
+  sh.getRange(1, 5, sh.getMaxRows(), 3).setHorizontalAlignment('center'); // 送信結果・判定・理由
+  sh.getRange(2, 1, sh.getMaxRows() - 1, 1).setNumberFormat('yyyy/MM/dd HH:mm');
+  sh.getRange(2, 7, sh.getMaxRows() - 1, 1).setHorizontalAlignment('left'); // 理由（1行表示）
+
+  sh.setFrozenRows(1);
+  sh.setFrozenColumns(1); // メールアドレスは横スクロールしても常に見える
+
+  sh.getRange(1, 1, sh.getMaxRows(), totalCols)
+    .setFontFamily('Noto Sans JP, Arial, sans-serif')
+    .setFontSize(11)
+    .setVerticalAlignment('middle');
+
+  sh.setHiddenGridlines(true);
+  _applyTableBorders(sh, totalCols, sh.getMaxRows() - 1);
+  _setupBasicFilter(sh, totalCols);
+  _protectHeaderRow(sh, totalCols);
+  _setHeaderNote(sh, 1, '貸出・返却確認メールの送信結果を記録した日時。');
+  sh.setTabColor(tabColor);
+  _applyStandardSheetStyle(sh, totalCols, colWidths, null, false);
+  _refreshEmailVerifyRowStyles(sh);
+}
+
+function _refreshEmailVerifyRowStyles(sh) {
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return;
+
+  const values = sh.getRange(2, 1, lastRow - 1, 7).getValues();
+  for (let i = 0; i < values.length; i++) {
+    const row = i + 2;
+    const rowBg = i % 2 === 0 ? COLOR.rowEven : COLOR.rowOdd;
+    sh.getRange(row, 1, 1, 7).setBackground(rowBg);
+
+    const sent = String(values[i][4] || '');
+    const verdict = String(values[i][5] || '');
+    if (sent === '送信成功' || verdict === '本物') {
+      sh.getRange(row, 5, 1, 2)
+        .setBackground('#dcfce7')
+        .setFontColor('#166534')
+        .setFontWeight('bold');
+    } else if (sent === '送信失敗' || verdict === '本物ではない') {
+      sh.getRange(row, 5, 1, 2)
+        .setBackground('#fee2e2')
+        .setFontColor('#991b1b')
+        .setFontWeight('bold');
+    }
+  }
+  _fitSheetColumns(sh, 7);
+}
+
+function _formatSyncStatusSheet(sh) {
+  const totalCols = 2;
+  const tabColor = '#0f766e';
+
+  const hdr = sh.getRange(1, 1, 1, totalCols);
+  hdr.setBackground(tabColor)
+     .setFontColor(COLOR.headerText)
+     .setFontWeight('bold')
+     .setFontSize(11)
+     .setHorizontalAlignment('center')
+     .setVerticalAlignment('middle')
+     .setBorder(true, true, true, true, false, false,
+                '#134e4a', SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
+  sh.setRowHeight(1, 40);
+  sh.setColumnWidth(1, 180);
+  sh.setColumnWidth(2, 520);
+  sh.getRange(1, 1, 6, totalCols)
+    .setFontFamily('Noto Sans JP, Arial, sans-serif')
+    .setFontSize(11)
+    .setVerticalAlignment('middle');
+  sh.getRange(2, 1, 5, 1).setFontWeight('bold');
+  sh.setFrozenRows(1);
+  sh.setHiddenGridlines(true);
+  sh.setTabColor(tabColor);
+  _applyTableBorders(sh, totalCols, 5);
 }
 
 function _formatFailuresSheet(sh) {
   const totalCols = 7;
-  const tabColor = '#7c2d12'; // 濃いオレンジ/茶色
+  const tabColor = '#f97316';
 
   const hdr = sh.getRange(1, 1, 1, totalCols);
   hdr.setBackground(tabColor)
@@ -1112,12 +1741,7 @@ function _formatFailuresSheet(sh) {
                 '#431407', SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
   sh.setRowHeight(1, 40);
 
-  // 記録ID列はUUID（36文字）が1行で収まる幅を確保する。メールアドレス・記録IDは
-  // 実際の内容に合わせて自動調整する。
-  const colWidths = [110, 170, 150, 300, 170, 120, 250];
-  colWidths.forEach((w, i) => sh.setColumnWidth(i + 1, w));
-  _autoResizeColumnsMinWidth(sh, [7], 250);  // 記録ID
-  _autoResizeColumnsMinWidth(sh, [4], 300);  // メールアドレス
+  const colWidths = [100, 170, 160, 340, 170, 140, 280];
 
   sh.getRange(1, 1, sh.getMaxRows(), 1).setHorizontalAlignment('center'); // 端末番号
   sh.getRange(1, 2, sh.getMaxRows(), 1).setHorizontalAlignment('center'); // 報告日時
@@ -1137,18 +1761,15 @@ function _formatFailuresSheet(sh) {
     .setFontSize(11)
     .setVerticalAlignment('middle');
 
-  if (sh.getMaxRows() > 1) {
-    sh.setRowHeightsForced(2, sh.getMaxRows() - 1, 34);
-  }
-
   sh.setHiddenGridlines(true);
   _applyTableBorders(sh, totalCols, sh.getMaxRows() - 1);
   _setupBasicFilter(sh, totalCols);
   _protectHeaderRow(sh, totalCols);
-  _setStatusValidation(sh, 6, ['故障中', '返却済']);
+  _setStatusValidation(sh, 6, ['故障中', '修理済み']);
   _setHeaderNote(sh, 7, 'この故障に紐づく貸出記録の内部ID。手動で編集しないでください。');
   sh.setTabColor(tabColor);
 
+  _applyStandardSheetStyle(sh, totalCols, colWidths, null, false);
   _refreshFailuresRowStyles(sh);
 }
 
@@ -1166,18 +1787,23 @@ function _refreshFailuresRowStyles(sh) {
     const status = String(values[i][5]);
 
     sh.getRange(row, 1, 1, 7).setBackground(rowBg);
-    
+
     const statusCell = sh.getRange(row, 6);
     if (status === '故障中') {
-      statusCell.setBackground('#fee2e2').setFontColor('#991b1b').setFontWeight('bold');
-    } else {
+      sh.getRange(row, 1, 1, 7).setBackground('#fff7ed');
+      statusCell.setBackground('#ffedd5').setFontColor('#9a3412').setFontWeight('bold');
+    } else if (status === '修理済み') {
       statusCell.setBackground(COLOR.statusReturn).setFontColor(COLOR.statusReturnText).setFontWeight('bold');
+    } else {
+      // 空欄など未設定の場合はデフォルト背景・テキスト色
+      statusCell.setBackground(rowBg).setFontColor(null).setFontWeight('normal');
     }
   }
+  _fitSheetColumns(sh, 7);
 }
 
 function _formatActiveSheet(sh) {
-  const totalCols = 7;
+  const totalCols = 10;
 
   const hdr = sh.getRange(1, 1, 1, totalCols);
   hdr.setBackground(COLOR.headerActive)
@@ -1190,22 +1816,19 @@ function _formatActiveSheet(sh) {
                 '#14532d', SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
   sh.setRowHeight(1, 40);
 
-  // 記録ID・セッションIDはUUID（36文字）が1行で収まる幅を、貸出記録シートと同じ基準で確保する。
-  // メールアドレスもドメインを含めて長くなりうるため、実際の内容に合わせて自動調整する。
-  const colWidths = [250, 150, 300, 100, 110, 160, 250];
-  colWidths.forEach((w, i) => sh.setColumnWidth(i + 1, w));
-  _autoResizeColumnsMinWidth(sh, [1, 7], 250);  // 記録ID・セッションID
-  _autoResizeColumnsMinWidth(sh, [3], 300);     // メールアドレス
+  // ID・メールアドレス・日時が1行で読みやすく見える幅に統一する。
+  const colWidths = [280, 160, 80, 80, 100, 340, 100, 125, 170, 280];
   sh.getRange(1, 1, sh.getMaxRows(), 1).setHorizontalAlignment('left');
   sh.getRange(1, 2, sh.getMaxRows(), 1).setHorizontalAlignment('left');
-  sh.getRange(1, 3, sh.getMaxRows(), 1).setHorizontalAlignment('left')
+  sh.getRange(1, 3, sh.getMaxRows(), 3).setHorizontalAlignment('center');
+  sh.getRange(1, 5, sh.getMaxRows(), 1).setNumberFormat('@'); // 出席番号（先頭の0を保持）
+  sh.getRange(1, 6, sh.getMaxRows(), 1).setHorizontalAlignment('left')
                                        .setNumberFormat('@');           // メールアドレス（文字列として保持）
-  sh.getRange(1, 4, sh.getMaxRows(), 1).setHorizontalAlignment('center');
-  sh.getRange(1, 5, sh.getMaxRows(), 1).setHorizontalAlignment('center');
-  sh.getRange(1, 6, sh.getMaxRows(), 1).setHorizontalAlignment('center');
-  sh.getRange(1, 7, sh.getMaxRows(), 1).setHorizontalAlignment('left');
+  sh.getRange(1, 7, sh.getMaxRows(), 2).setHorizontalAlignment('center');
+  sh.getRange(1, 9, sh.getMaxRows(), 1).setHorizontalAlignment('center');
+  sh.getRange(1, 10, sh.getMaxRows(), 1).setHorizontalAlignment('left');
 
-  sh.getRange(2, 6, sh.getMaxRows() - 1, 1).setNumberFormat('yyyy/MM/dd HH:mm');
+  sh.getRange(2, 9, sh.getMaxRows() - 1, 1).setNumberFormat('yyyy/MM/dd HH:mm');
 
   sh.setFrozenRows(1);
   sh.setFrozenColumns(2); // 記録ID・名前は横スクロールしても常に見える
@@ -1218,18 +1841,15 @@ function _formatActiveSheet(sh) {
     .setFontSize(11)
     .setVerticalAlignment('middle');
 
-  if (sh.getMaxRows() > 1) {
-    sh.setRowHeightsForced(2, sh.getMaxRows() - 1, 34);
-  }
-
   sh.setHiddenGridlines(true);
   _applyTableBorders(sh, totalCols, sh.getMaxRows() - 1);
   _setupBasicFilter(sh, totalCols);
   _protectHeaderRow(sh, totalCols);
   _setHeaderNote(sh, 1, 'システムが自動採番する内部ID。手動で編集・削除しないでください。');
-  _setHeaderNote(sh, 7, '貸出セッションを識別する内部ID。手動で編集しないでください。');
+  _setHeaderNote(sh, 10, '貸出セッションを識別する内部ID。手動で編集しないでください。');
   sh.setTabColor(COLOR.headerActive);
 
+  _applyStandardSheetStyle(sh, totalCols, colWidths, null, false);
   _refreshActiveRowStyles(sh);
 }
 
@@ -1237,27 +1857,32 @@ function _refreshHistoryRowStyles(sh) {
   const lastRow = sh.getLastRow();
   if (lastRow < 2) return;
 
-  const dataRange = sh.getRange(2, 1, lastRow - 1, 9);
+  const dataRange = sh.getRange(2, 1, lastRow - 1, 12);
   const values    = dataRange.getValues();
 
   for (let i = 0; i < values.length; i++) {
     const row     = i + 2;
-    const status  = String(values[i][8]); // I列「状態」
+    const status  = String(values[i][11]); // L列「状態」
     const isEven  = (i % 2 === 0);
     const rowBg   = isEven ? COLOR.rowEven : COLOR.rowOdd;
 
-    sh.getRange(row, 1, 1, 9).setBackground(rowBg);
+    sh.getRange(row, 1, 1, 12).setBackground(rowBg);
 
-    sh.getRange(row, 4)
+    sh.getRange(row, 7)
       .setBackground(COLOR.deviceBg)
       .setFontColor(COLOR.deviceText)
       .setFontWeight('bold');
 
-    const statusCell = sh.getRange(row, 9);
-    if (status === '返却済') {
+    const statusCell = sh.getRange(row, 12);
+    if (status === '返却済' || status === '返却済(管理者による強制返却)' || status === '準備中を管理者が解除') {
       statusCell
         .setBackground(COLOR.statusReturn)
         .setFontColor(COLOR.statusReturnText)
+        .setFontWeight('bold');
+    } else if (status === '延滞返却') {
+      statusCell
+        .setBackground(COLOR.statusLate)
+        .setFontColor(COLOR.statusLateText)
         .setFontWeight('bold');
     } else {
       statusCell
@@ -1266,7 +1891,7 @@ function _refreshHistoryRowStyles(sh) {
         .setFontWeight('bold');
     }
 
-    sh.getRange(row, 1, 1, 9)
+    sh.getRange(row, 1, 1, 12)
       .setBorder(false, false, true, false, false, false,
                  COLOR.border, SpreadsheetApp.BorderStyle.SOLID);
   }
@@ -1281,14 +1906,14 @@ function _refreshActiveRowStyles(sh) {
     const isEven = (i % 2 === 0);
     const rowBg  = isEven ? COLOR.rowEven : COLOR.rowOdd;
 
-    sh.getRange(row, 1, 1, 7).setBackground(rowBg);
+    sh.getRange(row, 1, 1, 10).setBackground(rowBg);
 
-    sh.getRange(row, 4)
+    sh.getRange(row, 7)
       .setBackground(COLOR.deviceBg)
       .setFontColor(COLOR.deviceText)
       .setFontWeight('bold');
 
-    sh.getRange(row, 1, 1, 7)
+    sh.getRange(row, 1, 1, 10)
       .setBorder(false, false, true, false, false, false,
                  COLOR.border, SpreadsheetApp.BorderStyle.SOLID);
   }
@@ -1315,7 +1940,7 @@ function getAvailableDevice() {
 
   const usedSet = new Set();
   for (let i = 1; i < rows.length; i++) {
-    if (rows[i][3]) usedSet.add(String(rows[i][3]));
+    if (rows[i][6]) usedSet.add(String(rows[i][6]));
   }
   
   const failedSet = getFailedDevices();
@@ -1340,10 +1965,14 @@ function getLoans() {
     .map(r => ({
       id:           String(r[0]),
       name:         r[1],
-      email:        normalizeEmail(r[2]),
-      deviceId:     r[3],
-      checkoutTime: r[5] ? new Date(r[5]).toISOString() : '',
-      sessionId:    String(r[6] || ''),
+      grade:        r[2] || '',
+      className:    r[3] || '',
+      attendanceNumber: String(r[4] || '').replace(/^'/, ''),
+      email:        normalizeEmail(r[5]),
+      deviceId:     r[6],
+      dob:          r[7] || '',
+      checkoutTime: r[8] ? new Date(r[8]).toISOString() : '',
+      sessionId:    String(r[9] || ''),
     }));
 
   return { success: true, loans };
@@ -1360,13 +1989,16 @@ function getHistory() {
     .map(r => ({
       id:           String(r[0]),
       name:         r[1],
-      email:        normalizeEmail(r[2]),
-      deviceId:     r[3],
-      dob:          r[4],
-      checkoutTime: r[5] ? new Date(r[5]).toISOString() : '',
-      sessionId:    String(r[6] || ''),
-      returnTime:   r[7] ? new Date(r[7]).toISOString() : '',
-      status:       r[8]
+      grade:        r[2] || '',
+      className:    r[3] || '',
+      attendanceNumber: String(r[4] || '').replace(/^'/, ''),
+      email:        normalizeEmail(r[5]),
+      deviceId:     r[6],
+      dob:          r[7],
+      checkoutTime: r[8] ? new Date(r[8]).toISOString() : '',
+      sessionId:    String(r[9] || ''),
+      returnTime:   r[10] ? new Date(r[10]).toISOString() : '',
+      status:       r[11]
     }));
 
   return { success: true, history };
@@ -1418,7 +2050,7 @@ function forceReturnLoan(params) {
   for (let i = 1; i < activeRows.length; i++) {
     if (String(activeRows[i][0]) === String(id)) {
       targetRow = i + 1;
-      loan = { deviceId: activeRows[i][3], name: activeRows[i][1] };
+      loan = { deviceId: activeRows[i][6], name: activeRows[i][1] };
       break;
     }
   }
@@ -1430,19 +2062,20 @@ function forceReturnLoan(params) {
   const histRows = histSh.getDataRange().getValues();
   for (let i = 1; i < histRows.length; i++) {
     if (String(histRows[i][0]) === String(id)) {
-      histSh.getRange(i + 1, 8).setValue(new Date());               // 返却日時
-      histSh.getRange(i + 1, 9).setValue('返却済(管理者による強制返却)'); // 状態
+      histSh.getRange(i + 1, 11).setValue(new Date());               // 返却日時
+      histSh.getRange(i + 1, 12).setValue('返却済(管理者による強制返却)'); // 状態
       break;
     }
   }
 
   activeSh.deleteRow(targetRow);
+  _refreshHistoryRowStyles(histSh);
   return { success: true, message: `${loan.deviceId}(${loan.name})を強制的に返却済みにしました` };
 }
 
 // 履歴を1件だけ訂正する。渡されたフィールドだけを更新する。
 function editHistoryEntry(params) {
-  const { passcode, id, name, email, deviceId, checkoutTime, returnTime, status } = params;
+  const { passcode, id, name, grade, className, attendanceNumber, email, deviceId, checkoutTime, returnTime, status } = params;
   const passcodeCheck = verifyPasscodeWithLockout(passcode);
   if (!passcodeCheck.ok) return { success: false, message: passcodeCheck.message };
   if (!id) return { success: false, message: '記録IDが必要です' };
@@ -1455,17 +2088,38 @@ function editHistoryEntry(params) {
   }
   if (targetRow === -1) return { success: false, message: '対象の履歴が見つかりません' };
 
+  let nextAttendanceNumber;
+  if (attendanceNumber !== undefined) {
+    const rawAttendance = String(attendanceNumber || '').trim();
+    if (!rawAttendance) {
+      nextAttendanceNumber = '';
+    } else {
+      const parsedAttendance = /^\d{1,2}$/.test(rawAttendance) ? Number(rawAttendance) : 0;
+      if (!Number.isInteger(parsedAttendance) || parsedAttendance < 1 || parsedAttendance > 99) {
+        return { success: false, message: '出席番号は1〜99の数字で指定してください' };
+      }
+      nextAttendanceNumber = "'" + String(parsedAttendance).padStart(2, '0');
+    }
+  }
+
   if (name !== undefined && String(name).trim()) sh.getRange(targetRow, 2).setValue(String(name).trim());
-  if (email !== undefined) sh.getRange(targetRow, 3).setValue(normalizeEmail(email));
-  if (deviceId !== undefined && String(deviceId).trim()) sh.getRange(targetRow, 4).setValue(String(deviceId).trim());
+  if (grade !== undefined) sh.getRange(targetRow, 3).setValue(String(grade).trim());
+  if (className !== undefined) sh.getRange(targetRow, 4).setValue(String(className).trim());
+  if (attendanceNumber !== undefined) {
+    const attendanceCell = sh.getRange(targetRow, 5);
+    if (nextAttendanceNumber) attendanceCell.setNumberFormat('@');
+    attendanceCell.setValue(nextAttendanceNumber);
+  }
+  if (email !== undefined) sh.getRange(targetRow, 6).setValue(normalizeEmail(email));
+  if (deviceId !== undefined && String(deviceId).trim()) sh.getRange(targetRow, 7).setValue(String(deviceId).trim());
   if (checkoutTime !== undefined) {
     const d = new Date(checkoutTime);
-    if (!isNaN(d)) sh.getRange(targetRow, 6).setValue(d);
+    if (!isNaN(d)) sh.getRange(targetRow, 9).setValue(d);
   }
   if (returnTime !== undefined) {
-    sh.getRange(targetRow, 8).setValue(returnTime ? new Date(returnTime) : '');
+    sh.getRange(targetRow, 11).setValue(returnTime ? new Date(returnTime) : '');
   }
-  if (status !== undefined && String(status).trim()) sh.getRange(targetRow, 9).setValue(String(status).trim());
+  if (status !== undefined && String(status).trim()) sh.getRange(targetRow, 12).setValue(String(status).trim());
 
   return { success: true, message: '履歴を更新しました' };
 }
@@ -1507,6 +2161,46 @@ function getUsers(params) {
     restrictedUntil: r[4] || ''
   }));
   return { success: true, users };
+}
+
+// 確認メール送信時に記録した宛先の検索。POST本文で検索語を受け取るため、
+// メールアドレスをURLやアクセスログへ含めずに済む。
+function getEmailVerifications(params) {
+  const sh = getSheet(SHEET_EMAIL_VERIFY);
+  const lastRow = sh.getLastRow();
+  if (lastRow <= 1) return { success: true, records: [], total: 0, hasMore: false };
+
+  const query = String(params && params.query || '').trim().toLowerCase();
+  const parsedLimit = parseInt(params && params.limit, 10);
+  const limit = Math.min(500, Math.max(1, Number.isFinite(parsedLimit) ? parsedLimit : 200));
+  const rows = sh.getRange(2, 1, lastRow - 1, 7).getValues();
+  const matches = [];
+  rows.forEach((row, index) => {
+    const email = normalizeEmail(row[3]);
+    const name = String(row[2] || '').trim();
+    if (query && !email.includes(query) && !name.toLowerCase().includes(query)) return;
+    const timestamp = row[0];
+    matches.push({
+      rowNumber: index + 2,
+      recordedAt: timestamp instanceof Date && !isNaN(timestamp.getTime())
+        ? timestamp.toISOString()
+        : String(timestamp || ''),
+      kind: String(row[1] || ''),
+      name,
+      email,
+      result: String(row[4] || ''),
+      judgment: String(row[5] || ''),
+      reason: String(row[6] || '')
+    });
+  });
+
+  const records = matches.slice(-limit).reverse();
+  return {
+    success: true,
+    records,
+    total: matches.length,
+    hasMore: matches.length > records.length
+  };
 }
 
 // usersシートの1件を編集する(rowIdはシート上の行番号)。
@@ -1612,7 +2306,7 @@ function _sweepStalePreparations() {
       const rowId = String(activeRows[i][0] || '');
       if (!rowId) continue;
       if (histIds.has(rowId)) continue;
-      const checkoutTime = activeRows[i][5];
+      const checkoutTime = activeRows[i][8];
       if (!checkoutTime) continue;
       const diff = (now.getTime() - new Date(checkoutTime).getTime()) / 60000;
       if (diff >= STALE_MINUTES) {
@@ -1637,6 +2331,27 @@ function _sweepStalePreparations() {
 // ネストしたロック取得によるデッドロックを防ぐ。
 function _checkoutLocked(params) {
   const { name, email, dob, deviceId, sessionId } = params;
+  const settingsResult = getRemoteSettings();
+  const settings = (settingsResult && settingsResult.settings) || DEFAULT_SETTINGS;
+  const studentInfo = _normalizeCheckoutStudentInfo(params, settings);
+  if (!studentInfo.success) return studentInfo;
+  const normalizedDob = settings.returnVerifyMethod === 'student_email' ? '' : (dob ? normalizeDob(dob) : '');
+  const verifyByDob = settings.returnVerify === true && settings.returnVerifyMethod !== 'student_email';
+  if (verifyByDob && !normalizedDob) {
+    return { success: false, message: '生年月日を正しく入力してください' };
+  }
+  const fields = settings.checkoutFields || 'all';
+  const nameRequired = fields === 'all' || fields === 'name'
+    || (settings.returnVerify === true && settings.returnVerifyMethod === 'student_email');
+  const emailRequired = fields === 'all' || fields === 'email_dob' || fields === 'email_dob_manual'
+    || (settings.returnVerify === true && settings.returnVerifyMethod === 'student_email');
+  if (nameRequired || emailRequired) {
+    const normalizedEmail = normalizeEmail(email);
+    if (nameRequired && !String(name || '').trim()) return { success: false, message: '名前を入力してください' };
+    if (emailRequired && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) || normalizedEmail.length > 254)) {
+      return { success: false, message: '正しいメールアドレスを入力してください' };
+    }
+  }
 
   const activeSheet = getSheet(SHEET_ACTIVE);
   const activeRows  = activeSheet.getDataRange().getValues();
@@ -1644,16 +2359,16 @@ function _checkoutLocked(params) {
   const nEmail = email ? normalizeEmail(email) : '';
 
   for (let i = 1; i < activeRows.length; i++) {
-    const existingEmail = normalizeEmail(activeRows[i][2]);
+    const existingEmail = normalizeEmail(activeRows[i][5]);
     const existingName  = normalizeName(activeRows[i][1]);
 
     if (nEmail && existingEmail === nEmail) {
-      return { success: false, message: 'あなたはすでに端末を借りています（端末: ' + activeRows[i][3] + '）。1人1台までです。' };
+      return { success: false, message: 'あなたはすでに端末を借りています（端末: ' + activeRows[i][6] + '）。1人1台までです。' };
     }
     if (!nEmail && !existingEmail && nName && existingName === nName) {
-      return { success: false, message: 'あなたはすでに端末を借りています（端末: ' + activeRows[i][3] + '）。1人1台までです。' };
+      return { success: false, message: 'あなたはすでに端末を借りています（端末: ' + activeRows[i][6] + '）。1人1台までです。' };
     }
-    if (activeRows[i][3] === deviceId) {
+    if (activeRows[i][6] === deviceId) {
       return { success: false, message: 'その端末は現在使用中です。再度「貸出」から操作してください。' };
     }
   }
@@ -1661,33 +2376,39 @@ function _checkoutLocked(params) {
   const now          = new Date();
   const id           = Utilities.getUuid();
   const sId          = sessionId || '';
-  const normalizedDob = dob ? normalizeDob(dob) : '';
-
   try {
     const activeSh = getSheet(SHEET_ACTIVE);
-    activeSh.appendRow([id, sheetSafeText(name), email ? "'" + email : '', deviceId, normalizedDob, now, sId]);
+    activeSh.appendRow([
+      id, sheetSafeText(name), studentInfo.grade, studentInfo.className,
+      studentInfo.attendanceNumber ? "'" + studentInfo.attendanceNumber : '',
+      email ? "'" + email : '', deviceId, normalizedDob, now, sId
+    ]);
     const activeLastRow = activeSh.getLastRow();
-    activeSh.getRange(activeLastRow, 1, 1, 7)
+    activeSh.getRange(activeLastRow, 1, 1, 10)
       .setBackground((activeLastRow % 2 === 0) ? COLOR.rowEven : COLOR.rowOdd)
       .setVerticalAlignment('middle')
       .setBorder(false, false, true, false, false, false, COLOR.border, SpreadsheetApp.BorderStyle.SOLID);
-    activeSh.getRange(activeLastRow, 4)
+    activeSh.getRange(activeLastRow, 7)
       .setBackground(COLOR.deviceBg).setFontColor(COLOR.deviceText).setFontWeight('bold');
     activeSh.setRowHeight(activeLastRow, 32);
 
     const histSh = getSheet(SHEET_HISTORY);
-    histSh.appendRow([id, sheetSafeText(name), email ? "'" + email : '', deviceId, normalizedDob, now, sId, '', '貸出中']);
+    histSh.appendRow([
+      id, sheetSafeText(name), studentInfo.grade, studentInfo.className,
+      studentInfo.attendanceNumber ? "'" + studentInfo.attendanceNumber : '',
+      email ? "'" + email : '', deviceId, normalizedDob, now, sId, '', '貸出中'
+    ]);
     const histLastRow = histSh.getLastRow();
-    histSh.getRange(histLastRow, 1, 1, 9)
+    histSh.getRange(histLastRow, 1, 1, 12)
       .setBackground((histLastRow % 2 === 0) ? COLOR.rowEven : COLOR.rowOdd)
       .setVerticalAlignment('middle')
       .setBorder(false, false, true, false, false, false, COLOR.border, SpreadsheetApp.BorderStyle.SOLID);
-    histSh.getRange(histLastRow, 4)
+    histSh.getRange(histLastRow, 7)
       .setBackground(COLOR.deviceBg).setFontColor(COLOR.deviceText).setFontWeight('bold');
-    histSh.getRange(histLastRow, 9)
+    histSh.getRange(histLastRow, 12)
       .setBackground(COLOR.statusLoan).setFontColor(COLOR.statusLoanText).setFontWeight('bold');
-    histSh.getRange(histLastRow, 6, 1, 1).setNumberFormat('yyyy/MM/dd HH:mm');
-    histSh.getRange(histLastRow, 8, 1, 1).setNumberFormat('yyyy/MM/dd HH:mm');
+    histSh.getRange(histLastRow, 9, 1, 1).setNumberFormat('yyyy/MM/dd HH:mm');
+    histSh.getRange(histLastRow, 11, 1, 1).setNumberFormat('yyyy/MM/dd HH:mm');
     histSh.setRowHeight(histLastRow, 32);
   } catch (e) {
     console.error('[checkout] シート書込エラー: ' + e.message);
@@ -1734,6 +2455,40 @@ function checkout(params) {
   }
 }
 
+function _normalizeCheckoutStudentInfo(params, settings) {
+  const grade = String((params && params.grade) || '').trim();
+  const className = String((params && params.className) || '').trim();
+  const rawAttendance = String((params && params.attendanceNumber) || '').trim();
+  const patterns = Array.isArray(settings.emailPatterns) ? settings.emailPatterns : [];
+  const fields = settings.checkoutFields || 'all';
+  const required = (settings.returnVerify === true && settings.returnVerifyMethod === 'student_email')
+    || ((fields === 'all' || fields === 'email_dob') && patterns.length > 0);
+  if (!grade && !className && !rawAttendance) {
+    if (required) {
+      return { success: false, message: '学年・学級・出席番号をすべて入力してください' };
+    }
+    return { success: true, grade: '', className: '', attendanceNumber: '' };
+  }
+  if (!grade || !className || !rawAttendance) {
+    return { success: false, message: '学年・学級・出席番号をすべて入力してください' };
+  }
+  if (!patterns.some(pattern => String(pattern.label || '').trim() === grade)) {
+    return { success: false, message: '学年の選択内容が現在の設定と一致しません' };
+  }
+  const classes = Array.isArray(settings.classOptions) ? settings.classOptions.map(value => String(value).trim()) : [];
+  if (!classes.includes(className)) {
+    return { success: false, message: '学級の選択内容が現在の設定と一致しません' };
+  }
+  if (!/^\d{1,2}$/.test(rawAttendance)) {
+    return { success: false, message: '出席番号は1〜99の数字で入力してください' };
+  }
+  const number = Number(rawAttendance);
+  if (!Number.isInteger(number) || number < 1 || number > 99) {
+    return { success: false, message: '出席番号は1〜99の数字で入力してください' };
+  }
+  return { success: true, grade, className, attendanceNumber: String(number).padStart(2, '0') };
+}
+
 function checkoutPrepare(params) {
   _sweepStalePreparations();
 
@@ -1745,9 +2500,29 @@ function checkoutPrepare(params) {
     lock.waitLock(30000);
 
     const { name, email, dob, sessionId } = params;
+    const settingsResult = getRemoteSettings();
+    const settings = (settingsResult && settingsResult.settings) || DEFAULT_SETTINGS;
+    const studentInfo = _normalizeCheckoutStudentInfo(params, settings);
+    if (!studentInfo.success) return studentInfo;
+    const normalizedDob = settings.returnVerifyMethod === 'student_email' ? '' : (dob ? normalizeDob(dob) : '');
+    if (settings.returnVerify === true && settings.returnVerifyMethod !== 'student_email' && !normalizedDob) {
+      return { success: false, message: '生年月日を正しく入力してください' };
+    }
 
+    const fields = settings.checkoutFields || 'all';
+    const nameRequired = fields === 'all' || fields === 'name'
+      || (settings.returnVerify === true && settings.returnVerifyMethod === 'student_email');
+    const emailRequired = fields === 'all' || fields === 'email_dob' || fields === 'email_dob_manual'
+      || (settings.returnVerify === true && settings.returnVerifyMethod === 'student_email');
     if (!name && !email) {
       return { success: false, message: '名前またはメールアドレスが必要です' };
+    }
+    if (nameRequired && !String(name || '').trim()) return { success: false, message: '名前を入力してください' };
+    if (emailRequired) {
+      const normalizedEmail = normalizeEmail(email);
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) || normalizedEmail.length > 254) {
+        return { success: false, message: '正しいメールアドレスを入力してください' };
+      }
     }
 
     const blacklistReason = isBlacklisted(name, email);
@@ -1762,14 +2537,14 @@ function checkoutPrepare(params) {
     const usedSet = new Set();
     for (let i = 1; i < rows.length; i++) {
       const existingName = normalizeName(rows[i][1]);
-      const existingEmail = normalizeEmail(rows[i][2]);
+      const existingEmail = normalizeEmail(rows[i][5]);
       if (email && existingEmail === normalizeEmail(email)) {
-        return { success: false, message: 'あなたはすでに端末を借りています（端末: ' + rows[i][3] + '）。1人1台までです。' };
+        return { success: false, message: 'あなたはすでに端末を借りています（端末: ' + rows[i][6] + '）。1人1台までです。' };
       }
       if (!email && !existingEmail && nName && existingName === nName) {
-        return { success: false, message: 'あなたはすでに端末を借りています（端末: ' + rows[i][3] + '）。1人1台までです。' };
+        return { success: false, message: 'あなたはすでに端末を借りています（端末: ' + rows[i][6] + '）。1人1台までです。' };
       }
-      if (rows[i][3]) usedSet.add(String(rows[i][3]));
+      if (rows[i][6]) usedSet.add(String(rows[i][6]));
     }
 
     const failedSet = getFailedDevices();
@@ -1782,13 +2557,15 @@ function checkoutPrepare(params) {
     const deviceId = freeDevices[0];
     const id = Utilities.getUuid();
     const now = new Date();
-    const normalizedDob = dob ? normalizeDob(dob) : '';
-
-    sh.appendRow([id, sheetSafeText(name), email ? "'" + email : "", deviceId, normalizedDob, now, sessionId || '']);
+    sh.appendRow([
+      id, sheetSafeText(name), studentInfo.grade, studentInfo.className,
+      studentInfo.attendanceNumber ? "'" + studentInfo.attendanceNumber : '',
+      email ? "'" + email : "", deviceId, normalizedDob, now, sessionId || ''
+    ]);
     
     const lastRow = sh.getLastRow();
-    sh.getRange(lastRow, 1, 1, 7).setBackground((lastRow % 2 === 0) ? COLOR.rowEven : COLOR.rowOdd);
-    sh.getRange(lastRow, 4).setBackground(COLOR.deviceBg).setFontColor(COLOR.deviceText).setFontWeight('bold');
+    sh.getRange(lastRow, 1, 1, 10).setBackground((lastRow % 2 === 0) ? COLOR.rowEven : COLOR.rowOdd);
+    sh.getRange(lastRow, 7).setBackground(COLOR.deviceBg).setFontColor(COLOR.deviceText).setFontWeight('bold');
 
     return { success: true, loanId: id, deviceId };
 
@@ -1803,35 +2580,63 @@ function checkoutCommit(params) {
   const { loanId } = params;
   if (!loanId) return { success: false, message: 'loanIdが必要です' };
 
-  const activeSh = getSheet(SHEET_ACTIVE);
-  const activeRows = activeSh.getDataRange().getValues();
-  let loan = null;
-
-  for (let i = 1; i < activeRows.length; i++) {
-    if (String(activeRows[i][0]) === String(loanId)) {
-      loan = {
-        id: String(activeRows[i][0]),
-        name: activeRows[i][1],
-        email: activeRows[i][2],
-        deviceId: activeRows[i][3],
-        dob: activeRows[i][4],
-        checkoutTime: activeRows[i][5],
-        sessionId: activeRows[i][6]
-      };
-      break;
-    }
+  // 再送やリトライで履歴が二重に追加されないよう、確認から追記までをロックし、
+  // 既に同じ記録IDが履歴にあれば成功として返す（冪等）。
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+  } catch (e) {
+    return { success: false, message: 'サーバーが混雑しています。しばらくしてからもう一度お試しください' };
   }
 
-  if (!loan) return { success: false, message: '貸出予約が見つかりません' };
+  try {
+    const activeSh = getSheet(SHEET_ACTIVE);
+    const activeRows = activeSh.getDataRange().getValues();
+    let loan = null;
 
-  const histSh = getSheet(SHEET_HISTORY);
-  histSh.appendRow([loan.id, loan.name, loan.email, loan.deviceId, loan.dob, loan.checkoutTime, loan.sessionId, '', '貸出中']);
-  
-  const lastRow = histSh.getLastRow();
-  histSh.getRange(lastRow, 1, 1, 9).setBackground((lastRow % 2 === 0) ? COLOR.rowEven : COLOR.rowOdd);
-  histSh.getRange(lastRow, 9).setBackground(COLOR.statusLoan).setFontColor(COLOR.statusLoanText).setFontWeight('bold');
+    for (let i = 1; i < activeRows.length; i++) {
+      if (String(activeRows[i][0]) === String(loanId)) {
+        loan = {
+          id: String(activeRows[i][0]),
+          name: activeRows[i][1],
+          grade: activeRows[i][2],
+          className: activeRows[i][3],
+          attendanceNumber: String(activeRows[i][4] || '').replace(/^'/, ''),
+          email: activeRows[i][5],
+          deviceId: activeRows[i][6],
+          dob: activeRows[i][7],
+          checkoutTime: activeRows[i][8],
+          sessionId: activeRows[i][9]
+        };
+        break;
+      }
+    }
 
-  return { success: true };
+    if (!loan) return { success: false, message: '貸出予約が見つかりません' };
+
+    const histSh = getSheet(SHEET_HISTORY);
+    const histRows = histSh.getDataRange().getValues();
+    for (let i = 1; i < histRows.length; i++) {
+      if (String(histRows[i][0]) === String(loanId)) {
+        return { success: true, alreadyCommitted: true };
+      }
+    }
+
+    histSh.appendRow([
+      loan.id, loan.name, loan.grade || '', loan.className || '',
+      loan.attendanceNumber ? "'" + loan.attendanceNumber : '',
+      loan.email, loan.deviceId, loan.dob, loan.checkoutTime, loan.sessionId, '', '貸出中'
+    ]);
+
+    const lastRow = histSh.getLastRow();
+    histSh.getRange(lastRow, 1, 1, 12).setBackground((lastRow % 2 === 0) ? COLOR.rowEven : COLOR.rowOdd);
+    histSh.getRange(lastRow, 7).setBackground(COLOR.deviceBg).setFontColor(COLOR.deviceText).setFontWeight('bold');
+    histSh.getRange(lastRow, 12).setBackground(COLOR.statusLoan).setFontColor(COLOR.statusLoanText).setFontWeight('bold');
+
+    return { success: true };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function checkoutAuto(params) {
@@ -1867,7 +2672,7 @@ function checkoutAuto(params) {
 
     const usedSet = new Set();
     for (let i = 1; i < rows.length; i++) {
-      if (rows[i][3]) usedSet.add(String(rows[i][3]));
+      if (rows[i][6]) usedSet.add(String(rows[i][6]));
     }
 
     const failedSet = getFailedDevices();
@@ -1891,13 +2696,56 @@ function checkoutAuto(params) {
   }
 }
 
+// 返却前の本人確認を通ったことを、貸出ID単位で短時間だけ保持する。
+// 返却確認(returnVerify)と返却確定(returnComplete)が別リクエストでも
+// 検証済みであることを引き継げるようにする。
+const RETURN_VERIFY_PROP_PREFIX = 'RETURN_VERIFY_';
+const RETURN_VERIFY_TTL_MS = 10 * 60 * 1000;
+
+function _returnVerifyKey(loanId) {
+  return RETURN_VERIFY_PROP_PREFIX + String(loanId);
+}
+
+function _pruneReturnVerifyProps(props, nowMs) {
+  const all = props.getProperties();
+  Object.keys(all).forEach(key => {
+    if (key.indexOf(RETURN_VERIFY_PROP_PREFIX) !== 0) return;
+    const ts = Number(all[key]);
+    if (!Number.isFinite(ts) || nowMs - ts > RETURN_VERIFY_TTL_MS) props.deleteProperty(key);
+  });
+}
+
+function _markReturnVerified(loanId) {
+  const props = PropertiesService.getScriptProperties();
+  const now = Date.now();
+  _pruneReturnVerifyProps(props, now);
+  props.setProperty(_returnVerifyKey(loanId), String(now));
+}
+
+function _isReturnVerified(loanId) {
+  const props = PropertiesService.getScriptProperties();
+  const key = _returnVerifyKey(loanId);
+  const raw = props.getProperty(key);
+  if (!raw) return false;
+  const ts = Number(raw);
+  if (!Number.isFinite(ts) || Date.now() - ts > RETURN_VERIFY_TTL_MS) {
+    props.deleteProperty(key);
+    return false;
+  }
+  return true;
+}
+
+function _clearReturnVerified(loanId) {
+  PropertiesService.getScriptProperties().deleteProperty(_returnVerifyKey(loanId));
+}
+
 function returnVerify(params) {
   const blockMsg = _modeBlockMessage('return');
   if (blockMsg) return { success: false, message: blockMsg };
 
-  const { loanId, dob } = params;
+  const { loanId, dob, grade, className, attendanceNumber, email } = params;
 
-  if (!loanId || !dob) {
+  if (!loanId) {
     return { success: false, message: '必要な情報が不足しています' };
   }
 
@@ -1908,13 +2756,16 @@ function returnVerify(params) {
 
   for (let i = 1; i < rows.length; i++) {
     if (String(rows[i][0]) === String(loanId)) {
-      storedDob = String(rows[i][4]);
+      storedDob = String(rows[i][7]);
       loan = {
         id:           String(rows[i][0]),
         name:         rows[i][1],
-        email:        normalizeEmail(rows[i][2]),
-        deviceId:     rows[i][3],
-        checkoutTime: rows[i][5] ? new Date(rows[i][5]).toISOString() : '',
+        grade:        rows[i][2] || '',
+        className:    rows[i][3] || '',
+        attendanceNumber: String(rows[i][4] || '').replace(/^'/, ''),
+        email:        normalizeEmail(rows[i][5]),
+        deviceId:     rows[i][6],
+        checkoutTime: rows[i][8] ? new Date(rows[i][8]).toISOString() : '',
       };
       break;
     }
@@ -1924,14 +2775,37 @@ function returnVerify(params) {
     return { success: false, message: '貸出記録が見つかりません' };
   }
 
-  const skipVerify = (dob === 'SKIP');
-  const recordDob = normalizeDob(storedDob);
-
-  if (!skipVerify) {
-    const inputDob  = normalizeDob(dob);
-      if (!recordDob || !inputDob || inputDob !== recordDob) {
-      return { success: false, message: '生年月日が一致しません。もう一度確認してください' };
+  const settingsResult = getRemoteSettings();
+  const settings = (settingsResult && settingsResult.settings) || DEFAULT_SETTINGS;
+  if (settings.returnVerify === true) {
+    const hasStudentIdentity = loan.grade && loan.className && loan.attendanceNumber && loan.email;
+    const recordDob = normalizeDob(storedDob);
+    if (recordDob) {
+      const inputDob = normalizeDob(dob);
+      if (!inputDob || inputDob !== recordDob) {
+        return { success: false, message: '生年月日が貸出時の情報と一致しません。もう一度確認してください' };
+      }
+    } else if (hasStudentIdentity) {
+      const rawAttendance = String(attendanceNumber || '').trim();
+      const normalizedAttendance = /^\d{1,2}$/.test(rawAttendance)
+        && Number(rawAttendance) >= 1 && Number(rawAttendance) <= 99
+        ? String(Number(rawAttendance)).padStart(2, '0')
+        : '';
+      const storedAttendance = String(loan.attendanceNumber || '').trim();
+      const normalizedStoredAttendance = /^\d{1,2}$/.test(storedAttendance)
+        && Number(storedAttendance) >= 1 && Number(storedAttendance) <= 99
+        ? String(Number(storedAttendance)).padStart(2, '0')
+        : '';
+      if (String(grade || '').trim() !== String(loan.grade).trim()
+        || String(className || '').trim() !== String(loan.className).trim()
+        || normalizedAttendance !== normalizedStoredAttendance
+        || normalizeEmail(email) !== normalizeEmail(loan.email)) {
+        return { success: false, message: '入力内容が貸出時の情報と一致しません。もう一度確認してください' };
+      }
+    } else {
+      return { success: false, message: 'この貸出記録には本人確認情報がありません。管理者にお知らせください' };
     }
+    _markReturnVerified(loanId);
   }
 
   return { success: true, loan };
@@ -1962,8 +2836,9 @@ function returnComplete(params) {
         targetRow = i + 1;
         loan = {
           name:      rows[i][1],
-          email:     normalizeEmail(rows[i][2]),
-          deviceId:  rows[i][3],
+          email:     normalizeEmail(rows[i][5]),
+          deviceId:  rows[i][6],
+          checkoutTime: rows[i][8],
         };
         break;
       }
@@ -1984,17 +2859,30 @@ function returnComplete(params) {
         if (typeof remote.settings.returnDeadlineMinute === 'number') deadlineMinute = remote.settings.returnDeadlineMinute;
       }
     } catch (e) {
-      console.error('[returnComplete] 返却期限設定の取得に失敗しました。既定値(16:00)を使用します: ' + e.message);
+      console.error('[returnComplete] 返却期限設定の取得に失敗しました。既定値(17:00)を使用します: ' + e.message);
     }
-    const nowMinutes = now.getHours() * 60 + now.getMinutes();
     const grace = (remote && remote.success && remote.settings && typeof remote.settings.gracePeriodMinutes === 'number') ? remote.settings.gracePeriodMinutes : 0;
-    const deadlineMinutes = deadlineHour * 60 + deadlineMinute + grace;
-    const isLate = nowMinutes >= deadlineMinutes;
+    // 期限は「貸出日時の当日の締切時刻（過ぎていれば翌日）＋猶予」で判定する。
+    // 時刻だけを比べると、金曜に貸して月曜に返した場合でも当日返却と
+    // 誤判定されるため、ローカルDBの getLoanDeadline と同じ規則にそろえる。
+    let isLate = false;
+    const checkout = new Date(loan.checkoutTime);
+    if (!isNaN(checkout.getTime())) {
+      const deadline = new Date(checkout);
+      deadline.setHours(deadlineHour, deadlineMinute, 0, 0);
+      if (deadline <= checkout) deadline.setDate(deadline.getDate() + 1);
+      deadline.setMinutes(deadline.getMinutes() + grace);
+      isLate = now > deadline;
+    }
+
+    const effectiveSettings = (remote && remote.success && remote.settings) ? remote.settings : DEFAULT_SETTINGS;
+    if (effectiveSettings.returnVerify === true && !_isReturnVerified(loanId)) {
+      return { success: false, message: '返却前に本人確認を完了してください' };
+    }
 
     try {
       if (isLate && (loan.email || loan.name)) {
-        const s = (remote && remote.success && remote.settings) ? remote.settings : DEFAULT_SETTINGS;
-        processOverdue(loan.name, loan.email, s);
+        processOverdue(loan.name, loan.email, effectiveSettings);
       }
     } catch (e) {
       console.error('[returnComplete] processOverdue エラー: ' + e.message);
@@ -2007,8 +2895,8 @@ function returnComplete(params) {
       for (let i = 1; i < histRows.length; i++) {
         if (String(histRows[i][0]) === String(loanId)) {
           const histRow = i + 1;
-          histSheet.getRange(histRow, 8).setValue(now).setNumberFormat('yyyy/MM/dd HH:mm');
-          histSheet.getRange(histRow, 9).setValue(isLate ? '延滞返却' : '返却済')
+          histSheet.getRange(histRow, 11).setValue(now).setNumberFormat('yyyy/MM/dd HH:mm');
+          histSheet.getRange(histRow, 12).setValue(isLate ? '延滞返却' : '返却済')
             .setBackground(isLate ? '#fee2e2' : COLOR.statusReturn)
             .setFontColor(isLate ? '#991b1b' : COLOR.statusReturnText)
             .setFontWeight('bold');
@@ -2026,6 +2914,7 @@ function returnComplete(params) {
 
     sh.deleteRow(targetRow);
     _refreshActiveRowStyles(sh);
+    _clearReturnVerified(loanId);
 
     try {
       if (params.isDamaged === true || params.isDamaged === 'true') {
@@ -2044,6 +2933,17 @@ function returnComplete(params) {
   } finally {
     lock.releaseLock();
   }
+}
+
+function _automaticRestrictionExpiry(months, fromDate) {
+  const start = fromDate || new Date();
+  const expiry = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1);
+  const originalDay = expiry.getDate();
+  expiry.setDate(1);
+  expiry.setMonth(expiry.getMonth() + months);
+  expiry.setDate(Math.min(originalDay,
+    new Date(expiry.getFullYear(), expiry.getMonth() + 1, 0).getDate()));
+  return expiry;
 }
 
 function processOverdue(name, email, settings) {
@@ -2079,13 +2979,18 @@ function processOverdue(name, email, settings) {
     sh.getRange(userRow, 3).setValue(overdueCount);
   }
 
-  const threshold = settings.blThreshold || 3;
-  if (overdueCount >= threshold) {
+  const threshold = Math.max(1, parseInt(settings.blThreshold, 10) || 1);
+  // 旧実装はペナルティ発生時に延滞回数を0へ戻していた。累計を保持し、
+  // しきい値に到達するたびにペナルティを加算する。
+  if (overdueCount === 1 && penaltyCount > 0) {
+    overdueCount = penaltyCount * threshold + 1;
+    sh.getRange(userRow, 3).setValue(overdueCount);
+  }
+  if (overdueCount >= threshold * (penaltyCount + 1)) {
     penaltyCount++;
     sh.getRange(userRow, 4).setValue(penaltyCount);
-    sh.getRange(userRow, 3).setValue(0);
 
-    const durationMonths = settings.blDuration || 1;
+    const durationMonths = parseInt(settings.blDuration, 10) || 1;
     let finalDuration = durationMonths;
     let isPermanent = false;
 
@@ -2094,15 +2999,14 @@ function processOverdue(name, email, settings) {
       else finalDuration = durationMonths * 2;
     }
 
-    const expiry = new Date();
-    expiry.setMonth(expiry.getMonth() + finalDuration);
-    sh.getRange(userRow, 5).setValue(expiry);
+    const expiry = _automaticRestrictionExpiry(finalDuration);
+    sh.getRange(userRow, 5).setValue(isPermanent ? 'PERMANENT' : expiry);
 
     addBlacklist({
       passcode: 'internal',
       email,
       name,
-      reason: `無断延滞 ${threshold}回累積による自動登録`,
+      reason: `無断延滞 ${overdueCount}回累積による自動登録`,
       expiry: isPermanent ? 'PERMANENT' : expiry,
       penaltyCount
     });
@@ -2433,29 +3337,14 @@ function _statusBadgeHtml(text, kind) {
 
 /* -------------------- ① 即時アラート：延滞（15分ごとの巡回チェック） -------------------- */
 
-// 通知先メールアドレスが未設定の場合、GASスクリプトのオーナー(このプロジェクトを
-// デプロイした先生のGoogleアカウント)へ自動的にフォールバックする。
-// これにより「メールアドレスを一度も設定していない」状態でも、専門知識なしで
-// 異常が起きた時に誰か(少なくともシステムを作った本人)に通知が届くようにする。
-// 明示的に notifyEmailAddress / teacherReportAddress を設定すれば、そちらが優先される。
+// 宛先は管理者が設定したアドレスだけを使う。GAS実行アカウントへ
+// 自動送信・フォールバックしない。
 function _resolveNotifyRecipients(settings) {
-  const explicit = String((settings && settings.notifyEmailAddress) || '').trim();
-  if (explicit) return explicit;
-  try {
-    return Session.getEffectiveUser().getEmail() || '';
-  } catch (e) {
-    return '';
-  }
+  return String((settings && settings.notifyEmailAddress) || '').trim();
 }
 
 function _resolveTeacherReportRecipients(settings) {
-  const explicit = String((settings && settings.teacherReportAddress) || '').trim();
-  if (explicit) return explicit;
-  try {
-    return Session.getEffectiveUser().getEmail() || '';
-  } catch (e) {
-    return '';
-  }
+  return String((settings && settings.teacherReportAddress) || '').trim();
 }
 
 const NOTIFY_TRIGGER_HANDLER = 'checkAndNotifyOverdueOrFailures';
@@ -2466,18 +3355,17 @@ const NOTIFY_TRIGGER_INTERVAL_MINUTES = 15;
 // 無効ならこの機能用のトリガーを削除する。常に既存の同名トリガーは
 // 一旦すべて削除してから必要な場合のみ作り直すため、多重登録は起きない。
 //
-// 宛先メールアドレスが未入力でも、_resolveNotifyRecipients() が
-// GASオーナーのアドレスへ自動フォールバックするため、トリガー自体は
-// 「有効フラグがオンかどうか」だけで判断する(宛先の有無では判断しない)。
-function _syncOverdueEmailTrigger(settings) {
-  const triggers = ScriptApp.getProjectTriggers();
+// 宛先が明示されていない場合はトリガーも作成しない。
+function _syncOverdueEmailTrigger(settings, triggers) {
+  triggers = triggers || ScriptApp.getProjectTriggers();
   triggers.forEach(t => {
     if (t.getHandlerFunction() === NOTIFY_TRIGGER_HANDLER) {
       ScriptApp.deleteTrigger(t);
     }
   });
 
-  if (settings && settings.notifyEmailEnabled && settings.notifyOnOverdue !== false) {
+  if (settings && settings.notifyEmailEnabled && settings.notifyOnOverdue !== false &&
+      _resolveNotifyRecipients(settings)) {
     ScriptApp.newTrigger(NOTIFY_TRIGGER_HANDLER)
       .timeBased()
       .everyMinutes(NOTIFY_TRIGGER_INTERVAL_MINUTES)
@@ -2507,7 +3395,7 @@ function _findOverdueLoans(settings) {
   const loansResult = getLoans();
   const loans = (loansResult && loansResult.loans) || [];
 
-  const dHour = typeof settings.returnDeadlineHour === 'number' ? settings.returnDeadlineHour : 16;
+  const dHour = typeof settings.returnDeadlineHour === 'number' ? settings.returnDeadlineHour : 17;
   const dMin = typeof settings.returnDeadlineMinute === 'number' ? settings.returnDeadlineMinute : 0;
   const grace = typeof settings.gracePeriodMinutes === 'number' ? settings.gracePeriodMinutes : 0;
 
@@ -2556,7 +3444,11 @@ function checkAndNotifyOverdueOrFailures() {
   }
 
   try {
-    _sendOverdueAlertEmail(recipients, overdueLoans, false);
+    const sent = _sendOverdueAlertEmail(recipients, overdueLoans, false);
+    if (!sent) {
+      console.error('[checkAndNotifyOverdueOrFailures] メールを送信できなかったため、通知状態を更新しません: ' + overdueIds.length + '件');
+      return;
+    }
     _setNotifyState({ overdueIds, lastSentAt: new Date().toISOString() });
   } catch (e) {
     console.error('[checkAndNotifyOverdueOrFailures] メール送信エラー: ' + e.message);
@@ -2596,7 +3488,7 @@ function _sendOverdueAlertEmail(recipients, overdueLoans, isTest) {
   const plain = `延滞中の端末が ${overdueLoans.length} 件あります（${dateLabel} 時点）\n\n` +
     plainLines.join('\n') + '\n\n詳細: ' + getSpreadsheetUrl();
 
-  _sendRecipients(recipients, subject, plain, html);
+  return _sendRecipients(recipients, subject, plain, html);
 }
 
 /* -------------------- ① 即時アラート：故障報告・ブラックリスト登録（イベント発生時） -------------------- */
@@ -2847,6 +3739,31 @@ function _sendUserActionEmailOnce(eventId, sendEmail) {
   }
 }
 
+// 送信結果を「メールアドレス検証」シートへ1行追記する。
+// 記録は貸出・返却確認メールが運用設定でONのときだけ要求される
+// (params.recordVerification。ON/OFFの判定は呼び出し元の local-db/email_queue.js
+//  がローカルの運用設定 notifyUserOnCheckout / notifyUserOnReturn で行う)。
+// 追記に失敗してもメール送信の成否には影響させない(記録はあくまで副次的)。
+function _recordEmailVerification(params, result, reason) {
+  try {
+    if (!params || params.recordVerification !== true) return;
+    const sh = getSheet(SHEET_EMAIL_VERIFY);
+    const success = result === 'success';
+    sh.appendRow([
+      new Date(),
+      params.kind === 'return' ? '返却' : '貸出',
+      sheetSafeText(params.name),
+      params.email ? "'" + params.email : '',
+      success ? '送信成功' : '送信失敗',
+      success ? '本物' : '本物ではない',
+      success ? '' : sheetSafeText(reason)
+    ]);
+    _refreshEmailVerifyRowStyles(sh);
+  } catch (e) {
+    console.warn('[_recordEmailVerification] 送信結果の記録に失敗しました(メール送信の成否には影響しません): ' + e.message);
+  }
+}
+
 function sendUserActionEmail(params) {
   // syncFromLocal と同じく、同一実行内で認証済みのトークンを優先する。
   const expectedToken = _currentSyncToken();
@@ -2889,13 +3806,21 @@ function sendUserActionEmail(params) {
       name: '端末貸出管理システム'
     });
     if (params.idempotencyKey) {
-      return _sendUserActionEmailOnce(params.idempotencyKey, sendEmail);
+      const result = _sendUserActionEmailOnce(params.idempotencyKey, sendEmail);
+      // 同じキュー行の再送(重複)は最初の実行で記録済みなので二重計上しない。
+      if (result && result.success && !result.duplicate) _recordEmailVerification(params, 'success');
+      return result;
     }
     sendEmail();
+    _recordEmailVerification(params, 'success');
     return { success: true };
   } catch (e) {
     const _m = String((e && e.message) || e);
     const _code = /too many times|quota|exceeded/i.test(_m) ? 'QUOTA' : (/invalid email|invalid recipient/i.test(_m) ? 'INVALID_RECIPIENT' : undefined);
+    // 「本当のメールアドレスかどうか」を分けるのは、宛先そのものが不正と
+    // 判明した場合だけ。日送信上限や一時的な障害はアドレスの良し悪しと
+    // 無関係なので記録しない(それらは再送の結果がそのまま残る)。
+    if (_code === 'INVALID_RECIPIENT') _recordEmailVerification(params, 'failure', _m);
     return { success: false, message: 'メール送信に失敗しました: ' + _m, errorCode: _code };
   }
 }
@@ -2918,18 +3843,16 @@ function _parseHhMm(s) {
 // 1日1回のトリガーを作成する（複数時刻を設定した場合はその数だけ作成）。
 // 常に既存の同名トリガーを一旦すべて削除してから作り直すため多重登録は起きない。
 //
-// 宛先メールアドレスが未入力でも _resolveTeacherReportRecipients() が
-// GASオーナーのアドレスへ自動フォールバックするため、トリガー自体は
-// 有効フラグのみで判断する。
-function _syncTeacherReportTriggers(settings) {
-  const triggers = ScriptApp.getProjectTriggers();
+// 宛先が明示されていない場合はトリガーも作成しない。
+function _syncTeacherReportTriggers(settings, triggers) {
+  triggers = triggers || ScriptApp.getProjectTriggers();
   triggers.forEach(t => {
     if (t.getHandlerFunction() === TEACHER_REPORT_TRIGGER_HANDLER) {
       ScriptApp.deleteTrigger(t);
     }
   });
 
-  if (!settings || !settings.teacherReportEnabled) return;
+  if (!settings || !settings.teacherReportEnabled || !_resolveTeacherReportRecipients(settings)) return;
 
   const times = Array.isArray(settings.teacherReportTimes) ? settings.teacherReportTimes : [];
   const validTimes = times.map(_parseHhMm).filter(Boolean).slice(0, TEACHER_REPORT_MAX_TIMES);
@@ -3093,7 +4016,7 @@ function sendTestEmail(params) {
     if (type === 'teacherReport') {
       const recipients = _resolveTeacherReportRecipients(settings);
       if (!recipients) {
-        return { success: false, message: '送信先メールアドレスを解決できませんでした（宛先未入力かつGASオーナーのアドレス取得にも失敗しました）。' };
+        return { success: false, message: '送信先メールアドレスが設定されていません。' };
       }
       const payload = _gatherStatusReportPayload();
       const sent = _sendStatusReportEmail(recipients, payload, { isTest: true, accentColor: '#0f172a' });
@@ -3104,17 +4027,18 @@ function sendTestEmail(params) {
     if (type === 'overdue') {
       const recipients = _resolveNotifyRecipients(settings);
       if (!recipients) {
-        return { success: false, message: '送信先メールアドレスを解決できませんでした（宛先未入力かつGASオーナーのアドレス取得にも失敗しました）。' };
+        return { success: false, message: '送信先メールアドレスが設定されていません。' };
       }
       const overdueLoans = _findOverdueLoans(settings);
-      _sendOverdueAlertEmail(recipients, overdueLoans, true);
+      const sent = _sendOverdueAlertEmail(recipients, overdueLoans, true);
+      if (!sent) return { success: false, message: 'テストメール（延滞アラート）を送信できませんでした。送信可能数の上限や宛先を確認してください。' };
       return { success: true, message: 'テストメール（延滞アラート）を送信しました。送信先: ' + recipients + (overdueLoans.length === 0 ? '（現在延滞中の端末はありません）' : '') };
     }
 
     // type === 'instant'（既定）: 即時アラートの宛先へ、現在の状況スナップショットを送る
     const recipients = _resolveNotifyRecipients(settings);
     if (!recipients) {
-      return { success: false, message: '送信先メールアドレスを解決できませんでした（宛先未入力かつGASオーナーのアドレス取得にも失敗しました）。' };
+      return { success: false, message: '送信先メールアドレスが設定されていません。' };
     }
     const payload = _gatherStatusReportPayload();
     const sent = _sendStatusReportEmail(recipients, payload, { isTest: true, accentColor: '#b91c1c' });
@@ -3430,7 +4354,7 @@ function resolveFailure(params) {
     if (rows[i][0] === deviceId && rows[i][5] === '故障中') {
       const row = i + 1;
       sh.getRange(row, 5).setValue(new Date());
-      sh.getRange(row, 6).setValue('完了');
+      sh.getRange(row, 6).setValue('修理済み');
       found = true;
     }
   }
@@ -3485,6 +4409,10 @@ const RS_MAX_KEYS = 40;
 const RS_REQ_COLS = 12; // A..L
 // 依頼シートの列番号(1始まり)
 const RS_COL = { id: 1, created: 2, by: 3, note: 4, summary: 5, stateLabel: 6, decidedAt: 7, decidedBy: 8, result: 9, expires: 10, json: 11, state: 12 };
+
+function _rsFitColumns(sh, totalCols) {
+  _fitSheetColumns(sh, totalCols);
+}
 const RS_STATE_LABELS = {
   sent: '送信待ち（教室PCがまだ取得していません）',
   received: '承認待ち（教室PCに届いています）',
@@ -3502,6 +4430,8 @@ const RS_SCHEMA = {
   maintenanceMode:           { label: 'メンテナンスモード', group: '貸出の制御', type: 'bool' },
   lendingSuspended:          { label: '貸出の一時休止', group: '貸出の制御', type: 'bool' },
   lendingSuspendedUntil:     { label: '貸出休止の終了日', group: '貸出の制御', type: 'date' },
+  overdueGlobalSuspensionEnabled: { label: '延滞時の全体自動停止', group: '貸出の制御', type: 'bool', autoApplyAllowed: false },
+  overdueGlobalSuspensionDays: { label: '延滞時の全体停止期間', group: '貸出の制御', type: 'int', min: 1, max: 365, unit: '日', autoApplyAllowed: false },
   returnDeadlineHour:        { label: '返却期限（時）', group: '返却期限', type: 'int', min: 0, max: 23, unit: '時' },
   returnDeadlineMinute:      { label: '返却期限（分）', group: '返却期限', type: 'int', min: 0, max: 59, unit: '分' },
   gracePeriodMinutes:        { label: '猶予時間', group: '返却期限', type: 'int', min: 0, max: 60, unit: '分' },
@@ -3510,12 +4440,16 @@ const RS_SCHEMA = {
   blReoffense:               { label: '再犯時の扱い', group: '延滞・制限', type: 'enum',
                                options: [{ value: 'double', label: '期間を2倍にする' }, { value: 'permanent', label: '無期限にする' }] },
   returnVerify:              { label: '返却時の本人確認', group: '貸出・返却', type: 'bool' },
+  returnVerifyMethod:        { label: '返却時の本人確認方式', group: '貸出・返却', type: 'enum',
+                               options: [{ value: 'dob', label: '生年月日' }, { value: 'student_email', label: '学年・学級・出席番号＋メールアドレス' }] },
   checkoutFields:            { label: '貸出時の入力項目', group: '貸出・返却', type: 'enum',
-                               options: [{ value: 'all', label: '全項目' }, { value: 'name', label: '名前のみ' }, { value: 'email_dob', label: 'メールアドレスと生年月日' }] },
+                               options: [{ value: 'all', label: '全項目' }, { value: 'name', label: '名前のみ' }, { value: 'email_dob', label: 'メールアドレス' }, { value: 'email_dob_manual', label: 'メールアドレス直接入力' }] },
+  classOptions:              { label: '学級の選択肢', group: '貸出・返却', type: 'stringList', maxItems: 20, autoApplyAllowed: false },
   emailPatterns:             { label: '生徒メールアドレス形式', group: '貸出・返却', type: 'patternList', maxItems: 20, autoApplyAllowed: false },
   logoutCameraCheckEnabled:  { label: '返却時のログアウト確認（カメラ自動）', group: '貸出・返却', type: 'bool' },
   deviceRestMinutes:         { label: '端末の充電待ち時間', group: '貸出・返却', type: 'int', min: 0, max: 240, unit: '分' },
   idleTimeoutEnabled:        { label: '無操作タイムアウト', group: '貸出・返却', type: 'bool' },
+  idleTimeoutMinutes:        { label: '無操作タイムアウト時間', group: '貸出・返却', type: 'int', min: 1, max: 60, unit: '分' },
   recordingRetentionEnabled: { label: '録画の自動削除', group: '録画', type: 'bool' },
   recordingRetentionDays:    { label: '録画の保存日数', group: '録画', type: 'int', min: 1, max: 365, unit: '日' },
   notifyEmailEnabled:        { label: '即時アラートメール', group: '通知', type: 'bool' },
@@ -3528,7 +4462,6 @@ const RS_SCHEMA = {
   teacherReportTimes:        { label: '定期レポートの送信時刻', group: '通知', type: 'timeList', maxItems: 6 },
   notifyUserOnCheckout:      { label: '貸出完了メール（生徒宛）', group: '通知', type: 'bool' },
   notifyUserOnReturn:        { label: '返却完了メール（生徒宛）', group: '通知', type: 'bool' },
-  boardEnabled:              { label: '貸出状況ボードの表示', group: 'ボード', type: 'bool' },
   boardSlideIntervalSec:     { label: 'ボードの表示時間', group: 'ボード', type: 'int', min: 3, max: 60, unit: '秒' },
   boardShowBlacklist:        { label: 'ボードに制限中の利用者を表示', group: 'ボード', type: 'bool' },
   doorUnlockDurations:       { label: '扉ごとの解錠時間', group: '端末・セキュリティ', type: 'intList', count: 12, min: 100, max: 15000, unit: 'ms', autoApplyAllowed: false },
@@ -3597,6 +4530,23 @@ function _rsNormalize(def, raw) {
     }
     return { ok: true, value: emails.join(',') };
   }
+  if (def.type === 'stringList') {
+    const values = Array.isArray(raw)
+      ? raw.map(function (value) { return String(value).trim(); }).filter(Boolean)
+      : String(raw == null ? '' : raw).split(/[,、\n]+/).map(function (value) { return value.trim(); }).filter(Boolean);
+    const seen = Object.create(null);
+    const duplicate = values.some(function (value) {
+      const normalized = value.toLocaleLowerCase();
+      if (seen[normalized]) return true;
+      seen[normalized] = true;
+      return false;
+    });
+    if (values.length < 1 || values.length > def.maxItems ||
+        values.some(function (value) { return value.length > 12; }) || duplicate) {
+      return { ok: false, error: '重複のない1〜' + def.maxItems + '件の学級名（各12文字以内）を指定してください' };
+    }
+    return { ok: true, value: values.join(',') };
+  }
   if (def.type === 'intList') {
     const values = Array.isArray(raw) ? raw : typeof raw === 'string'
       ? raw.split(/[,、\s]+/).filter(Boolean).map(Number) : null;
@@ -3657,6 +4607,7 @@ function _rsDisplay(def, wire) {
 // 現在値(ローカルから同期された設定)を wire値に直す
 function _rsWireFromSetting(def, stored) {
   if (def.type === 'timeList') return Array.isArray(stored) ? stored.join(',') : String(stored == null ? '' : stored);
+  if (def.type === 'stringList') return Array.isArray(stored) ? stored.join(',') : String(stored == null ? '' : stored);
   if (def.type === 'date' && !stored) return 'unlimited';
   return stored;
 }
@@ -3680,7 +4631,11 @@ function _rsCanonicalMessage(r) {
 }
 
 function _rsSign(token, r) {
-  const bytes = Utilities.computeHmacSha256Signature(_rsCanonicalMessage(r), String(token).trim());
+  const bytes = Utilities.computeHmacSha256Signature(
+    _rsCanonicalMessage(r),
+    String(token).trim(),
+    Utilities.Charset.UTF_8
+  );
   return bytes.map(function (b) { return ('0' + ((b < 0 ? b + 256 : b) & 0xff).toString(16)).slice(-2); }).join('');
 }
 
@@ -3706,11 +4661,6 @@ function _rsCollectChanges(rows, currentSettings) {
   return { changes: changes, errors: errors, unchanged: unchanged };
 }
 
-function _rsIso(v) {
-  if (v instanceof Date) return v.toISOString();
-  return String(v == null ? '' : v);
-}
-
 function _rsFmt(iso) {
   const t = Date.parse(iso);
   if (!isFinite(t)) return String(iso || '');
@@ -3732,14 +4682,39 @@ function _rsRequestSheet() {
   if (sh) return sh;
   sh = ss.insertSheet(SHEET_RS_REQUESTS);
   sh.appendRow(['依頼ID', '依頼日時', '依頼者', 'メモ', '変更内容', '状態', '決定日時', '決定者', '結果', '有効期限', '依頼データ（編集禁止）', '状態コード']);
-  sh.setFrozenRows(1);
-  sh.getRange(1, 1, 1, RS_REQ_COLS).setFontWeight('bold').setBackground('#1e3a8a').setFontColor('#ffffff');
-  sh.getRange(2, 1, 998, RS_REQ_COLS).setNumberFormat('@'); // 日時文字列を日付へ自動変換させない
-  sh.setColumnWidth(RS_COL.summary, 420);
-  sh.setColumnWidth(RS_COL.stateLabel, 260);
-  sh.hideColumns(RS_COL.json, 2);
-  sh.setTabColor('#7c3aed');
+  _formatRemoteSettingsRequestSheet(sh);
   return sh;
+}
+
+function _formatRemoteSettingsRequestSheet(sh) {
+  sh.setFrozenRows(1);
+  sh.getRange(2, 1, Math.max(sh.getMaxRows() - 1, 1), RS_REQ_COLS).setNumberFormat('@');
+  sh.hideColumns(RS_COL.json, 2);
+  _applyStandardSheetStyle(sh, RS_REQ_COLS, [240, 170, 170, 320, 480, 300, 170, 190, 480, 170, 240, 130], 10);
+  const states = sh.getLastRow() > 1
+    ? sh.getRange(2, RS_COL.state, sh.getLastRow() - 1, 1).getValues()
+    : [];
+  states.forEach((row, index) => _styleRemoteRequestState(sh, index + 2, row[0]));
+}
+
+function _styleRemoteRequestState(sh, row, state) {
+  const styles = {
+    sent: ['#dbeafe', '#1e40af'],
+    received: ['#fef3c7', '#92400e'],
+    applied: ['#dcfce7', '#166534'],
+    partial: ['#ffedd5', '#9a3412'],
+    rejected: ['#fee2e2', '#991b1b'],
+    expired: ['#f1f5f9', '#475569'],
+    invalid: ['#fee2e2', '#991b1b'],
+    cancel_requested: ['#fef3c7', '#92400e'],
+    cancelled: ['#f1f5f9', '#475569']
+  };
+  const style = styles[state];
+  if (!style) return;
+  sh.getRange(row, RS_COL.stateLabel)
+    .setBackground(style[0])
+    .setFontColor(style[1])
+    .setFontWeight('bold');
 }
 
 function _rsReadRequests(sh) {
@@ -3747,7 +4722,24 @@ function _rsReadRequests(sh) {
   if (last < 2) return [];
   const start = Math.max(2, last - 299); // 直近300件まで
   const values = sh.getRange(start, 1, last - start + 1, RS_REQ_COLS).getValues();
-  return values.map(function (v, i) { return { row: start + i, v: v }; });
+  return values.map(function (v, i) { return { row: start + i, v: v }; })
+    .filter(function (r) { return String(r.v[RS_COL.id - 1] || '').trim() !== ''; });
+}
+
+function _rsCompactRequestRows(sh) {
+  const last = sh.getLastRow();
+  if (last < 2) return;
+  const ids = sh.getRange(2, RS_COL.id, last - 1, 1).getValues();
+  if (ids.every(function (row) { return String(row[0] || '').trim() !== ''; })) return;
+  const values = sh.getRange(2, 1, last - 1, RS_REQ_COLS).getValues();
+  // 依頼IDが消された行は、非表示列に残ったJSONや状態も含めて削除扱いにする。
+  const requests = values.filter(function (row) {
+    return String(row[RS_COL.id - 1] || '').trim() !== '';
+  });
+  if (requests.length > 0) sh.getRange(2, 1, requests.length, RS_REQ_COLS).setValues(requests);
+  const clearStart = 2 + requests.length;
+  const clearCount = values.length - requests.length;
+  if (clearCount > 0) sh.getRange(clearStart, 1, clearCount, RS_REQ_COLS).clearContent();
 }
 
 function _rsSetState(sh, row, state, info) {
@@ -3755,13 +4747,15 @@ function _rsSetState(sh, row, state, info) {
   const autoDone = state === 'applied' && String(info.decidedBy || '').indexOf('自動適用') === 0;
   sh.getRange(row, RS_COL.stateLabel).setValue(autoDone ? '自動適用済み（承認不要の項目）' : (RS_STATE_LABELS[state] || state));
   sh.getRange(row, RS_COL.state).setValue(state);
+  _styleRemoteRequestState(sh, row, state);
   if (info.decidedAt !== undefined) sh.getRange(row, RS_COL.decidedAt).setValue(info.decidedAt ? _rsFmt(info.decidedAt) : '');
   if (info.decidedBy !== undefined) sh.getRange(row, RS_COL.decidedBy).setValue(info.decidedBy || '');
   if (info.result !== undefined) sh.getRange(row, RS_COL.result).setValue(info.result || '');
+  _rsFitColumns(sh, RS_REQ_COLS);
 }
 
-function _rsCurrentSettings() {
-  const r = getRemoteSettings();
+function _rsCurrentSettings(remoteSettings) {
+  const r = remoteSettings || getRemoteSettings();
   const settings = (r && r.success && r.settings) ? Object.assign({}, r.settings) : {};
   if (settings.lendingSuspended && _rsValidDateOnly(settings.lendingSuspendedUntil) &&
       settings.lendingSuspendedUntil < Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd')) {
@@ -3787,6 +4781,7 @@ function refreshRemoteSettingsInputSheet() {
     else if (def.type === 'date') hint = 'YYYY-MM-DD（指定日まで）または unlimited（無期限）';
     else if (def.type === 'enum') hint = def.options.map(function (o) { return o.value + '＝' + o.label; }).join(' / ');
     else if (def.type === 'timeList') hint = '24時間表記をカンマ区切り（例: 08:30,16:30）最大' + def.maxItems + '個';
+    else if (def.type === 'stringList') hint = 'カンマ区切り（重複なし、1〜' + def.maxItems + '件、各12文字以内）';
     return [k, def.group, def.label, _rsDisplay(def, _rsWireFromSetting(def, current[k])), '', hint];
   });
   // 既に入力済みの「新しい値」は更新で消さない
@@ -3797,13 +4792,8 @@ function refreshRemoteSettingsInputSheet() {
   rows.forEach(function (r) { if (prev[r[0]] !== undefined && prev[r[0]] !== '') r[4] = prev[r[0]]; });
 
   sh.clear();
-  sh.getRange(1, 1, 1, header.length).setValues([header]).setFontWeight('bold').setBackground('#1e3a8a').setFontColor('#ffffff');
+  sh.getRange(1, 1, 1, header.length).setValues([header]);
   sh.getRange(2, 1, rows.length, header.length).setValues(rows);
-  sh.setFrozenRows(1);
-  sh.setColumnWidth(1, 190); sh.setColumnWidth(2, 100); sh.setColumnWidth(3, 260);
-  sh.setColumnWidth(4, 190); sh.setColumnWidth(5, 220); sh.setColumnWidth(6, 420);
-  sh.getRange(2, 1, rows.length, 4).setBackground('#f1f5f9');
-  sh.getRange(2, 5, rows.length, 1).setBackground('#fef9c3');
   sh.getRange(2, 5, rows.length, 1).setNumberFormat('@');
   keys.forEach(function (k, i) {
     const def = RS_SCHEMA[k];
@@ -3815,8 +4805,24 @@ function refreshRemoteSettingsInputSheet() {
         .requireValueInList(def.options.map(function (o) { return o.value; }), true).setAllowInvalid(false).build());
     }
   });
-  sh.setTabColor('#7c3aed');
+  _formatRemoteSettingsInputSheet(sh);
   try { SpreadsheetApp.getActive().toast('入力シートを更新しました。変えたい項目の「新しい値」だけ入力してください。', 'リモート設定', 6); } catch (e) { }
+}
+
+function _formatRemoteSettingsInputSheet(sh) {
+  const totalCols = 6;
+  const lastRow = sh.getLastRow();
+  const rowCount = Math.max(lastRow - 1, 0);
+  _applyStandardSheetStyle(sh, totalCols, [190, 140, 260, 320, 360, 420]);
+  if (rowCount > 0) {
+    sh.getRange(2, 1, rowCount, 4).setBackground('#f1f5f9');
+    sh.getRange(2, 5, rowCount, 1)
+      .setBackground('#fef3c7')
+      .setFontColor('#78350f')
+      .setFontWeight('bold');
+    sh.getRange(2, 6, rowCount, 1).setFontColor('#475569');
+  }
+  sh.setTabColor(COLOR.headerHistory);
 }
 
 function onOpen() {
@@ -3828,6 +4834,7 @@ function onOpen() {
       .addSeparator()
       .addItem('USB用の操作キーを発行', 'issueRemoteOperatorKeyFromMenu')
       .addItem('操作キーを失効', 'revokeRemoteOperatorKeyFromMenu')
+      .addItem('すべての操作キーを削除', 'clearAllRemoteOperatorKeysFromMenu')
       .addToUi();
   } catch (e) { /* UIが使えない実行環境では何もしない */ }
 }
@@ -3840,6 +4847,7 @@ function _rsCreateRequest(changes, note, createdBy, token, nowMs) {
   if (keys.length > RS_MAX_KEYS) return { success: false, message: '一度に依頼できる項目は' + RS_MAX_KEYS + '個までです' };
   if (!token) return { success: false, message: 'GASがまだ教室PCとペアリングされていません。resetSyncPairing() を実行してください。' };
   const sh = _rsRequestSheet();
+  _rsCompactRequestRows(sh);
   const open = _rsReadRequests(sh).filter(function (r) { return RS_OPEN_STATES.indexOf(String(r.v[RS_COL.state - 1])) >= 0; });
   if (open.length >= RS_MAX_OUTSTANDING) {
     return { success: false, message: '未処理の依頼が' + open.length + '件あります。教室PCで処理されるか、取り消してから新しい依頼を作成してください。' };
@@ -3857,7 +4865,10 @@ function _rsCreateRequest(changes, note, createdBy, token, nowMs) {
   const current = _rsCurrentSettings();
   const row = [req.id, _rsFmt(req.createdAt), req.createdBy, req.note, _rsSummary(changes, current),
     RS_STATE_LABELS.sent, '', '', '', _rsFmt(req.expiresAt), JSON.stringify(req), 'sent'];
-  sh.appendRow(row);
+  const nextRow = sh.getLastRow() + 1;
+  sh.getRange(nextRow, 1, 1, RS_REQ_COLS).setValues([row]);
+  _styleRemoteRequestState(sh, nextRow, 'sent');
+  _rsFitColumns(sh, RS_REQ_COLS);
   return { success: true, id: req.id, message: '依頼を登録しました' };
 }
 
@@ -3932,49 +4943,10 @@ function remoteSettingsSync(params) {
     return { success: false, message: '他の処理が実行中のため待機がタイムアウトしました' };
   }
   try {
-    _rsSavePolicy(params && params.policy);
-    const sh = _rsRequestSheet();
-    let rows = _rsReadRequests(sh);
-    const byId = {};
-    rows.forEach(function (r) { byId[String(r.v[RS_COL.id - 1])] = r; });
-
-    const results = Array.isArray(params && params.results) ? params.results.slice(0, 50) : [];
-    results.forEach(function (res) {
-      const r = res && byId[String(res.id)];
-      if (!r || RS_REPORT_STATES.indexOf(res.state) < 0) return;
-      const cur = String(r.v[RS_COL.state - 1]);
-      // 確定済みの依頼は上書きしない（受信確認の再送などで巻き戻さない）
-      if (RS_OPEN_STATES.indexOf(cur) < 0) return;
-      if (res.state === 'received') {
-        if (cur === 'sent') _rsSetState(sh, r.row, 'received');
-        return; // cancel_requested のまま維持
-      }
-      let result = String(res.note || '');
-      if (Array.isArray(res.appliedKeys) && res.appliedKeys.length > 0) {
-        const labels = res.appliedKeys.map(function (k) { return RS_SCHEMA[k] ? RS_SCHEMA[k].label : k; }).join('、');
-        result = '適用: ' + labels + (result ? ' / ' + result : '');
-      }
-      _rsSetState(sh, r.row, res.state, { decidedAt: res.decidedAt || '', decidedBy: res.decidedBy || '', result: result });
-    });
-
-    rows = _rsReadRequests(sh);
-    const nowMs = Date.now();
-    const requests = [];
-    const cancelIds = [];
-    rows.forEach(function (r) {
-      const state = String(r.v[RS_COL.state - 1]);
-      if (state === 'sent' || state === 'received') {
-        const data = _rsParse(r.v[RS_COL.json - 1]);
-        if (data && Date.parse(data.expiresAt) <= nowMs) {
-          _rsSetState(sh, r.row, 'expired', { result: '期限内に承認されませんでした' });
-          return;
-        }
-        if (state === 'sent' && data) requests.push(data);
-      } else if (state === 'cancel_requested') {
-        cancelIds.push(String(r.v[RS_COL.id - 1]));
-      }
-    });
-    return { success: true, requests: requests, cancelIds: cancelIds, serverTime: new Date().toISOString() };
+    return _remoteSettingsSyncInner(
+      params && params.results,
+      params && params.policy
+    );
   } finally {
     lock.releaseLock();
   }
@@ -4071,10 +5043,52 @@ function issueRemoteOperatorKeyApi(params) {
 
 function revokeRemoteOperatorKey(label) {
   const name = _rsCleanText(label, 40);
-  const list = _rsLoadOperatorKeys();
-  const rest = list.filter(function (k) { return k.label !== name; });
-  _rsSaveOperatorKeys(rest);
-  return list.length - rest.length;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const list = _rsLoadOperatorKeys();
+    const rest = list.filter(function (k) { return k.label !== name; });
+    _rsSaveOperatorKeys(rest);
+    return list.length - rest.length;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function listRemoteOperatorKeysApi() {
+  return {
+    success: true,
+    keys: _rsLoadOperatorKeys().map(function (k) {
+      return { label: k.label, createdAt: k.createdAt || '' };
+    })
+  };
+}
+
+function revokeRemoteOperatorKeyApi(params) {
+  const label = _rsCleanText(params && params.label, 40);
+  if (!label) return { success: false, message: '失効するキーの名前が指定されていません。' };
+  const count = revokeRemoteOperatorKey(label);
+  return count
+    ? { success: true, revoked: count }
+    : { success: false, message: '該当する名前の操作キーがありません。' };
+}
+
+function revokeAllRemoteOperatorKeysApi() {
+  return { success: true, revoked: resetRemoteOperatorKeys() };
+}
+
+// スクリプトエディタから実行し、発行済みのUSB用操作キーをすべて無効化する。
+function resetRemoteOperatorKeys() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const count = _rsLoadOperatorKeys().length;
+    PropertiesService.getScriptProperties().deleteProperty(RS_OPERATOR_KEYS_PROP);
+    console.log('USB用操作キーをすべて削除しました（' + count + '個）。');
+    return count;
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function listRemoteOperatorKeyLabels() {
@@ -4107,6 +5121,23 @@ function revokeRemoteOperatorKeyFromMenu() {
   if (r.getSelectedButton() !== ui.Button.OK) return;
   const n = revokeRemoteOperatorKey(r.getResponseText());
   ui.alert(n > 0 ? '失効しました。このキーを入れたUSBはもう使えません。' : '該当する名前の操作キーがありません。');
+}
+
+function clearAllRemoteOperatorKeysFromMenu() {
+  const ui = SpreadsheetApp.getUi();
+  const count = _rsLoadOperatorKeys().length;
+  if (count === 0) {
+    ui.alert('発行済みの操作キーはありません。');
+    return;
+  }
+  const result = ui.alert(
+    'すべての操作キーを削除',
+    '発行済みの操作キー ' + count + ' 個をすべて削除します。\n削除すると、それらのキーを保存したUSBからリモート設定を利用できなくなります。この操作は取り消せません。続けますか？',
+    ui.ButtonSet.YES_NO
+  );
+  if (result !== ui.Button.YES) return;
+  const removed = resetRemoteOperatorKeys();
+  ui.alert(removed + ' 個の操作キーを削除しました。必要な先生には新しいキーを発行してください。');
 }
 
 // ---- 教室PCのポリシー(受信モード・自動適用・ローカル固定)の保存と読み出し ----
@@ -4196,7 +5227,8 @@ function remoteSettingsStatus(params) {
   const label = _rsVerifyOperator(params && params.key);
   if (label === null) { Utilities.sleep(1500); return { success: false, code: 'auth', message: '操作キーが正しくないか、失効しています。' }; }
 
-  const settings = _rsCurrentSettings();
+  const remote = getRemoteSettings();
+  const settings = _rsCurrentSettings(remote);
   const current = {};
   const redacted = {};
   Object.keys(RS_SCHEMA).forEach(function (k) {
@@ -4232,7 +5264,7 @@ function remoteSettingsStatus(params) {
     schema: RS_SCHEMA,
     current: current,
     redacted: redacted,
-    syncedAt: (remote && remote.updatedAt) || null,
+    syncedAt: (remote && remote.success && remote.updatedAt) || null,
     policy: _rsLoadPolicy(),
     requests: rows,
     limits: { maxOutstanding: RS_MAX_OUTSTANDING, validDays: RS_VALID_DAYS },

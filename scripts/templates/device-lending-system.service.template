@@ -1,16 +1,34 @@
 [Unit]
 Description=端末貸出管理システム
 After=default.target
-# サーバーはキオスク画面の提供に不可欠なため、失敗が続いても再起動する。
-StartLimitIntervalSec=0
+# 失敗が続く場合に再起動を無限ループさせない。
+# 5分間に5回失敗したら停止し、管理者が原因を確認できるようにする。
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 WorkingDirectory=__DIR__
 ExecStart=__DIR__/scripts/run-server.sh
 Environment=TZ=Asia/Tokyo
-Restart=always
-RestartSec=3
+# 正常終了時の再起動は不要。異常終了・クラッシュ時だけ再起動する。
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillSignal=SIGTERM
+# 一般ユーザー権限のまま、システム領域を読み取り専用にする。
+# strict にすると外部USB/SDへのバックアップ書き込みまで遮断されるため、
+# full にして /media 等への保存を維持する。
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ReadWritePaths=__DIR__
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
 StandardOutput=append:__DIR__/logs/systemd.log
 StandardError=append:__DIR__/logs/systemd.log
 

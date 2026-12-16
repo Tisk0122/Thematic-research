@@ -303,44 +303,104 @@ ui_opt() {
 
 ui_is_tty() { [ -t 0 ] && [ -t 1 ]; }
 
-UI_COLS=80
-if command -v tput >/dev/null 2>&1; then
-  _ui_tcols=$(tput cols 2>/dev/null || echo 80)
-  if [[ "$_ui_tcols" =~ ^[0-9]+$ ]] && [ "$_ui_tcols" -ge 40 ]; then
-    UI_COLS="$_ui_tcols"
+ui_update_dimensions() {
+  local cols="${COLUMNS:-80}" lines="${LINES:-24}"
+  if command -v tput >/dev/null 2>&1; then
+    cols="$(tput cols 2>/dev/null || printf '%s' "$cols")"
+    lines="$(tput lines 2>/dev/null || printf '%s' "$lines")"
   fi
-fi
+  [[ "$cols" =~ ^[0-9]+$ ]] && [ "$cols" -ge 1 ] && UI_COLS="$cols"
+  [[ "$lines" =~ ^[0-9]+$ ]] && [ "$lines" -ge 1 ] && UI_LINES="$lines"
+}
 
+ui_set_char_width() {
+  local char="$1" code
+  printf -v code '%d' "'$char"
+  if { [ "$code" -ge 768 ] && [ "$code" -le 879 ]; } ||
+     { [ "$code" -ge 6832 ] && [ "$code" -le 6911 ]; } ||
+     { [ "$code" -ge 7616 ] && [ "$code" -le 7679 ]; } ||
+     { [ "$code" -ge 8400 ] && [ "$code" -le 8447 ]; } ||
+     { [ "$code" -ge 65024 ] && [ "$code" -le 65039 ]; }; then
+    UI_CHAR_WIDTH=0
+  elif { [ "$code" -ge 4352 ] && [ "$code" -le 4607 ]; } ||
+       { [ "$code" -ge 9001 ] && [ "$code" -le 9002 ]; } ||
+       { [ "$code" -ge 11904 ] && [ "$code" -le 42191 ]; } ||
+       { [ "$code" -ge 44032 ] && [ "$code" -le 55203 ]; } ||
+       { [ "$code" -ge 63744 ] && [ "$code" -le 64255 ]; } ||
+       { [ "$code" -ge 65040 ] && [ "$code" -le 65049 ]; } ||
+       { [ "$code" -ge 65072 ] && [ "$code" -le 65135 ]; } ||
+       { [ "$code" -ge 65280 ] && [ "$code" -le 65500 ]; } ||
+       { [ "$code" -ge 127744 ] && [ "$code" -le 129791 ]; } ||
+       { [ "$code" -ge 131072 ] && [ "$code" -le 262141 ]; }; then
+    UI_CHAR_WIDTH=2
+  else
+    UI_CHAR_WIDTH=1
+  fi
+}
+
+ui_text_width() {
+  local text="$1" i char width=0
+  for ((i = 0; i < ${#text}; i++)); do
+    char="${text:i:1}"
+    ui_set_char_width "$char"
+    width=$((width + UI_CHAR_WIDTH))
+  done
+  printf '%s' "$width"
+}
+
+ui_trim_width() {
+  local text="$1" max_width="$2" out='' i char width=0 char_width
+  for ((i = 0; i < ${#text}; i++)); do
+    char="${text:i:1}"
+    ui_set_char_width "$char"
+    char_width="$UI_CHAR_WIDTH"
+    [ $((width + char_width)) -le "$max_width" ] || break
+    out+="$char"
+    width=$((width + char_width))
+  done
+  printf '%s' "$out"
+}
+
+UI_COLS=80
+UI_LINES=24
+ui_update_dimensions
 UI_MENU_MAX_ROWS=8
 
 # --- キー入力の単一文字取得（矢印・Enter・Space・q等を識別） ---
 ui_read_key() {
   local c seq2
-  IFS= read -rsn1 c 2>/dev/null || { printf 'none'; return; }
-  [ -z "$c" ] && { printf 'enter'; return; }
+  UI_KEY=""
+  while :; do
+    if IFS= read -rsn1 -t 0.1 c 2>/dev/null; then
+      break
+    fi
+    [ -n "${UI_PICKER_INTERRUPTED:-}" ] && { UI_KEY=interrupt; return; }
+    [ "${UI_PICKER_RESIZED:-0}" -eq 1 ] && { UI_KEY=none; return; }
+  done
+  [ -z "$c" ] && { UI_KEY=enter; return; }
   case "$c" in
     $'\e')
       if IFS= read -rsn2 -t 0.03 seq2 2>/dev/null; then
         case "$seq2" in
-          '[A'|'OA') printf 'up' ;;
-          '[B'|'OB') printf 'down' ;;
-          '[C'|'OC') printf 'right' ;;
-          '[D'|'OD') printf 'left' ;;
-          '[5~') printf 'pgup' ;;
-          '[6~') printf 'pgdn' ;;
-          *) printf 'other:%s' "$seq2" ;;
+          '[A'|'OA') UI_KEY=up ;;
+          '[B'|'OB') UI_KEY=down ;;
+          '[C'|'OC') UI_KEY=right ;;
+          '[D'|'OD') UI_KEY=left ;;
+          '[5~') UI_KEY=pgup ;;
+          '[6~') UI_KEY=pgdn ;;
+          *) UI_KEY="other:$seq2" ;;
         esac
       else
-        printf 'esc'
+        UI_KEY=esc
       fi
       ;;
-    $'\r'|$'\n') printf 'enter' ;;
-    ' ') printf 'space' ;;
-    $'\x7f'|$'\x08') printf 'backspace' ;;
-    a|A) printf 'all' ;;
-    n|N) printf 'none' ;;
-    q|Q) printf 'q' ;;
-    *) printf 'char:%s' "$c" ;;
+    $'\r'|$'\n') UI_KEY=enter ;;
+    ' ') UI_KEY=space ;;
+    $'\x7f'|$'\x08') UI_KEY=backspace ;;
+    a|A) UI_KEY=all ;;
+    n|N) UI_KEY=none ;;
+    q|Q) UI_KEY=q ;;
+    *) UI_KEY="char:$c" ;;
   esac
 }
 
@@ -370,16 +430,38 @@ ui_all_sel() {
 }
 
 # --- メニュー/チェックリストの共通描画 ---
-# 再描画のたびに「直前に描画した行数だけカーソルを上へ戻し、そこから
-# 画面下端まで消去してから描き直す」方式にしている。
-# 以前は ANSI のカーソル位置保存/復元（\e[s / \e[u）を使っていたが、
-# \e[s が保存するのは画面バッファ上の絶対座標のため、描画中に端末が
-# 1行でもスクロールすると復元先がずれてしまい、選択を変えるたびに
-# 描画が一段ずつ下にずれて残り続ける（＝メニューがどんどん複製されて
-# 見え続ける）不具合があった。実際に描画した行数を毎回数えて記録し、
-# 次回はその行数分だけ相対的にカーソルを上へ戻すことで、スクロールの
-# 有無に関わらず必ず直前の描画位置に正しく戻れるようにしている。
 UI_PICKER_DRAWN_LINES=0
+UI_PICKER_OLD_STTY=""
+UI_PICKER_PREV_INT_TRAP=""
+UI_PICKER_PREV_TERM_TRAP=""
+UI_PICKER_PREV_HUP_TRAP=""
+UI_PICKER_PREV_WINCH_TRAP=""
+
+ui_picker_restore_traps() {
+  local signal previous
+  for signal in INT TERM HUP WINCH; do
+    case "$signal" in
+      INT) previous="$UI_PICKER_PREV_INT_TRAP" ;;
+      TERM) previous="$UI_PICKER_PREV_TERM_TRAP" ;;
+      HUP) previous="$UI_PICKER_PREV_HUP_TRAP" ;;
+      WINCH) previous="$UI_PICKER_PREV_WINCH_TRAP" ;;
+    esac
+    if [ -n "$previous" ]; then
+      eval "$previous"
+    else
+      trap - "$signal"
+    fi
+  done
+}
+
+ui_picker_on_signal() {
+  local signal="$1"
+  if [ -n "$UI_PICKER_OLD_STTY" ]; then
+    stty "$UI_PICKER_OLD_STTY" 2>/dev/null || true
+    UI_PICKER_OLD_STTY=""
+  fi
+  UI_PICKER_INTERRUPTED="$signal"
+}
 
 ui_picker_render() {
   local mode="$1" title="$2" cancel_lbl="$3" top="$4" sel="$5" rows="$6" selstr="$7"
@@ -394,17 +476,20 @@ ui_picker_render() {
   # 端末幅より長い行は折り返されて行数が想定とずれ、上の消去計算が
   # 壊れる原因になるため、ラベル・補足は実際の端末幅に収まる長さへ
   # 動的に切り詰める（固定の22/56文字ではなく UI_COLS を基準にする）。
-  local avail=$((UI_COLS - 14)); [ "$avail" -lt 24 ] && avail=24
+  local avail=$((UI_COLS - 10)); [ "$avail" -lt 8 ] && avail=8
   local label_max=22
-  local desc_max=$((avail - label_max)); [ "$desc_max" -lt 8 ] && desc_max=8
+  [ "$label_max" -gt "$avail" ] && label_max="$avail"
+  local desc_max=$((avail - label_max - 2))
+  local rule_width=$((UI_COLS - 8)); [ "$rule_width" -gt 52 ] && rule_width=52
+  [ "$rule_width" -lt 8 ] && rule_width=8
 
+  title="$(ui_trim_width "$title" "$avail")"
   printf "  ${C_GRAY}${I_RAIL}${C_RESET} ${C_CYAN}${C_BOLD}${I_DIAMOND}${C_RESET} ${C_BOLD}%s${C_RESET}\n" "$title"; lines=$((lines + 1))
-  printf "  ${C_GRAY}${I_RAIL}%s${C_RESET}\n" "$(ui_rule 52)"; lines=$((lines + 1))
+  printf "  ${C_GRAY}${I_RAIL}%s${C_RESET}\n" "$(ui_rule "$rule_width")"; lines=$((lines + 1))
   for ((i = top; i < n && shown < rows; i++, shown++)); do
-    label="${UI_LABELS[$i]}"
-    desc="${UI_DESC[$i]}"
-    [ "${#label}" -gt "$label_max" ] && label="${label:0:label_max}"
-    [ "${#desc}" -gt "$desc_max" ] && desc="${desc:0:desc_max}"
+    label="$(ui_trim_width "${UI_LABELS[$i]}" "$label_max")"
+    desc=""
+    [ "$desc_max" -gt 0 ] && desc="$(ui_trim_width "${UI_DESC[$i]}" "$desc_max")"
 
     if [ "$i" -eq "$sel" ]; then
       # 選択中の行は反転表示（背景と文字色を入れ替える）の1本の帯にする。
@@ -435,8 +520,12 @@ ui_picker_render() {
     lines=$((lines + 1))
   done
   for ((; shown < rows; shown++)); do printf "  ${C_GRAY}${I_RAIL}${C_RESET}\n"; lines=$((lines + 1)); done
-  printf "  ${C_GRAY}${I_RAIL}%s${C_RESET}\n" "$(ui_rule 52)"; lines=$((lines + 1))
-  if [ "$mode" = "multi" ]; then
+  printf "  ${C_GRAY}${I_RAIL}%s${C_RESET}\n" "$(ui_rule "$rule_width")"; lines=$((lines + 1))
+  if [ "$UI_COLS" -lt 60 ]; then
+    printf "  ${C_GRAY_DIM}${I_RAIL} ↑↓ Space Enter q${C_RESET}\n"
+  elif [ "$UI_COLS" -lt 72 ]; then
+    printf "  ${C_GRAY_DIM}${I_RAIL} ↑↓移動 Space切替 a全 n解除 Enter決定 q中止${C_RESET}\n"
+  elif [ "$mode" = "multi" ]; then
     printf "  ${C_GRAY_DIM}${I_RAIL} ↑↓/PgUp/PgDn=移動  Space=切替  a=全選択  n=解除"
     [ -n "$cancel_lbl" ] && printf "  q=中止"
     printf "  Enter=決定${C_RESET}\n"
@@ -448,6 +537,52 @@ ui_picker_render() {
   lines=$((lines + 1))
 
   UI_PICKER_DRAWN_LINES="$lines"
+}
+
+ui_picker_render_option() {
+  local mode="$1" index="$2" sel="$3" selstr="$4"
+  local label desc mk
+  local avail=$((UI_COLS - 10)); [ "$avail" -lt 8 ] && avail=8
+  local label_max=22
+  [ "$label_max" -gt "$avail" ] && label_max="$avail"
+  local desc_max=$((avail - label_max - 2))
+  label="$(ui_trim_width "${UI_LABELS[$index]}" "$label_max")"
+  desc=""
+  [ "$desc_max" -gt 0 ] && desc="$(ui_trim_width "${UI_DESC[$index]}" "$desc_max")"
+
+  if [ "$index" -eq "$sel" ]; then
+    if [ "$mode" = "multi" ]; then
+      if ui_sel_contains "$index" $selstr; then mk="${MARK_ON} "; else mk="${MARK_OFF} "; fi
+    else
+      mk=""
+    fi
+    printf "  ${C_GRAY}${I_RAIL}${C_RESET} ${C_REV}${C_BOLD} ${I_ARROW} %s%s" "$mk" "$label"
+    [ -n "$desc" ] && printf "  %s" "$desc"
+    printf " ${C_RESET}"
+  else
+    if [ "$mode" = "multi" ]; then
+      if ui_sel_contains "$index" $selstr; then mk="${C_GREEN}${MARK_ON}${C_RESET} "; else mk="${C_GRAY_DIM}${MARK_OFF}${C_RESET} "; fi
+    else
+      mk="  "
+    fi
+    printf "  ${C_GRAY}${I_RAIL}${C_RESET}   ${mk}${label}"
+    if [ -n "$desc" ] && [ "$mode" = "multi" ]; then
+      printf "  ${C_GRAY_DIM}%s${C_RESET}" "$desc"
+    fi
+  fi
+}
+
+ui_picker_refresh_option() {
+  local mode="$1" top="$2" sel="$3" selstr="$4" index="$5"
+  local row_offset=$((2 + index - top))
+  local move_up=$((UI_PICKER_DRAWN_LINES - row_offset))
+  [ "$move_up" -gt 0 ] || return 0
+
+  # 絶対座標の保存/復元（\e[s / \e[u）は PTY リサイズ時に端末状態が崩れやすい。
+  # 代わりに相対移動だけで対象行を更新し、最後に元のカーソル位置へ戻す。
+  printf '\r\e[%dA\r\e[0K' "$move_up"
+  ui_picker_render_option "$mode" "$index" "$sel" "$selstr"
+  printf '\r\e[%dB' "$move_up"
 }
 
 # --- 共通選択ループ（single / multi） ---
@@ -466,12 +601,58 @@ ui_picker() {
 
   local old_stty
   old_stty=$(stty -g 2>/dev/null || true)
+  UI_PICKER_OLD_STTY="$old_stty"
+  UI_PICKER_INTERRUPTED=""
   stty -icanon -echo 2>/dev/null || true
   UI_PICKER_DRAWN_LINES=0
+  UI_PICKER_RESIZED=0
+  UI_PICKER_PREV_INT_TRAP="$(trap -p INT || true)"
+  UI_PICKER_PREV_TERM_TRAP="$(trap -p TERM || true)"
+  UI_PICKER_PREV_HUP_TRAP="$(trap -p HUP || true)"
+  UI_PICKER_PREV_WINCH_TRAP="$(trap -p WINCH || true)"
+  trap 'ui_picker_on_signal INT' INT
+  trap 'ui_picker_on_signal TERM' TERM
+  trap 'ui_picker_on_signal HUP' HUP
+  trap 'UI_PICKER_RESIZED=1' WINCH
 
+  local rendered=0 rendered_sel=-1 rendered_top=-1 rendered_rows=0 rendered_selstr=""
   while :; do
-    ui_picker_render "$mode" "$title" "$cancel_lbl" "$top" "$sel" "$rows" "$selstr"
-    key=$(ui_read_key)
+    ui_update_dimensions
+    rows=$UI_MENU_MAX_ROWS
+    local visible_rows=$((UI_LINES - 8))
+    [ "$visible_rows" -lt 1 ] && visible_rows=1
+    [ "$rows" -gt "$visible_rows" ] && rows="$visible_rows"
+    [ "$rows" -gt "$n" ] && rows="$n"
+    [ "$sel" -lt "$top" ] && top="$sel"
+    if [ "$sel" -ge "$((top + rows))" ]; then
+      top=$((sel - rows + 1))
+    fi
+    if [ "$rendered" -eq 0 ] || [ "${UI_PICKER_RESIZED:-0}" -eq 1 ] ||
+       [ "$top" -ne "$rendered_top" ] || [ "$rows" -ne "$rendered_rows" ]; then
+      UI_PICKER_RESIZED=0
+      ui_picker_render "$mode" "$title" "$cancel_lbl" "$top" "$sel" "$rows" "$selstr"
+      rendered=1
+    elif [ "$sel" -ne "$rendered_sel" ]; then
+      if [ "$rendered_sel" -ge "$top" ] && [ "$rendered_sel" -lt "$((top + rows))" ]; then
+        ui_picker_refresh_option "$mode" "$top" "$sel" "$selstr" "$rendered_sel"
+      fi
+      ui_picker_refresh_option "$mode" "$top" "$sel" "$selstr" "$sel"
+    elif [ "$mode" = "multi" ] && [ "$selstr" != "$rendered_selstr" ]; then
+      local option_index
+      for ((option_index = top; option_index < top + rows; option_index++)); do
+        ui_picker_refresh_option "$mode" "$top" "$sel" "$selstr" "$option_index"
+      done
+    fi
+    rendered_sel="$sel"
+    rendered_top="$top"
+    rendered_rows="$rows"
+    rendered_selstr="$selstr"
+    ui_read_key
+    key="$UI_KEY"
+    [ -n "$UI_PICKER_INTERRUPTED" ] && break
+    if [ "${UI_PICKER_RESIZED:-0}" -eq 1 ]; then
+      continue
+    fi
     case "$key" in
       up)   [ "$sel" -gt 0 ] && sel=$((sel - 1)); [ "$sel" -lt "$top" ] && top="$sel" ;;
       down) [ "$sel" -lt "$((n - 1))" ] && sel=$((sel + 1)); if [ "$sel" -ge "$((top + rows))" ]; then top=$((sel - rows + 1)); fi ;;
@@ -492,8 +673,22 @@ ui_picker() {
   done
 
   stty "$old_stty" 2>/dev/null || true
-  ui_picker_render "$mode" "$title" "$cancel_lbl" "$top" "$sel" "$rows" "$selstr"
+  UI_PICKER_OLD_STTY=""
+  ui_picker_restore_traps
+  ui_update_dimensions
   printf "\n"
+
+  if [ -n "$UI_PICKER_INTERRUPTED" ]; then
+    local interrupted="$UI_PICKER_INTERRUPTED"
+    local interrupted_status=130
+    UI_PICKER_INTERRUPTED=""
+    case "$interrupted" in
+      TERM) interrupted_status=143 ;;
+      HUP) interrupted_status=129 ;;
+    esac
+    kill -s "$interrupted" "$$"
+    return "$interrupted_status"
+  fi
 
   if [ "$sel" -lt 0 ]; then
     UI_RESULT=''; UI_RESULT_IDX=-1
@@ -649,7 +844,8 @@ ui_input() {
         printf '\r\e[1A\e[0J'
       fi
       printf "  ${C_CYAN}${I_ARROW}${C_RESET} ${C_BOLD}%s${C_RESET}${C_GRAY_DIM}: %s${C_RESET}  ${C_GRAY_DIM}(Enter=決定 Esc=戻る)${C_RESET}\n" "$label" "$buf"
-      key=$(ui_read_key)
+      ui_read_key
+      key="$UI_KEY"
       case "$key" in
         enter) break ;;
         esc) buf="$prefill"; break ;;

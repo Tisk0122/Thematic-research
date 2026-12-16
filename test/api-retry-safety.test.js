@@ -8,7 +8,7 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'js', 'api.js'), 'utf8');
 
-function createContext(fetch) {
+function createContext(fetch, overrides = {}) {
   let timerId = 0;
   const clearedTimers = [];
   const context = {
@@ -23,7 +23,8 @@ function createContext(fetch) {
       if (delay < 15000) callback();
       return id;
     },
-    clearTimeout(id) { clearedTimers.push(id); }
+    clearTimeout(id) { clearedTimers.push(id); },
+    ...overrides
   };
   vm.runInNewContext(source, context);
   return { context, clearedTimers };
@@ -58,5 +59,22 @@ test('GETは一時的な通信失敗後に再試行し、各要求のタイマ�
   assert.equal(result.success, true);
   assert.equal(requests, 2);
   assert.equal(clearedTimers.length, 2);
+});
+
+test('sessionStorageへのアクセス失敗もローカルAPIの共通エラー処理を通る', async () => {
+  const states = [];
+  const errors = [];
+  const { context } = createContext(async () => {
+    throw new Error('fetch should not run');
+  }, {
+    ARDUINO_SERVER: 'http://localhost',
+    sessionStorage: { getItem() { throw new Error('storage blocked'); } },
+    _setConnState: (service, connected) => states.push([service, connected]),
+    console: { warn() {}, error: (...args) => errors.push(args) }
+  });
+
+  await assert.rejects(context.localCall('/api/gas'), /storage blocked/);
+  assert.deepEqual(states, [['server', false]]);
+  assert.equal(errors.length, 1);
 });
 

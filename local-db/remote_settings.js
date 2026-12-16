@@ -16,11 +16,13 @@
 const crypto = require('crypto');
 const db = require('./db');
 
-// 許可リスト。type: bool | int | date | enum | timeList | emailList | intList | patternList
+// 許可リスト。type: bool | int | date | enum | timeList | emailList | stringList | intList | patternList
 const REMOTE_SCHEMA = {
   maintenanceMode:           { label: 'メンテナンスモード', group: '貸出の制御', type: 'bool' },
   lendingSuspended:          { label: '貸出の一時休止', group: '貸出の制御', type: 'bool' },
   lendingSuspendedUntil:     { label: '貸出休止の終了日', group: '貸出の制御', type: 'date' },
+  overdueGlobalSuspensionEnabled: { label: '延滞時の全体自動停止', group: '貸出の制御', type: 'bool', autoApplyAllowed: false },
+  overdueGlobalSuspensionDays: { label: '延滞時の全体停止期間', group: '貸出の制御', type: 'int', min: 1, max: 365, unit: '日', autoApplyAllowed: false },
   returnDeadlineHour:        { label: '返却期限（時）', group: '返却期限', type: 'int', min: 0, max: 23, unit: '時' },
   returnDeadlineMinute:      { label: '返却期限（分）', group: '返却期限', type: 'int', min: 0, max: 59, unit: '分' },
   gracePeriodMinutes:        { label: '猶予時間', group: '返却期限', type: 'int', min: 0, max: 60, unit: '分' },
@@ -29,12 +31,16 @@ const REMOTE_SCHEMA = {
   blReoffense:               { label: '再犯時の扱い', group: '延滞・制限', type: 'enum',
                                options: [{ value: 'double', label: '期間を2倍にする' }, { value: 'permanent', label: '無期限にする' }] },
   returnVerify:              { label: '返却時の本人確認', group: '貸出・返却', type: 'bool' },
+  returnVerifyMethod:        { label: '返却時の本人確認方式', group: '貸出・返却', type: 'enum',
+                               options: [{ value: 'dob', label: '生年月日' }, { value: 'student_email', label: '学年・学級・出席番号＋メールアドレス' }] },
   checkoutFields:            { label: '貸出時の入力項目', group: '貸出・返却', type: 'enum',
-                               options: [{ value: 'all', label: '全項目' }, { value: 'name', label: '名前のみ' }, { value: 'email_dob', label: 'メールアドレスと生年月日' }] },
+                               options: [{ value: 'all', label: '全項目' }, { value: 'name', label: '名前のみ' }, { value: 'email_dob', label: 'メールアドレス' }, { value: 'email_dob_manual', label: 'メールアドレス直接入力' }] },
+  classOptions:              { label: '学級の選択肢', group: '貸出・返却', type: 'stringList', maxItems: 20, autoApplyAllowed: false },
   emailPatterns:             { label: '生徒メールアドレス形式', group: '貸出・返却', type: 'patternList', maxItems: 20, autoApplyAllowed: false },
   logoutCameraCheckEnabled:  { label: '返却時のログアウト確認（カメラ自動）', group: '貸出・返却', type: 'bool' },
   deviceRestMinutes:         { label: '端末の充電待ち時間', group: '貸出・返却', type: 'int', min: 0, max: 240, unit: '分' },
   idleTimeoutEnabled:        { label: '無操作タイムアウト', group: '貸出・返却', type: 'bool' },
+  idleTimeoutMinutes:        { label: '無操作タイムアウト時間', group: '貸出・返却', type: 'int', min: 1, max: 60, unit: '分' },
   recordingRetentionEnabled: { label: '録画の自動削除', group: '録画', type: 'bool' },
   recordingRetentionDays:    { label: '録画の保存日数', group: '録画', type: 'int', min: 1, max: 365, unit: '日' },
   notifyEmailEnabled:        { label: '即時アラートメール', group: '通知', type: 'bool' },
@@ -47,7 +53,6 @@ const REMOTE_SCHEMA = {
   teacherReportTimes:        { label: '定期レポートの送信時刻', group: '通知', type: 'timeList', maxItems: 6 },
   notifyUserOnCheckout:      { label: '貸出完了メール（生徒宛）', group: '通知', type: 'bool' },
   notifyUserOnReturn:        { label: '返却完了メール（生徒宛）', group: '通知', type: 'bool' },
-  boardEnabled:              { label: '貸出状況ボードの表示', group: 'ボード', type: 'bool' },
   boardSlideIntervalSec:     { label: 'ボードの表示時間', group: 'ボード', type: 'int', min: 3, max: 60, unit: '秒' },
   boardShowBlacklist:        { label: 'ボードに制限中の利用者を表示', group: 'ボード', type: 'bool' },
   doorUnlockDurations:       { label: '扉ごとの解錠時間', group: '端末・セキュリティ', type: 'intList', count: 12, min: 100, max: 15000, unit: 'ms', autoApplyAllowed: false },
@@ -126,6 +131,17 @@ function normalizeValue(def, raw) {
     }
     return { ok: true, value: emails.join(',') };
   }
+  if (def.type === 'stringList') {
+    const values = Array.isArray(raw)
+      ? raw.map(value => String(value).trim()).filter(Boolean)
+      : String(raw == null ? '' : raw).split(/[,、\n]+/).map(value => value.trim()).filter(Boolean);
+    if (values.length < 1 || values.length > def.maxItems ||
+        values.some(value => value.length > 12) ||
+        new Set(values.map(value => value.toLocaleLowerCase())).size !== values.length) {
+      return { ok: false, error: '重複のない1〜' + def.maxItems + '件の学級名（各12文字以内）を指定してください' };
+    }
+    return { ok: true, value: values.join(',') };
+  }
   if (def.type === 'intList') {
     const values = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/[,、\s]+/).filter(Boolean).map(Number) : null;
     if (!values || values.length !== def.count ||
@@ -172,6 +188,7 @@ function normalizeValue(def, raw) {
 // wire値 → 運用設定に保存する値
 function toSettingValue(def, wire) {
   if (def.type === 'timeList') return String(wire).split(',');
+  if (def.type === 'stringList') return String(wire).split(',');
   if (def.type === 'date' && wire === 'unlimited') return '';
   return wire;
 }
@@ -179,6 +196,7 @@ function toSettingValue(def, wire) {
 // 運用設定の現在値 → wire値(差分比較・表示用)
 function fromSettingValue(def, stored) {
   if (def.type === 'timeList') return Array.isArray(stored) ? stored.join(',') : String(stored == null ? '' : stored);
+  if (def.type === 'stringList') return Array.isArray(stored) ? stored.join(',') : String(stored == null ? '' : stored);
   if (def.type === 'date' && !stored) return 'unlimited';
   return stored;
 }
@@ -219,50 +237,82 @@ function _ensureState() {
 function getState() {
   _ensureState();
   const row = db.prepare('SELECT * FROM remote_settings_state WHERE id = 1').get();
+  let stateError = '';
   let locked = [];
-  try { locked = JSON.parse(row.locked_keys_json); } catch (_) { locked = []; }
-  let auto = DEFAULT_AUTO_KEYS;
-  try { auto = JSON.parse(row.auto_keys_json); } catch (_) { auto = DEFAULT_AUTO_KEYS; }
+  try {
+    locked = JSON.parse(row.locked_keys_json);
+    if (!Array.isArray(locked)) throw new Error('not an array');
+  } catch (_) {
+    locked = [];
+    stateError = '保存されたローカル固定設定を読み取れません。';
+  }
+  let auto = [];
+  try {
+    auto = JSON.parse(row.auto_keys_json);
+    if (!Array.isArray(auto)) throw new Error('not an array');
+  } catch (_) {
+    auto = [];
+    stateError = '保存された自動適用設定を読み取れません。';
+  }
+  if (!MODES.includes(row.mode)) {
+    stateError = '保存されたリモート設定モードが不正です。';
+  }
   const lockedKeys = Array.isArray(locked) ? locked.filter(k => REMOTE_SCHEMA[k]) : [];
   // ローカル固定は自動適用より優先する
-  const autoKeys = (Array.isArray(auto) ? auto : []).filter(k =>
+  const autoKeys = stateError ? [] : auto.filter(k =>
     REMOTE_SCHEMA[k] && REMOTE_SCHEMA[k].autoApplyAllowed !== false && !lockedKeys.includes(k));
   if (autoKeys.includes('lendingSuspended') && !lockedKeys.includes('lendingSuspendedUntil') &&
       !autoKeys.includes('lendingSuspendedUntil')) {
     autoKeys.push('lendingSuspendedUntil');
   }
   return {
-    mode: MODES.includes(row.mode) ? row.mode : 'approve',
+    mode: stateError ? 'off' : row.mode,
     lockedKeys,
     autoKeys,
     lastPollAt: row.last_poll_at || null,
     lastOkAt: row.last_ok_at || null,
-    lastError: row.last_error || null
+    lastError: stateError || row.last_error || null
   };
 }
 
 function setConfig({ mode, lockedKeys, autoKeys } = {}) {
-  _ensureState();
   if (mode !== undefined) {
-    if (!MODES.includes(mode)) throw new Error('モードが不正です');
-    db.prepare('UPDATE remote_settings_state SET mode = ? WHERE id = 1').run(mode);
+    if (!MODES.includes(mode)) {
+      const error = new Error('モードが不正です');
+      error.code = 'INVALID_REMOTE_SETTINGS_CONFIG';
+      throw error;
+    }
   }
   if (lockedKeys !== undefined) {
     if (!Array.isArray(lockedKeys) || lockedKeys.some(k => typeof k !== 'string' || !REMOTE_SCHEMA[k])) {
-      throw new Error('ローカル固定の項目が不正です');
+      const error = new Error('ローカル固定の項目が不正です');
+      error.code = 'INVALID_REMOTE_SETTINGS_CONFIG';
+      throw error;
     }
-    db.prepare('UPDATE remote_settings_state SET locked_keys_json = ? WHERE id = 1')
-      .run(JSON.stringify(Array.from(new Set(lockedKeys))));
   }
   if (autoKeys !== undefined) {
     if (!Array.isArray(autoKeys) || autoKeys.some(k =>
       typeof k !== 'string' || !REMOTE_SCHEMA[k] || REMOTE_SCHEMA[k].autoApplyAllowed === false)) {
-      throw new Error('自動適用の項目が不正です');
+      const error = new Error('自動適用の項目が不正です');
+      error.code = 'INVALID_REMOTE_SETTINGS_CONFIG';
+      throw error;
     }
-    db.prepare('UPDATE remote_settings_state SET auto_keys_json = ? WHERE id = 1')
-      .run(JSON.stringify(Array.from(new Set(autoKeys))));
   }
-  return getState();
+  return db.transaction(() => {
+    _ensureState();
+    if (mode !== undefined) {
+      db.prepare('UPDATE remote_settings_state SET mode = ? WHERE id = 1').run(mode);
+    }
+    if (lockedKeys !== undefined) {
+      db.prepare('UPDATE remote_settings_state SET locked_keys_json = ? WHERE id = 1')
+        .run(JSON.stringify(Array.from(new Set(lockedKeys))));
+    }
+    if (autoKeys !== undefined) {
+      db.prepare('UPDATE remote_settings_state SET auto_keys_json = ? WHERE id = 1')
+        .run(JSON.stringify(Array.from(new Set(autoKeys))));
+    }
+    return getState();
+  })();
 }
 
 // GAS(依頼画面)へ知らせる現在のポリシー。
@@ -351,7 +401,11 @@ function ingestRequest(raw, { token, now = Date.now(), autoDeps } = {}) {
     return fail('貸出休止を有効にする場合は、終了日または「unlimited」を同時に指定してください');
   }
 
-  const currentSettings = require('./lending').getSettings().settings || {};
+  const settingsResult = require('./lending').getSettings();
+  if (!settingsResult.success || !settingsResult.settings) {
+    throw new Error(settingsResult.message || '保存済み設定の読み込みに失敗しました');
+  }
+  const currentSettings = settingsResult.settings;
   const proposedSettings = Object.assign({}, currentSettings, normalized);
   const suspensionTouched = normalized.lendingSuspended !== undefined ||
     normalized.lendingSuspendedUntil !== undefined;
@@ -368,6 +422,7 @@ function ingestRequest(raw, { token, now = Date.now(), autoDeps } = {}) {
 
   if (Date.parse(expiresAt) <= now) {
     _insert({ ...base, changes_json: JSON.stringify(normalized), status: 'expired', decision_note: '受信時点で期限切れ', decided_at: nowIso });
+    _pruneFinal();
     return { result: 'expired', id };
   }
 
@@ -390,6 +445,7 @@ function ingestRequest(raw, { token, now = Date.now(), autoDeps } = {}) {
   if (Object.keys(remaining).length === 0) {
     _insert({ ...base, changes_json: JSON.stringify({}), ignored_keys_json: JSON.stringify(ignored),
       status: 'rejected', decision_note: 'すべてローカル固定の項目のため自動で却下', decided_at: nowIso });
+    _pruneFinal();
     return { result: 'rejected', id };
   }
 
@@ -413,12 +469,29 @@ function _pruneFinal() {
 
 // ---------------------------------------------------------------- 参照
 function _rowToRequest(row) {
-  const parse = (s, fb) => { try { return JSON.parse(s); } catch (_) { return fb; } };
+  const parse = (value, label, validate) => {
+    let parsed;
+    try {
+      parsed = JSON.parse(value);
+    } catch (e) {
+      throw new Error(`保存されたリモート設定の${label}を読み込めません: ${e.message}`);
+    }
+    if (!validate(parsed)) throw new Error(`保存されたリモート設定の${label}の形式が不正です`);
+    return parsed;
+  };
   return {
     id: row.id, createdAt: row.created_at, createdBy: row.created_by, expiresAt: row.expires_at,
-    note: row.note, changes: parse(row.changes_json, {}), ignoredKeys: parse(row.ignored_keys_json, []),
+    note: row.note,
+    changes: parse(row.changes_json, '変更内容', value =>
+      !!value && typeof value === 'object' && !Array.isArray(value) &&
+      Object.entries(value).every(([key, raw]) =>
+        Object.prototype.hasOwnProperty.call(REMOTE_SCHEMA, key) && normalizeValue(REMOTE_SCHEMA[key], raw).ok
+      )),
+    ignoredKeys: parse(row.ignored_keys_json, '無視項目', Array.isArray),
     receivedAt: row.received_at, status: row.status, decidedAt: row.decided_at, decidedBy: row.decided_by,
-    appliedKeys: parse(row.applied_keys_json, []), autoApplied: parse(row.auto_applied_json, []), decisionNote: row.decision_note, reportState: row.report_state
+    appliedKeys: parse(row.applied_keys_json, '適用項目', Array.isArray),
+    autoApplied: parse(row.auto_applied_json, '自動適用項目', Array.isArray),
+    decisionNote: row.decision_note, reportState: row.report_state
   };
 }
 
@@ -557,7 +630,7 @@ function decide(id, { acceptKeys = [], decidedBy = '', expectedVersion, note = '
 function _finish(id, status, { decidedAt, decidedBy, appliedKeys = [], note = '' }) {
   db.prepare(`
     UPDATE remote_settings_requests
-    SET status = ?, decided_at = ?, decided_by = ?, applied_keys_json = ?, decision_note = ?
+    SET status = ?, report_state = '', decided_at = ?, decided_by = ?, applied_keys_json = ?, decision_note = ?
     WHERE id = ? AND status = 'pending'
   `).run(status, decidedAt, decidedBy, JSON.stringify(appliedKeys), note, id);
 }

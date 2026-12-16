@@ -1,0 +1,256 @@
+/* 管理画面共通の日付ピッカー。日付グリッドの配置はFlatpickr本体に任せ、
+   アプリ側では外枠・色・文字・操作状態のみを調整する。 */
+.flatpickr-calendar {
+  z-index: 100100 !important;
+  /* Flatpickr標準の日付グリッド幅(307.875px) + 左右padding/borderに合わせる */
+  width: 330px;
+  max-width: calc(100vw - 16px);
+  padding: 9px 10px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  box-sizing: border-box;
+}
+
+.flatpickr-calendar.arrowTop::before { border-bottom-color: var(--border-strong); }
+.flatpickr-calendar.arrowTop::after { border-bottom-color: var(--surface); }
+.flatpickr-calendar.arrowBottom::before { border-top-color: var(--border-strong); }
+.flatpickr-calendar.arrowBottom::after { border-top-color: var(--surface); }
+
+.flatpickr-months,
+.flatpickr-months .flatpickr-month,
+.flatpickr-current-month .flatpickr-monthDropdown-months,
+.flatpickr-weekdays,
+span.flatpickr-weekday {
+  background: var(--surface);
+  color: var(--text);
+  fill: var(--text);
+}
+
+.flatpickr-months { align-items: center; }
+.flatpickr-months .flatpickr-month { height: 38px; }
+.flatpickr-current-month {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding-top: 7px;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.flatpickr-current-month .numInputWrapper {
+  order: 0;
+  display: inline-flex;
+  align-items: center;
+  width: auto;
+  background: transparent;
+}
+.flatpickr-current-month .numInputWrapper::after {
+  content: "年";
+  margin-left: 1px;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+}
+.flatpickr-current-month input.cur-year {
+  width: 4.4ch;
+  padding: 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+  text-align: right;
+}
+.flatpickr-current-month span.cur-month {
+  order: 1;
+  margin: 0;
+  padding: 0;
+  color: var(--text);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.flatpickr-months .flatpickr-prev-month,
+.flatpickr-months .flatpickr-next-month {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 34px;
+  padding: 0;
+  color: var(--text) !important;
+  fill: var(--text) !important;
+  border-radius: var(--r-sm);
+}
+.flatpickr-months .flatpickr-prev-month svg,
+.flatpickr-months .flatpickr-next-month svg {
+  width: 17px;
+  height: 17px;
+  fill: var(--text) !important;
+}
+.flatpickr-months .flatpickr-prev-month svg path,
+.flatpickr-months .flatpickr-next-month svg path {
+  fill: var(--text) !important;
+}
+.flatpickr-months .flatpickr-prev-month:hover,
+.flatpickr-months .flatpickr-next-month:hover {
+  background: var(--surface-hover);
+  color: var(--ok-strong) !important;
+}
+.flatpickr-months .flatpickr-prev-month:hover svg,
+.flatpickr-months .flatpickr-next-month:hover svg,
+.flatpickr-months .flatpickr-prev-month:hover svg path,
+.flatpickr-months .flatpickr-next-month:hover svg path {
+  fill: var(--ok-strong) !important;
+}
+.flatpickr-months .flatpickr-prev-month:focus-visible,
+.flatpickr-months .flatpickr-next-month:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.flatpickr-weekdays { height: 30px; }
+.flatpickr-weekday {
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 700;
+}
+.flatpickr-day {
+  height: 38px;
+  line-height: 36px;
+  border-radius: var(--r-md);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+/* 前月・翌月の日付も選択できることが分かるよう、読める濃さで表示する。
+   Flatpickr標準の .flatpickr-day.prevMonthDay / .nextMonthDay は
+   rgba(57,57,57,.3) を指定するため、通常の日付色より優先して上書きする。 */
+.flatpickr-day.prevMonthDay:not(.flatpickr-disabled),
+.flatpickr-day.nextMonthDay:not(.flatpickr-disabled) {
+  color: var(--text-dim);
+  background: transparent;
+  border-color: transparent;
+  opacity: 1;
+  cursor: pointer;
+}
+
+/* マウスクリック後に残る :focus は装飾しない。
+   これにより、ポインターが離れた後も日付が灰色の塊になる現象を防ぐ。 */
+.flatpickr-day:focus:not(:focus-visible),
+.flatpickr-day.prevMonthDay:focus:not(:focus-visible),
+.flatpickr-day.nextMonthDay:focus:not(:focus-visible) {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  font-weight: 400;
+}
+
+/* ポインター操作は控えめな面色だけで示し、選択済み・今日と混同させない。 */
+.flatpickr-day:not(.flatpickr-disabled):hover,
+.flatpickr-day.prevMonthDay:not(.flatpickr-disabled):hover,
+.flatpickr-day.nextMonthDay:not(.flatpickr-disabled):hover {
+  border-color: var(--ok-border);
+  background: var(--ok-dim);
+  box-shadow: none;
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* キーボード操作では、マウスホバーと異なる明確なフォーカスリングを表示。 */
+.flatpickr-day:focus-visible,
+.flatpickr-day.prevMonthDay:focus-visible,
+.flatpickr-day.nextMonthDay:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  border-color: var(--focus);
+  background: var(--focus-dim);
+  box-shadow: none;
+  color: var(--text);
+  font-weight: 700;
+}
+
+.flatpickr-day.today:not(.selected):not(.startRange):not(.endRange) {
+  border-color: var(--ok-strong);
+  color: var(--ok-strong);
+  font-weight: 800;
+}
+.flatpickr-day.today:not(.selected):not(.startRange):not(.endRange):hover,
+.flatpickr-day.today:not(.selected):not(.startRange):not(.endRange):focus-visible {
+  border-color: var(--ok-strong);
+  background: var(--ok-dim);
+  color: var(--ok-strong);
+}
+.flatpickr-day.selected,
+.flatpickr-day.selected:hover,
+.flatpickr-day.selected:focus,
+.flatpickr-day.startRange,
+.flatpickr-day.startRange:hover,
+.flatpickr-day.endRange,
+.flatpickr-day.endRange:hover {
+  border-color: var(--ok-strong);
+  background: var(--ok-strong);
+  color: var(--text-on-accent);
+  font-weight: 700;
+  box-shadow: none;
+}
+.flatpickr-day.inRange,
+.flatpickr-day.prevMonthDay.inRange,
+.flatpickr-day.nextMonthDay.inRange {
+  border-color: transparent;
+  background: var(--ok-dim);
+  box-shadow: -5px 0 0 var(--ok-dim), 5px 0 0 var(--ok-dim);
+  color: var(--text);
+}
+.flatpickr-day.flatpickr-disabled,
+.flatpickr-day.flatpickr-disabled:hover,
+.flatpickr-day.prevMonthDay.flatpickr-disabled,
+.flatpickr-day.nextMonthDay.flatpickr-disabled {
+  color: var(--text-dim);
+  opacity: .42;
+  cursor: not-allowed;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.flatpickr-time,
+.flatpickr-time input,
+.flatpickr-time .flatpickr-am-pm {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+.flatpickr-time input:hover,
+.flatpickr-time .flatpickr-am-pm:hover,
+.flatpickr-time input:focus,
+.flatpickr-time .flatpickr-am-pm:focus {
+  background: var(--surface-hover);
+}
+
+.filter-date-group .flatpickr-input,
+.analytics-log-custom .flatpickr-input {
+  min-width: 0;
+  width: 100%;
+  cursor: pointer;
+}
+.filter-date-group input[readonly],
+.analytics-log-custom input[readonly] { cursor: pointer; }
+
+/*
+ * 重要: Flatpickr内部(.flatpickr-days / .dayContainer / .flatpickr-day)の
+ * width・min-width・max-width・flex-basisは上書きしない。
+ * 本体CSSが1日39px・7列の配置を管理するため、独自指定すると週が折り返す。
+ * カレンダー外枠だけを330pxにし、内側307.875pxの標準グリッドを確保する。
+ */
+@media (max-width: 350px) {
+  .flatpickr-calendar {
+    width: 310px;
+    max-width: calc(100vw - 10px);
+    padding-left: 0;
+    padding-right: 0;
+  }
+}

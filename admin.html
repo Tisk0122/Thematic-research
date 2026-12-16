@@ -3,35 +3,40 @@
 
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>管理者パネル — 端末貸出管理システム</title>
-  <link rel="icon" href="img/icon.png" type="image/png">
+  <link rel="icon" href="img/icon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/noto-sans-jp-400.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="css/fonts.css">
   <link rel="stylesheet" href="css/tokens.css">
   <link rel="stylesheet" href="css/admin-base.css">
   <link rel="stylesheet" href="css/admin-components.css">
+  <link rel="stylesheet" href="css/admin-analytics.css">
+  <link rel="stylesheet" href="css/admin-docs.css">
+  <link rel="stylesheet" href="css/vendor/flatpickr.min.css">
+  <link rel="stylesheet" href="css/admin-flatpickr.css">
+  <link rel="stylesheet" href="css/admin-logs.css">
+  <link rel="stylesheet" href="css/admin-remote-settings.css">
   <link rel="stylesheet" href="css/admin-select.css">
   <link rel="stylesheet" href="css/admin-login.css">
+  <link rel="stylesheet" href="css/admin-design-system.css">
 </head>
 
-<body data-page="admin">
+<body data-page="admin" data-auth-state="checking">
 
-  <div class="global-arduino-alert" id="global-arduino-alert" role="alert" aria-live="assertive">
-    <svg class="gaa-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-      <line x1="12" y1="9" x2="12" y2="13" />
-      <line x1="12" y1="17" x2="12.01" y2="17" />
-    </svg>
-    <svg class="gaa-icon-ok" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M20 6L9 17l-5-5" />
-    </svg>
-    <div class="global-arduino-alert-text">
-      <strong id="global-arduino-alert-title">Arduino（施錠装置）が切断されています</strong>
-      <span id="global-arduino-alert-desc">キオスク端末での貸出を停止しています。扉の自動解錠も行われません。</span>
-    </div>
+  <div id="admin-auth-pending" role="status" aria-live="polite">
+    <span class="auth-pending-spinner" aria-hidden="true"></span>
+    <span>管理者認証を確認しています…</span>
   </div>
+
+  <svg aria-hidden="true" focusable="false" style="position:absolute;width:0;height:0;overflow:hidden">
+    <symbol id="admin-icon-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 6h18" />
+      <path d="M8 6V4h8v2" />
+      <path d="m19 6-1 14H6L5 6" />
+      <path d="M10 11v5M14 11v5" />
+    </symbol>
+  </svg>
 
   <div class="shell">
     <header class="topbar">
@@ -44,13 +49,19 @@
         </div>
         <span class="topbar-brand-text">管理者パネル</span>
       </div>
-      <div class="topbar-spacer"></div>
+      <label class="topbar-text-size-control" for="admin-text-size">
+        <span>文字サイズ</span>
+        <input id="admin-text-size" type="range" min="100" max="160" step="5" value="100"
+          aria-label="管理画面の文字サイズ" aria-valuetext="100%" data-csp-input-id="static-193">
+        <output id="admin-text-size-value" for="admin-text-size" aria-live="polite">100%</output>
+      </label>
+      <div class="topbar-spacer" aria-hidden="true"></div>
       <div class="topbar-status" id="topbar-conn-status" data-goto="overview" role="button" tabindex="0"
         title="詳細を確認する">
         <span class="topbar-status-dot" id="topbar-conn-dot"></span>
         <span id="topbar-conn-text">確認中…</span>
       </div>
-      <button class="icon-btn" id="theme-toggle" onclick="toggleTheme()" aria-label="ライトモードに切替" title="ライトモードに切替">
+      <button class="icon-btn" id="theme-toggle" data-csp-click-id="static-42" aria-label="ライトモードに切替" title="ライトモードに切替">
         <svg id="theme-icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
           stroke-width="2" stroke-linecap="round">
           <circle cx="12" cy="12" r="5" />
@@ -68,7 +79,7 @@
           <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
         </svg>
       </button>
-      <button class="icon-btn" id="btn-exit-fullscreen" onclick="exitAdministratorFullscreen()"
+      <button class="icon-btn topbar-exit-fullscreen" id="btn-exit-fullscreen" data-csp-click-id="static-43"
         aria-label="全画面を終了してデスクトップへ" title="全画面を終了してデスクトップへ">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
           stroke-linecap="round" stroke-linejoin="round">
@@ -77,27 +88,22 @@
           <path d="M3 16h3a2 2 0 0 1 2 2v3" />
           <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
         </svg>
+        <span>全画面終了</span>
       </button>
-      <button class="icon-btn" onclick="logoutAdmin()" aria-label="ログアウト" title="ログアウト">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
-          stroke-linecap="round" stroke-linejoin="round">
-          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-          <polyline points="16 17 21 12 16 7" />
-          <line x1="21" y1="12" x2="9" y2="12" />
-        </svg>
-      </button>
-      <button class="icon-btn" onclick="goToMainScreen()" aria-label="生徒向けメイン画面へ" title="メイン画面へ戻る">
+      <button class="icon-btn topbar-board-return" data-csp-click-id="static-45" aria-label="貸出状況ボードへ戻る"
+        title="貸出状況ボードへ戻る">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
           stroke-linecap="round" stroke-linejoin="round">
           <path d="M19 12H5M12 5l-7 7 7 7" />
         </svg>
+        <span>貸出状況ボードへ戻る</span>
       </button>
     </header>
 
     <div class="body-area">
       <nav class="sidebar" aria-label="管理メニュー">
         <div class="sidebar-section-label">ダッシュボード</div>
-        <button class="nav-btn active" data-view="overview" onclick="showView('overview')">
+        <button class="nav-btn active" data-view="overview" data-csp-click-id="static-46">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="3" width="7" height="7" />
@@ -107,7 +113,8 @@
           </svg>
           <span class="nav-label">システム概要</span>
         </button>
-        <button class="nav-btn" data-view="loans" onclick="showView('loans')">
+        <div class="sidebar-section-label">貸出管理</div>
+        <button class="nav-btn" data-view="loans" data-csp-click-id="static-47">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
@@ -116,16 +123,19 @@
             <line x1="16" y1="17" x2="8" y2="17" />
           </svg>
           <span class="nav-label">貸出・履歴</span>
+          <span class="nav-btn-badge is-warn" id="badge-overdue" style="display:none" title="延滞中の件数">0</span>
+          <span class="nav-btn-badge" id="badge-prepared" style="display:none" title="記録未確定の貸出件数">0</span>
         </button>
-        <button class="nav-btn" data-view="recordings" onclick="showView('recordings')">
+        <div class="sidebar-section-label">記録・障害対応</div>
+        <button class="nav-btn" data-view="recordings" data-csp-click-id="static-48">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
             <path d="M23 7l-7 5 7 5V7z" />
             <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
           </svg>
-          <span class="nav-label">本人確認映像</span>
+          <span class="nav-label">貸出・返却録画</span>
         </button>
-        <button class="nav-btn" data-view="failures" onclick="showView('failures')">
+        <button class="nav-btn" data-view="failures" data-csp-click-id="static-49">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
             <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
@@ -135,7 +145,8 @@
           <span class="nav-label">故障端末</span>
           <span class="nav-btn-badge" id="badge-failures" style="display:none">0</span>
         </button>
-        <button class="nav-btn" data-view="blacklist" onclick="showView('blacklist')">
+        <div class="sidebar-section-label">利用者管理</div>
+        <button class="nav-btn" data-view="blacklist" data-csp-click-id="static-50">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
             <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
@@ -146,7 +157,7 @@
           <span class="nav-label">ブラックリスト</span>
           <span class="nav-btn-badge" id="badge-blacklist" style="display:none" title="貸出制限中の利用者数">0</span>
         </button>
-        <button class="nav-btn" data-view="users" onclick="showView('users')">
+        <button class="nav-btn" data-view="users" data-csp-click-id="static-51">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
             <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
@@ -157,9 +168,37 @@
           <span class="nav-label">延滞・ペナルティ</span>
           <span class="nav-btn-badge is-warn" id="badge-users" style="display:none" title="現在、貸出制限中の利用者数">0</span>
         </button>
+        <button class="nav-btn" data-view="email-verifications" data-csp-click-id="static-52">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="5" width="18" height="14" rx="2" />
+            <path d="m3 7 9 6 9-6" />
+            <path d="m8 16 2 2 5-5" />
+          </svg>
+          <span class="nav-label">メール確認</span>
+        </button>
 
-        <div class="sidebar-section-label">システム設定</div>
-        <button class="nav-btn" data-view="settings" onclick="showView('settings')">
+        <div class="sidebar-section-label">統計・操作履歴</div>
+        <button class="nav-btn" data-view="stats" data-csp-click-id="static-53">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="12" width="4" height="9" />
+            <rect x="10" y="7" width="4" height="14" />
+            <rect x="17" y="3" width="4" height="18" />
+          </svg>
+          <span class="nav-label">貸出統計</span>
+        </button>
+        <button class="nav-btn" data-view="audit" data-csp-click-id="static-54">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5" y="4" width="14" height="18" rx="2" />
+            <path d="M9 4.5V3h6v1.5" />
+            <path d="M9 11h6M9 15h6M9 19h4" />
+          </svg>
+          <span class="nav-label">操作ログ</span>
+        </button>
+
+        <div class="sidebar-section-label">設定・保守</div>
+        <button class="nav-btn" data-view="settings" data-csp-click-id="static-55">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3" />
@@ -167,22 +206,22 @@
               d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
           </svg>
           <span class="nav-label">運用設定</span>
-          <span class="nav-btn-badge is-warn" id="badge-settings-unsaved" hidden>未保存</span>
         </button>
-
-        <button class="nav-btn" data-view="remote" onclick="showView('remote')">
+        <button class="nav-btn" data-view="remote" data-csp-click-id="static-56">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
-            <path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2" />
-            <path d="M12 12v9" />
-            <path d="m8 17 4 4 4-4" />
+            <line x1="4" y1="6" x2="20" y2="6" />
+            <line x1="4" y1="12" x2="20" y2="12" />
+            <line x1="4" y1="18" x2="20" y2="18" />
+            <circle cx="8" cy="6" r="2" fill="var(--bg-elevated)" />
+            <circle cx="16" cy="12" r="2" fill="var(--bg-elevated)" />
+            <circle cx="10" cy="18" r="2" fill="var(--bg-elevated)" />
           </svg>
           <span class="nav-label">リモート設定</span>
           <span class="nav-btn-badge is-warn" id="badge-remote-settings" style="display:none" title="承認待ちの遠隔設定変更の依頼">0</span>
         </button>
 
-        <div class="sidebar-section-label">テスト・保守</div>
-        <button class="nav-btn" data-view="arduino" onclick="showView('arduino')">
+        <button class="nav-btn" data-view="arduino" data-csp-click-id="static-57">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="11" width="18" height="11" rx="2" />
@@ -190,7 +229,7 @@
           </svg>
           <span class="nav-label">扉・鍵の状態</span>
         </button>
-        <button class="nav-btn" data-view="gas" onclick="showView('gas')">
+        <button class="nav-btn" data-view="gas" data-csp-click-id="static-58">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
             <ellipse cx="12" cy="5" rx="9" ry="3" />
@@ -199,25 +238,17 @@
           </svg>
           <span class="nav-label">バックアップ</span>
         </button>
-        <button class="nav-btn" data-view="stats" onclick="showView('stats')">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="3" y="12" width="4" height="9" />
-            <rect x="10" y="7" width="4" height="14" />
-            <rect x="17" y="3" width="4" height="18" />
-          </svg>
-          <span class="nav-label">使用統計</span>
-        </button>
-        <button class="nav-btn" data-view="audit" onclick="showView('audit')">
+        <button class="nav-btn" data-view="logs" data-csp-click-id="static-170">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 20h9" />
-            <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+            <path d="M4 6h16M4 12h16M4 18h9" />
+            <circle cx="18" cy="18" r="2" />
           </svg>
-          <span class="nav-label">操作ログ</span>
+          <span class="nav-label">システムログ</span>
         </button>
-
+        <div class="sidebar-spacer u-flex-1"></div>
         <div class="sidebar-section-label">ヘルプ</div>
-        <button class="nav-btn" data-view="docs" onclick="showView('docs')">
+        <button class="nav-btn" data-view="docs" data-csp-click-id="static-59">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
@@ -231,18 +262,25 @@
 
       <main class="main" id="main-scroll">
         <div class="main-inner">
+          <div class="view-header" id="view-header">
+            <h1 class="view-header-title" id="view-header-title"></h1>
+            <p class="view-header-desc" id="view-header-desc"></p>
+          </div>
 
           <!-- ============ 概要 ============ -->
           <section class="view active" id="view-overview" data-title="システム概要" data-desc="貸出状況とシステムの健康状態をひと目で確認できます">
 
-            <div id="health-banners" style="display:flex;flex-direction:column;gap:10px;"></div>
+            <div id="health-banners" aria-live="polite" class="u-stack-10"></div>
+            <div id="overview-data-status" class="banner banner-danger" role="status" aria-live="polite"
+              style="display:none;margin-top:10px;"></div>
+            <div id="overview-action-items" class="overview-action-items" aria-live="polite"></div>
 
             <div class="tile-grid">
               <div class="tile">
                 <div class="tile-top">
                   <span class="tile-label">サーバー</span>
-                  <div class="tile-icon" id="tile-server-icon"
-                    style="background:var(--surface-sunken);color:var(--text-dim)">
+                  <div class="tile-icon u-tone-neutral" id="tile-server-icon"
+                   >
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <rect x="2" y="2" width="20" height="8" rx="2" />
@@ -252,28 +290,29 @@
                     </svg>
                   </div>
                 </div>
-                <div class="tile-value" id="stat-server" style="font-size:16px">確認中</div>
+                <div class="tile-value u-fs-16" id="stat-server">確認中</div>
                 <div class="tile-note" id="stat-server-sub">確認中...</div>
               </div>
               <div class="tile">
                 <div class="tile-top">
                   <span class="tile-label">施錠システム</span>
-                  <div class="tile-icon" id="tile-arduino-icon"
-                    style="background:var(--surface-sunken);color:var(--text-dim)">
+                  <div class="tile-icon u-tone-neutral" id="tile-arduino-icon"
+                   >
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                      stroke-width="2.5">
-                      <rect x="3" y="11" width="18" height="11" rx="2" />
-                      <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                      stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M9 7V3M15 7V3" />
+                      <path d="M8 7h8v4a4 4 0 0 1-4 4h0a4 4 0 0 1-4-4V7z" />
+                      <path d="M12 15v6" />
                     </svg>
                   </div>
                 </div>
-                <div class="tile-value" id="stat-arduino" style="font-size:16px">確認中</div>
+                <div class="tile-value u-fs-16" id="stat-arduino">確認中</div>
                 <div class="tile-note" id="stat-arduino-sub">確認中...</div>
               </div>
               <div class="tile">
                 <div class="tile-top">
                   <span class="tile-label">貸出中</span>
-                  <div class="tile-icon" style="background:var(--inuse-dim);color:var(--inuse-strong)">
+                  <div class="tile-icon u-tone-inuse">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <rect x="2" y="4" width="20" height="16" rx="2" />
@@ -282,12 +321,12 @@
                   </div>
                 </div>
                 <div class="tile-value"><span id="stat-loaned">--</span></div>
-                <div class="tile-note">全 <span id="stat-total-devices">0</span> 台中</div>
+                <div class="tile-note">全 <span id="stat-total-devices">--</span> 台中</div>
               </div>
               <div class="tile">
                 <div class="tile-top">
                   <span class="tile-label">延滞中</span>
-                  <div class="tile-icon" style="background:var(--danger-dim);color:var(--overdue-solid)">
+                  <div class="tile-icon u-tone-overdue">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <circle cx="12" cy="12" r="9" />
@@ -301,7 +340,7 @@
               <div class="tile">
                 <div class="tile-top">
                   <span class="tile-label">故障中</span>
-                  <div class="tile-icon" style="background:var(--danger-dim);color:var(--danger-strong)">
+                  <div class="tile-icon u-tone-danger">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <path
@@ -314,12 +353,27 @@
                 <div class="tile-value" id="stat-failures" style="color:var(--danger-strong)">--</div>
                 <div class="tile-note">台の端末</div>
               </div>
+              <div class="tile">
+                <div class="tile-top">
+                  <span class="tile-label">次の貸出候補</span>
+                  <div class="tile-icon u-tone-ok" aria-hidden="true">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                      stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3" y="4" width="18" height="16" rx="2" />
+                      <path d="M7 8h10M7 12h6" />
+                      <path d="m15 16 2 2 4-4" />
+                    </svg>
+                  </div>
+                </div>
+                <div class="tile-value" id="stat-next-device">--</div>
+                <div class="tile-note" id="stat-next-device-note">候補を確認中...</div>
+              </div>
             </div>
 
             <div class="card">
               <div class="card-head">
                 <div class="card-head-title-wrap">
-                  <div class="card-icon" style="background:var(--ok-dim);color:var(--ok-strong)">
+                  <div class="card-icon u-tone-ok">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <rect x="2" y="4" width="20" height="16" rx="2" />
@@ -331,7 +385,8 @@
                     <div class="card-sub">端末ごとの貸出・故障状況</div>
                   </div>
                 </div>
-                <button class="btn btn-ghost btn-sm" onclick="loadOverview(); refreshHealthStatus();">
+                <button class="btn btn-ghost btn-sm" id="overview-refresh-btn" data-csp-click-id="static-60">
+                  <span class="btn-spinner" id="overview-btn-spinner" aria-hidden="true"></span>
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                     <path d="M21 12a9 9 0 1 1-2.64-6.36" />
                     <polyline points="21 3 21 9 15 9" />
@@ -341,7 +396,9 @@
                 <span class="text-sub" id="overview-updated" style="font-size:11px;margin-right:8px;"></span>
               </div>
               <div class="card-body">
-                <div class="door-grid" id="overview-device-grid"></div>
+                <div class="door-grid" id="overview-device-grid" aria-live="polite">
+                  <div class="empty-state u-grid-full"><span class="empty-state-text">読み込み中...</span></div>
+                </div>
               </div>
             </div>
           </section>
@@ -363,7 +420,7 @@
             <div class="card">
               <div class="card-head">
                 <div class="card-head-title-wrap">
-                  <div class="card-icon" style="background:var(--ok-dim);color:var(--ok-strong)">
+                  <div class="card-icon u-tone-ok">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <rect x="2" y="4" width="20" height="16" rx="2" />
@@ -375,7 +432,7 @@
                     <div class="card-sub" id="loans-cache-time">--</div>
                   </div>
                 </div>
-                <button class="btn btn-ghost btn-sm" onclick="loadLoansData(true)">
+                <button class="btn btn-ghost btn-sm" data-csp-click-id="static-61">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                     <path d="M21 12a9 9 0 1 1-2.64-6.36" />
                     <polyline points="21 3 21 9 15 9" />
@@ -383,33 +440,87 @@
                   更新
                 </button>
               </div>
-              <div class="table-toolbar">
-                <div class="search-input-wrap">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                    <circle cx="11" cy="11" r="8" />
-                    <path d="m21 21-4.3-4.3" />
-                  </svg>
-                  <input type="text" id="active-search" placeholder="端末番号・氏名・メールアドレスで検索..."
-                    oninput="applyActiveFilter()">
+              <div class="table-toolbar filter-toolbar">
+                <div class="filter-toolbar-main">
+                  <div class="search-input-wrap">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                      <circle cx="11" cy="11" r="8" />
+                      <path d="m21 21-4.3-4.3" />
+                    </svg>
+                    <input type="text" id="active-search" placeholder="端末番号・氏名・学級・出席番号で検索..."
+                      data-csp-input-id="static-62">
+                    <button type="button" class="search-clear-btn" aria-label="検索をクリア" data-csp-click-id="static-63">
+                      <svg class="lucide lucide-x" aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
+                    </button>
+                  </div>
+                  <select class="select u-w-auto" id="active-status-filter" data-csp-change-id="static-64">
+                    <option value="">すべての状態</option>
+                    <option value="normal">通常</option>
+                    <option value="overdue">延滞中</option>
+                  </select>
+                  <div class="filter-date-group" role="group" aria-label="貸出日で絞り込む">
+                    <span class="filter-date-label">貸出日</span>
+                    <input type="date" id="active-date-from" class="input filter-date" data-filter-date-picker
+                      aria-label="貸出日の開始日" data-csp-change-id="static-184">
+                    <span class="filter-sep">〜</span>
+                    <input type="date" id="active-date-to" class="input filter-date" data-filter-date-picker
+                      aria-label="貸出日の終了日" data-csp-change-id="static-184">
+                    <span class="filter-date-stepper" role="group" aria-label="貸出日の範囲を移動">
+                      <button type="button" class="filter-date-step" data-csp-action="step-admin-filter-date"
+                        data-filter-date-id="active-date-range" data-day-step="-1" aria-label="前日に移動" title="前日">‹</button>
+                      <button type="button" class="filter-date-step" data-csp-action="step-admin-filter-date"
+                        data-filter-date-id="active-date-range" data-day-step="1" aria-label="翌日に移動" title="翌日">›</button>
+                    </span>
+                  </div>
+                  <p class="filter-range-error" id="active-date-range-error" role="status" aria-live="polite" hidden>開始日は終了日以前の日付を指定してください。</p>
+                  <button type="button" class="filter-advanced-toggle" id="active-filter-toggle"
+                    data-csp-action="toggle-filter-panel" aria-expanded="false" aria-controls="active-filter-panel">
+                    <span>詳細条件</span>
+                    <span class="filter-advanced-state" id="active-filter-toggle-state"></span>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </button>
                 </div>
-                <select class="select" id="active-status-filter" style="width:auto" onchange="applyActiveFilter()">
-                  <option value="">すべての状態</option>
-                  <option value="normal">通常</option>
-                  <option value="overdue">延滞中</option>
-                </select>
-                <span class="count-pill" id="active-filter-count"></span>
+                <div class="filter-toolbar-meta">
+                  <button class="btn btn-ghost btn-sm filter-toolbar-clear" id="active-filter-clear" type="button" data-csp-click-id="static-185" hidden>条件をクリア</button>
+                  <span class="count-pill" id="active-filter-count"></span>
+                </div>
+                <div class="filter-advanced-panel" id="active-filter-panel" hidden>
+                  <label class="filter-advanced-field">
+                    <span>学年</span>
+                    <select class="select" id="active-grade-filter" data-csp-change-id="static-182">
+                      <option value="">すべての学年</option>
+                    </select>
+                  </label>
+                  <label class="filter-advanced-field">
+                    <span>学級</span>
+                    <select class="select" id="active-class-filter" data-csp-change-id="static-183">
+                      <option value="">すべての学級</option>
+                    </select>
+                  </label>
+                </div>
               </div>
               <div class="table-wrap">
                 <table class="table table--fixed">
-                  <colgroup><col style="width:90px"><col style="width:18%"><col style="width:26%"><col style="width:150px"><col style="width:110px"><col style="width:auto"></colgroup>
+                  <colgroup>
+                    <col class="col-w-8">
+                    <col class="col-w-17">
+                    <col class="col-w-18">
+                    <col class="col-w-18">
+                    <col class="col-w-14">
+                    <col class="col-w-14">
+                    <col class="col-w-11">
+                  </colgroup>
                   <thead>
                     <tr>
                       <th>端末番号</th>
                       <th>氏名</th>
+                      <th>学年・学級・出席番号</th>
                       <th>メールアドレス</th>
                       <th>貸出日時</th>
-                      <th>残り時間</th>
-                      <th style="text-align:right">操作</th>
+                      <th>貸出からの経過時間</th>
+                      <th class="u-text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody id="active-table-body"></tbody>
@@ -427,7 +538,7 @@
             <div class="card">
               <div class="card-head">
                 <div class="card-head-title-wrap">
-                  <div class="card-icon" style="background:var(--focus-dim);color:var(--focus)">
+                  <div class="card-icon u-tone-focus">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <path d="M12 8v4l3 3" />
@@ -436,39 +547,103 @@
                   </div>
                   <div>
                     <div class="card-title">貸出履歴</div>
-                    <div class="card-sub">返却済みの記録も含む全履歴</div>
+                    <div class="card-sub">返却済みの記録も含む全履歴。日付・学年・学級・状態・キーワードで絞り込めます</div>
                   </div>
                 </div>
-                <button class="btn btn-danger btn-sm" onclick="confirmClearData('history')">全履歴を削除</button>
+                <button class="btn btn-danger btn-sm" data-csp-click-id="static-65">
+                  <svg class="admin-action-icon lucide lucide-trash-2" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><use href="#admin-icon-trash" /></svg>
+                  全履歴を削除
+                </button>
               </div>
-              <div class="table-toolbar">
-                <div class="search-input-wrap">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                    <circle cx="11" cy="11" r="8" />
-                    <path d="m21 21-4.3-4.3" />
-                  </svg>
-                  <input type="text" id="history-search" placeholder="端末番号・氏名・メールアドレスで検索..."
-                    oninput="applyHistoryFilter(true)">
+              <div class="table-toolbar filter-toolbar">
+                <div class="filter-toolbar-main">
+                  <div class="search-input-wrap">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                      <circle cx="11" cy="11" r="8" />
+                      <path d="m21 21-4.3-4.3" />
+                    </svg>
+                    <input type="text" id="history-search" placeholder="端末番号・氏名・学年・学級・出席番号・メールで検索..."
+                      data-csp-input-id="static-66">
+                    <button type="button" class="search-clear-btn" aria-label="検索をクリア" data-csp-click-id="static-67">
+                      <svg class="lucide lucide-x" aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
+                    </button>
+                  </div>
+                  <select class="select u-w-auto" id="history-status-filter" data-csp-change-id="static-68">
+                    <option value="">すべての状態</option>
+                    <option value="貸出中">貸出中</option>
+                    <option value="返却済">返却済</option>
+                    <option value="延滞返却">延滞返却</option>
+                  </select>
+                  <div class="filter-date-group" role="group" aria-label="履歴で絞り込む日付の種類">
+                    <label class="filter-date-label" for="history-date-field-filter">対象日</label>
+                    <select class="select u-w-auto" id="history-date-field-filter" data-csp-change-id="static-180">
+                      <option value="">貸出日</option>
+                      <option value="return">返却日</option>
+                    </select>
+                  </div>
+                  <div class="filter-date-group" role="group" aria-label="履歴の日付範囲">
+                    <span class="filter-date-label">期間</span>
+                    <input type="date" id="history-date-from" class="input filter-date" data-filter-date-picker
+                      aria-label="対象日の開始日" data-csp-change-id="static-192">
+                    <span class="filter-sep">〜</span>
+                    <input type="date" id="history-date-to" class="input filter-date" data-filter-date-picker
+                      aria-label="対象日の終了日" data-csp-change-id="static-192">
+                    <span class="filter-date-stepper" role="group" aria-label="日付範囲を移動">
+                      <button type="button" class="filter-date-step" data-csp-action="step-admin-filter-date"
+                        data-filter-date-id="history-date-range" data-day-step="-1" aria-label="前日に移動" title="前日">‹</button>
+                      <button type="button" class="filter-date-step" data-csp-action="step-admin-filter-date"
+                        data-filter-date-id="history-date-range" data-day-step="1" aria-label="翌日に移動" title="翌日">›</button>
+                    </span>
+                  </div>
+                  <p class="filter-range-error" id="history-date-range-error" role="status" aria-live="polite" hidden>開始日は終了日以前の日付を指定してください。</p>
+                  <button type="button" class="filter-advanced-toggle" id="history-filter-toggle"
+                    data-csp-action="toggle-filter-panel" aria-expanded="false" aria-controls="history-filter-panel">
+                    <span>詳細条件</span>
+                    <span class="filter-advanced-state" id="history-filter-toggle-state"></span>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </button>
                 </div>
-                <select class="select" id="history-status-filter" style="width:auto" onchange="applyHistoryFilter(true)">
-                  <option value="">すべての状態</option>
-                  <option value="貸出中">貸出中</option>
-                  <option value="返却済">返却済</option>
-                  <option value="延滞返却">延滞返却</option>
-                </select>
-                <span class="count-pill" id="history-filter-count"></span>
+                <div class="filter-toolbar-meta">
+                  <button class="btn btn-ghost btn-sm filter-toolbar-clear" id="history-filter-clear" type="button" data-csp-click-id="static-181" hidden>条件をクリア</button>
+                  <span class="count-pill" id="history-filter-count"></span>
+                </div>
+                <div class="filter-advanced-panel" id="history-filter-panel" hidden>
+                  <label class="filter-advanced-field">
+                    <span>学年</span>
+                    <select class="select" id="history-grade-filter" data-csp-change-id="static-178">
+                      <option value="">すべての学年</option>
+                    </select>
+                  </label>
+                  <label class="filter-advanced-field">
+                    <span>学級</span>
+                    <select class="select" id="history-class-filter" data-csp-change-id="static-179">
+                      <option value="">すべての学級</option>
+                    </select>
+                  </label>
+                </div>
               </div>
               <div class="table-wrap">
                 <table class="table table--fixed">
-                  <colgroup><col style="width:90px"><col style="width:20%"><col style="width:130px"><col style="width:170px"><col style="width:170px"><col style="width:100px"></colgroup>
+                  <colgroup>
+                    <col class="col-w-8">
+                    <col class="col-w-16">
+                    <col class="col-w-20">
+                    <col class="col-w-10">
+                    <col class="col-w-16">
+                    <col class="col-w-16">
+                    <col class="col-w-14">
+                  </colgroup>
                   <thead>
                     <tr>
                       <th>端末番号</th>
                       <th>氏名</th>
+                      <th>学年・学級・出席番号</th>
                       <th>状態</th>
                       <th>貸出日時</th>
                       <th>返却日時</th>
-                      <th style="text-align:right">操作</th>
+                      <th class="u-text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody id="history-table-body"></tbody>
@@ -481,16 +656,16 @@
                   <span class="empty-state-text">履歴がありません</span>
                 </div>
               </div>
-              <div class="pager" id="history-pager" style="display:none"></div>
+              <div class="pager" id="history-pager" style="visibility:hidden" aria-hidden="true"></div>
             </div>
           </section>
 
           <!-- ============ 録画データ ============ -->
-          <section class="view" id="view-recordings" data-title="録画データ" data-desc="貸出・返却時に記録された本人確認映像を管理します">
+          <section class="view" id="view-recordings" data-title="録画データ" data-desc="貸出・返却手続き中に記録された映像を確認・管理します">
             <div class="card">
               <div class="card-head">
                 <div class="card-head-title-wrap">
-                  <div class="card-icon" style="background:var(--warn-dim);color:var(--warn-strong)">
+                  <div class="card-icon u-tone-warn">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <path d="M23 7l-7 5 7 5V7z" />
@@ -499,13 +674,16 @@
                   </div>
                   <div>
                     <div class="card-title">録画ファイル一覧</div>
-                    <div class="card-sub">貸出・返却時の本人確認映像</div>
+                    <div class="card-sub">貸出・返却時の記録映像。日付・学年・学級・種別・利用者で絞り込めます</div>
                   </div>
                 </div>
                 <div class="flex-row">
-                  <button class="btn btn-ghost btn-sm" onclick="rescanStorage(this)">USB/SDを再確認</button>
-                  <button class="btn btn-ghost btn-sm" onclick="loadRecordings()">更新</button>
-                  <button class="btn btn-danger btn-sm" onclick="showMaintenanceDialog()">古いデータを削除</button>
+                  <button class="btn btn-ghost btn-sm" data-csp-click-id="static-70">USB/SDを再確認</button>
+                  <button class="btn btn-ghost btn-sm" data-csp-click-id="static-71">更新</button>
+                  <button class="btn btn-danger btn-sm" data-csp-click-id="static-72">
+                    <svg class="admin-action-icon lucide lucide-trash-2" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><use href="#admin-icon-trash" /></svg>
+                    古いデータを削除
+                  </button>
                 </div>
               </div>
               <div id="storage-status-body"
@@ -516,8 +694,9 @@
 
               <!-- 外部USB/SDへの移行進捗（サーバー側の移行処理を2秒ごとにポーリングして表示） -->
               <div id="storage-progress-card"
-                style="display:none;padding:10px 18px;border-bottom:1px solid var(--border);">
-                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                aria-hidden="true"
+                style="visibility:hidden;padding:10px 18px;border-bottom:1px solid var(--border);">
+                <div class="u-inline-wrap-10">
                   <span class="chip"
                     style="background:var(--warn-dim);color:var(--warn-strong);border:1px solid var(--warn-border);"
                     id="storage-progress-title">外部ストレージへ移行中</span>
@@ -534,15 +713,78 @@
                 <div class="text-dim" id="storage-progress-done" style="font-size:11px;margin-top:3px;"></div>
               </div>
 
+              <div class="table-toolbar filter-toolbar">
+                <div class="filter-toolbar-main">
+                  <div class="search-input-wrap">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                      <circle cx="11" cy="11" r="8" />
+                      <path d="m21 21-4.3-4.3" />
+                    </svg>
+                    <input type="text" id="rec-search" placeholder="氏名・メール・端末・学年で検索..."
+                      data-csp-input-id="static-186">
+                  </div>
+                  <div class="filter-date-group" role="group" aria-label="録画日で絞り込む">
+                    <span class="filter-date-label">録画日</span>
+                    <input type="date" id="rec-date-from" class="input filter-date" data-filter-date-picker
+                      data-csp-change-id="static-189" aria-label="録画日の開始日">
+                    <span class="filter-sep">〜</span>
+                    <input type="date" id="rec-date-to" class="input filter-date" data-filter-date-picker
+                      data-csp-change-id="static-189" aria-label="録画日の終了日">
+                    <span class="filter-date-stepper" role="group" aria-label="録画日の範囲を移動">
+                      <button type="button" class="filter-date-step" data-csp-action="step-admin-filter-date"
+                        data-filter-date-id="rec-date-range" data-day-step="-1" aria-label="録画日を前日に移動" title="前日へ">‹</button>
+                      <button type="button" class="filter-date-step" data-csp-action="step-admin-filter-date"
+                        data-filter-date-id="rec-date-range" data-day-step="1" aria-label="録画日を翌日に移動" title="翌日へ">›</button>
+                    </span>
+                  </div>
+                  <p class="filter-range-error" id="rec-date-range-error" role="status" aria-live="polite" hidden>開始日は終了日以前の日付を指定してください。</p>
+                  <button type="button" class="filter-advanced-toggle" id="rec-filter-toggle"
+                    data-csp-action="toggle-filter-panel" aria-expanded="false" aria-controls="rec-filter-panel">
+                    <span>詳細条件</span>
+                    <span class="filter-advanced-state" id="rec-filter-toggle-state"></span>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </button>
+                </div>
+                <div class="filter-toolbar-meta">
+                  <button class="btn btn-ghost btn-sm filter-toolbar-clear" id="rec-filter-clear" type="button" data-csp-click-id="static-191" hidden>条件をクリア</button>
+                  <span class="count-pill" id="rec-filter-count"></span>
+                </div>
+                <div class="filter-advanced-panel" id="rec-filter-panel" hidden>
+                  <label class="filter-advanced-field">
+                    <span>学年</span>
+                    <select class="select" id="rec-grade-filter" data-csp-change-id="static-187">
+                      <option value="">すべての学年</option>
+                    </select>
+                  </label>
+                  <label class="filter-advanced-field">
+                    <span>学級</span>
+                    <select class="select" id="rec-class-filter" data-csp-change-id="static-188">
+                      <option value="">すべての学級</option>
+                    </select>
+                  </label>
+                  <label class="filter-advanced-field">
+                    <span>種別</span>
+                    <select class="select" id="rec-type-filter" data-csp-change-id="static-190">
+                      <option value="">すべての種別</option>
+                      <option value="checkout">貸出</option>
+                      <option value="return">返却</option>
+                      <option value="other">その他</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
               <div class="table-wrap">
                 <table class="table">
                   <thead>
                     <tr>
-                      <th>利用者 / セッション</th>
-                      <th>操作</th>
-                      <th>端末</th>
                       <th>日時</th>
-                      <th style="text-align:right">サイズ</th>
+                      <th>種別</th>
+                      <th>利用者</th>
+                      <th>端末</th>
+                      <th>サイズ</th>
+                      <th class="u-text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody id="rec-table-body"></tbody>
@@ -556,6 +798,7 @@
                   <span class="empty-state-text">録画データがありません</span>
                 </div>
               </div>
+              <div class="pager" id="recordings-pager" style="visibility:hidden" aria-hidden="true"></div>
             </div>
           </section>
 
@@ -564,7 +807,7 @@
             <div class="card">
               <div class="card-head">
                 <div class="card-head-title-wrap">
-                  <div class="card-icon" style="background:var(--danger-dim);color:var(--danger-strong)">
+                  <div class="card-icon u-tone-danger">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <path
@@ -578,22 +821,18 @@
                     <div class="card-sub">現在の故障状況</div>
                   </div>
                 </div>
-                <button class="btn btn-ghost btn-sm" onclick="loadFailures()">更新</button>
+                <button class="btn btn-ghost btn-sm" data-csp-click-id="static-73">更新</button>
               </div>
-              <div class="card-body" style="padding-bottom:0;">
+              <div class="card-body u-pb-0">
                 <div class="row"
                   style="align-items:flex-end;background:var(--surface-sunken);padding:14px;border-radius:var(--r-md);">
                   <div class="field" style="flex:1;min-width:140px;">
                     <span class="field-label">対象端末</span>
                     <select class="select" id="fail-input-device"></select>
                   </div>
-                  <button class="btn btn-danger-solid" onclick="addFailureManual(this)">故障として登録する</button>
+                  <button class="btn btn-danger-solid" data-csp-click-id="static-74">故障として登録する</button>
                 </div>
-                <p class="field-hint" style="margin-top:8px;">故障登録は貸出記録を変更しません。貸出中の場合も、返却されるまで貸出中として管理されます。</p>
-              </div>
-              <div id="fail-batch-bar" style="display:none;padding:0 18px 8px;gap:8px;align-items:center;">
-                <span class="count-pill" id="fail-selected-count"></span>
-                <button class="btn btn-primary btn-sm" onclick="batchResolveFailures()">選択を修理完了にする</button>
+                <p class="field-hint u-mt-8">故障登録は貸出記録を変更しません。貸出中の場合も、返却されるまで貸出中として管理されます。</p>
               </div>
               <div class="table-toolbar">
                 <div class="search-input-wrap">
@@ -602,9 +841,12 @@
                     <path d="m21 21-4.3-4.3" />
                   </svg>
                   <input type="text" id="fail-search" placeholder="端末番号・報告者・メールアドレスで検索..."
-                    oninput="applyFailuresFilter()">
+                    data-csp-input-id="static-76">
+                  <button type="button" class="search-clear-btn" aria-label="検索をクリア" data-csp-click-id="static-77">
+                    <svg class="lucide lucide-x" aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
+                  </button>
                 </div>
-                <select class="select" id="fail-status-filter" style="width:auto" onchange="applyFailuresFilter()">
+                <select class="select u-w-auto" id="fail-status-filter" data-csp-change-id="static-78">
                   <option value="">すべての状態</option>
                   <option value="active">故障中のみ</option>
                   <option value="resolved">修理済のみ</option>
@@ -613,18 +855,24 @@
               </div>
               <div class="table-wrap">
                 <table class="table table--fixed">
-                  <colgroup><col style="width:44px"><col style="width:90px"><col style="width:110px"><col style="width:16%"><col style="width:24%"><col style="width:150px"><col style="width:150px"><col style="width:auto"></colgroup>
+                  <colgroup>
+                    <col class="col-w-9">
+                    <col class="col-w-10">
+                    <col class="col-w-15">
+                    <col class="col-w-22">
+                    <col class="col-w-15">
+                    <col class="col-w-15">
+                    <col class="col-w-14">
+                  </colgroup>
                   <thead>
                     <tr>
-                      <th style="width:30px"><input type="checkbox" class="checkbox" id="fail-select-all"
-                          onchange="toggleAllFailures(this)" aria-label="すべて選択"></th>
                       <th>端末番号</th>
                       <th>状態</th>
                       <th>報告者</th>
                       <th>メールアドレス</th>
                       <th>報告日時</th>
                       <th>完了日時</th>
-                      <th style="text-align:right">操作</th>
+                      <th class="u-text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody id="fail-table-body"></tbody>
@@ -645,7 +893,7 @@
             <div class="card">
               <div class="card-head">
                 <div class="card-head-title-wrap">
-                  <div class="card-icon" style="background:var(--danger-dim);color:var(--danger-strong)">
+                  <div class="card-icon u-tone-danger">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
@@ -659,22 +907,19 @@
                     <div class="card-sub">延滞や不適切な取扱いなどにより貸出を制限中の利用者</div>
                   </div>
                 </div>
-                <button class="btn btn-ghost btn-sm" onclick="loadBlacklist()">更新</button>
+                <button class="btn btn-ghost btn-sm" data-csp-click-id="static-80">更新</button>
               </div>
-              <div class="card-body" style="padding-bottom:0;">
+              <div class="card-body u-pb-0">
                 <div class="row" style="background:var(--surface-sunken);padding:14px;border-radius:var(--r-md);">
                   <div class="field"><span class="field-label">メールアドレス</span><input type="email" id="bl-input-email"
-                      class="input" placeholder="user@example.com"></div>
+                      class="input" inputmode="email" autocapitalize="off" spellcheck="false"
+                      data-admin-width="ascii" placeholder="user@example.com"></div>
                   <div class="field"><span class="field-label">氏名</span><input type="text" id="bl-input-name"
                       class="input" placeholder="氏名"></div>
                   <div class="field" style="flex:2;"><span class="field-label">理由</span><input type="text"
                       id="bl-input-reason" class="input" placeholder="例: 端末の不適切な取り扱い"></div>
-                  <button class="btn btn-danger-solid" onclick="addBlacklist(this)">登録する</button>
+                  <button class="btn btn-danger-solid" data-csp-click-id="static-81">登録する</button>
                 </div>
-              </div>
-              <div id="bl-batch-bar" style="display:none;padding:14px 18px 0;gap:8px;align-items:center;">
-                <span class="count-pill" id="bl-selected-count"></span>
-                <button class="btn btn-ghost btn-sm" onclick="batchRemoveBlacklist()">選択を解除する</button>
               </div>
               <div class="table-toolbar">
                 <div class="search-input-wrap">
@@ -683,9 +928,12 @@
                     <path d="m21 21-4.3-4.3" />
                   </svg>
                   <input type="text" id="bl-search" placeholder="氏名・メールアドレス・理由で検索..."
-                    oninput="renderBlacklist(true)">
+                    data-csp-input-id="static-83">
+                  <button type="button" class="search-clear-btn" aria-label="検索をクリア" data-csp-click-id="static-84">
+                    <svg class="lucide lucide-x" aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
+                  </button>
                 </div>
-                <select class="select" id="bl-status-filter" style="width:auto" onchange="renderBlacklist(true)">
+                <select class="select u-w-auto" id="bl-status-filter" data-csp-change-id="static-85">
                   <option value="">すべての期限</option>
                   <option value="permanent">永久のみ</option>
                   <option value="limited">期限付きのみ</option>
@@ -694,17 +942,22 @@
               </div>
               <div class="table-wrap">
                 <table class="table table--fixed">
-                  <colgroup><col style="width:44px"><col style="width:14%"><col style="width:22%"><col style="width:auto"><col style="width:110px"><col style="width:110px"><col style="width:90px"></colgroup>
+                  <colgroup>
+                    <col class="col-w-15">
+                    <col class="col-w-21">
+                    <col class="col-w-27">
+                    <col class="col-w-12">
+                    <col class="col-w-13">
+                    <col class="col-w-12">
+                  </colgroup>
                   <thead>
                     <tr>
-                      <th style="width:30px"><input type="checkbox" class="checkbox" id="bl-select-all"
-                          onchange="toggleAllBlacklist(this)" aria-label="すべて選択"></th>
                       <th>氏名</th>
                       <th>メールアドレス</th>
                       <th>理由</th>
                       <th>登録日</th>
                       <th>解除予定</th>
-                      <th style="text-align:right">操作</th>
+                      <th class="u-text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody id="bl-table-body"></tbody>
@@ -717,7 +970,7 @@
                   <span class="empty-state-text" id="bl-empty-text">現在ブラックリストに登録された利用者はいません</span>
                 </div>
               </div>
-              <div class="pager" id="bl-pager" style="display:none"></div>
+              <div class="pager" id="bl-pager" style="visibility:hidden" aria-hidden="true"></div>
             </div>
           </section>
 
@@ -726,7 +979,7 @@
             <div class="card">
               <div class="card-head">
                 <div class="card-head-title-wrap">
-                  <div class="card-icon" style="background:var(--warn-dim);color:var(--warn-strong)">
+                  <div class="card-icon u-tone-warn">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
@@ -738,7 +991,7 @@
                     <div class="card-sub">延滞回数が既定の回数に達すると自動的にブラックリスト登録されます</div>
                   </div>
                 </div>
-                <button class="btn btn-ghost btn-sm" onclick="loadUsers()">更新</button>
+                <button class="btn btn-ghost btn-sm" data-csp-click-id="static-88">更新</button>
               </div>
               <div class="table-toolbar">
                 <div class="search-input-wrap">
@@ -747,9 +1000,12 @@
                     <path d="m21 21-4.3-4.3" />
                   </svg>
                   <input type="text" id="users-search" placeholder="氏名・メールアドレスで検索..."
-                    oninput="renderUsers(true)">
+                    data-csp-input-id="static-89">
+                  <button type="button" class="search-clear-btn" aria-label="検索をクリア" data-csp-click-id="static-90">
+                    <svg class="lucide lucide-x" aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
+                  </button>
                 </div>
-                <select class="select" id="users-status-filter" style="width:auto" onchange="renderUsers(true)">
+                <select class="select u-w-auto" id="users-status-filter" data-csp-change-id="static-91">
                   <option value="">すべての利用者</option>
                   <option value="overdue">延滞あり</option>
                   <option value="penalty">ペナルティあり</option>
@@ -759,7 +1015,14 @@
               </div>
               <div class="table-wrap">
                 <table class="table table--fixed">
-                  <colgroup><col style="width:20%"><col style="width:30%"><col style="width:110px"><col style="width:130px"><col style="width:130px"><col style="width:100px"></colgroup>
+                  <colgroup>
+                    <col class="col-w-18">
+                    <col class="col-w-24">
+                    <col class="col-w-12">
+                    <col class="col-w-14">
+                    <col class="col-w-20">
+                    <col class="col-w-12">
+                  </colgroup>
                   <thead>
                     <tr>
                       <th>氏名</th>
@@ -767,7 +1030,7 @@
                       <th>延滞回数</th>
                       <th>ペナルティ回数</th>
                       <th>制限期限</th>
-                      <th style="text-align:right">操作</th>
+                      <th class="u-text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody id="users-table-body"></tbody>
@@ -780,7 +1043,95 @@
                   <span class="empty-state-text" id="users-empty-text">記録がありません</span>
                 </div>
               </div>
-              <div class="pager" id="users-pager" style="display:none"></div>
+              <div class="pager" id="users-pager" style="visibility:hidden" aria-hidden="true"></div>
+            </div>
+          </section>
+
+          <!-- ============ メールアドレス確認 ============ -->
+          <section class="view" id="view-email-verifications" data-title="メール確認" data-desc="GAS・スプレッドシートに記録された、生徒本人宛確認メールの送信結果を確認します">
+            <div class="banner banner-info" role="note">
+              <div>
+                <div class="banner-title">この画面で分かること</div>
+                「送信成功」はGASがメール送信を受け付けた記録で、メールボックスの存在・受信・本人の利用を保証するものではありません。
+                「送信失敗」は送信処理で記録された失敗です。確認メールが有効な場合に記録された送信結果だけを表示します。
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <div class="card-head-title-wrap">
+                  <div class="card-icon u-tone-focus">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                      stroke-width="2">
+                      <rect x="3" y="5" width="18" height="14" rx="2" />
+                      <path d="m3 7 9 6 9-6" />
+                    </svg>
+                  </div>
+                  <div>
+                    <div class="card-title">確認メール送信記録</div>
+                    <div class="card-sub" id="email-verification-summary" aria-live="polite">読み込み前</div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-ghost btn-sm" data-csp-click-id="static-92">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                    <polyline points="21 3 21 9 15 9" />
+                  </svg>
+                  更新
+                </button>
+              </div>
+              <form class="table-toolbar" data-csp-submit-id="static-93">
+                <div class="search-input-wrap">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                    <circle cx="11" cy="11" r="8" />
+                    <path d="m21 21-4.3-4.3" />
+                  </svg>
+                  <input type="search" id="email-verification-search" class="input"
+                    placeholder="メールアドレスまたは氏名で検索..." autocomplete="off">
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm">検索</button>
+                <select class="select u-w-auto" id="email-verification-status"
+                  data-csp-change-id="static-94" aria-label="送信結果で絞り込み">
+                  <option value="">すべての送信結果</option>
+                  <option value="success">送信成功</option>
+                  <option value="failure">送信失敗</option>
+                </select>
+                <span class="count-pill" id="email-verification-count"></span>
+              </form>
+              <div class="table-wrap">
+                <table class="table table--fixed">
+                  <colgroup>
+                    <col class="col-w-14">
+                    <col class="col-w-9">
+                    <col class="col-w-12">
+                    <col class="col-w-20">
+                    <col class="col-w-12">
+                    <col class="col-w-13">
+                    <col class="col-w-20">
+                  </colgroup>
+                  <thead>
+                    <tr>
+                      <th>記録日時</th>
+                      <th>種別</th>
+                      <th>氏名</th>
+                      <th>メールアドレス</th>
+                      <th>送信結果</th>
+                      <th>シート判定</th>
+                      <th>失敗理由</th>
+                    </tr>
+                  </thead>
+                  <tbody id="email-verification-table-body"></tbody>
+                </table>
+                <div class="empty-state" id="email-verification-empty" style="display:none">
+                  <div class="empty-state-icon">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <rect x="3" y="5" width="18" height="14" rx="2" />
+                      <path d="m3 7 9 6 9-6" />
+                    </svg>
+                  </div>
+                  <span class="empty-state-text" id="email-verification-empty-text">確認メールの記録はありません</span>
+                </div>
+              </div>
+              <div class="pager" id="email-verification-pager" style="visibility:hidden" aria-hidden="true"></div>
             </div>
           </section>
 
@@ -798,10 +1149,10 @@
                 生徒の操作を経ずに解錠すると、貸出・返却の記録と実際の端末の所在が食い違う可能性があります。
               </div>
             </div>
-            <div class="card">
+            <div class="card door-status-card">
               <div class="card-head">
                 <div class="card-head-title-wrap">
-                  <div class="card-icon" style="background:var(--ok-dim);color:var(--ok-strong)">
+                  <div class="card-icon u-tone-ok">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                       stroke-width="2.5">
                       <rect x="3" y="11" width="18" height="11" rx="2" />
@@ -815,15 +1166,26 @@
                 </div>
                 <div class="flex-row">
                   <span class="count-pill" id="door-poll-badge">手動更新</span>
-                  <button class="btn btn-ghost btn-sm" id="btn-door-poll" onclick="toggleDoorPoll()">自動更新を開始</button>
-                  <button class="btn btn-ghost btn-sm" onclick="fetchAllDoorStatus()">今すぐ更新</button>
+                  <button class="btn btn-ghost btn-sm" id="btn-door-poll" data-csp-click-id="static-95">自動更新を開始</button>
+                  <button class="btn btn-ghost btn-sm" data-csp-click-id="static-96">今すぐ更新</button>
                   <button class="btn btn-warn-solid btn-sm" id="btn-open-all-doors"
-                    onclick="openAllDoors(this)">すべての扉を開く</button>
+                    data-csp-click-id="static-97" disabled title="施錠装置に接続し、扉情報を取得すると利用できます">すべての扉を解錠</button>
                 </div>
               </div>
               <div class="card-body">
+                <div class="door-connection-notice" id="door-connection-notice" role="status" aria-live="polite" hidden>
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                    stroke-width="2" aria-hidden="true">
+                    <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
+                    <path d="M12 9v4m0 4h.01" />
+                  </svg>
+                  <div>
+                    <div class="door-connection-notice-title" id="door-connection-notice-title"></div>
+                    <div class="door-connection-notice-detail" id="door-connection-notice-detail"></div>
+                  </div>
+                </div>
                 <div class="door-grid" id="admin-door-grid"></div>
-                <div style="margin-top:14px;font-size:11.5px;color:var(--text-dim);">最終更新: <span
+                <div style="margin-top:14px;font-size:11.5px;color:var(--text-dim);">最終確認: <span
                     id="door-last-update">--</span></div>
               </div>
             </div>
@@ -832,19 +1194,15 @@
           <!-- ============ 運用設定 ============ -->
           <section class="view" id="view-settings" data-title="運用設定" data-desc="貸出・返却時のルールを設定します">
 
-            <div class="banner" id="cloud-sync-banner"
-              style="background:var(--surface-sunken);border-color:var(--border);color:var(--text-sub);">
-              <span class="chip-dot" id="cloud-sync-dot"
-                style="width:7px;height:7px;border-radius:50%;background:var(--text-dim);flex-shrink:0;margin-top:5px;"></span>
-              <div style="flex:1;">
+            <div class="banner cloud-sync-banner" id="cloud-sync-banner">
+              <span class="chip-dot" id="cloud-sync-dot"></span>
+              <div class="cloud-sync-text" role="status" aria-live="polite">
                 <span id="cloud-sync-text">設定の保存状況を確認中...</span>
               </div>
-              <button class="btn btn-ghost btn-sm" onclick="loadCloudSyncStatus()">再確認</button>
+              <button class="btn btn-ghost btn-sm cloud-sync-refresh" id="cloud-sync-refresh" data-csp-click-id="static-98"><span class="btn-spinner" id="cloud-sync-btn-spinner" aria-hidden="true"></span>再確認</button>
             </div>
-            <div class="banner" id="settings-loading-banner"
-              style="background:var(--surface-sunken);border-color:var(--border);color:var(--text-sub);">
-              <span class="chip-dot"
-                style="width:8px;height:8px;border-radius:50%;background:var(--warn-strong);flex-shrink:0;margin-top:5px;animation:sg-blink 1.1s infinite;"></span>
+            <div class="banner" id="settings-loading-banner">
+              <span class="chip-dot"></span>
               <div>設定を読み込んでいます...</div>
             </div>
             <div class="settings-tools">
@@ -856,21 +1214,32 @@
                     <circle cx="11" cy="11" r="8" />
                     <line x1="21" y1="21" x2="16.65" y2="16.65" />
                   </svg>
-                  <input type="search" id="settings-search" class="input" placeholder="設定を検索（例: メール、解錠時間）"
-                    autocomplete="off" aria-label="設定を検索" oninput="filterSettings(this.value)">
-                  <button type="button" class="settings-search-clear" onclick="clearSettingsSearch()"
-                    aria-label="検索をクリア">×</button>
-                </div>
-                <div class="settings-tools-buttons">
-                  <button type="button" class="btn btn-ghost btn-sm" onclick="openAllSettingsGroups()">すべて開く</button>
-                  <button type="button" class="btn btn-ghost btn-sm" onclick="closeAllSettingsGroups()">すべて閉じる</button>
+                  <input type="search" id="settings-search" class="input" placeholder="全カテゴリから検索（例: メール、解錠時間）"
+                    autocomplete="off" aria-label="設定を検索" data-csp-input-id="static-99">
+                  <button type="button" class="settings-search-clear" data-csp-click-id="static-100"
+                    aria-label="検索をクリア">
+                    <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none"
+                      stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
+                  </button>
                 </div>
               </div>
+              <div id="settings-search-results" class="settings-search-results" aria-live="polite" hidden></div>
             </div>
 
-            <div class="settings-group is-open" data-settings-group="rules">
-              <button type="button" class="settings-group-head" aria-expanded="true"
-                aria-controls="settings-group-body-rules" onclick="toggleSettingsGroup('rules')">
+            <div class="settings-category-nav" role="group" aria-label="設定カテゴリ">
+              <button type="button" class="settings-category-button" data-settings-category-tab="teacher"
+                aria-pressed="true">先生向け</button>
+              <button type="button" class="settings-category-button" data-settings-category-tab="advanced"
+                aria-pressed="false">高度な設定</button>
+              <button type="button" class="settings-category-button" data-settings-category-tab="developer"
+                aria-pressed="false">開発者向け</button>
+            </div>
+
+            <div class="settings-group" data-settings-group="rules">
+              <div class="settings-group-head">
                 <span class="settings-group-icon">
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
                     stroke-linecap="round" stroke-linejoin="round">
@@ -883,39 +1252,149 @@
                   <span class="settings-group-title">貸出・返却のルール</span>
                   <span class="settings-group-sub">入力項目・本人確認・返却期限・制限ルール</span>
                 </span>
-                <svg class="settings-group-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none"
-                  stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </button>
-              <div class="settings-group-body" id="settings-group-body-rules">
+              </div>
+              <div class="settings-group-body">
                 <div class="settings-group-body-inner">
 
-                  <div class="card">
+                  <div class="card" data-settings-category="developer" style="border-color:var(--warn-strong);">
                     <div class="card-head">
-                      <div class="card-title">貸出の一時休止</div>
+                      <div class="card-title">テストモード</div>
                     </div>
                     <div class="card-body">
                       <div class="toggle-row">
                         <div>
-                          <div class="toggle-row-label">端末の貸出を一時休止する</div>
-                          <div class="field-hint">返却は引き続き利用できます。終了日を空欄にすると無期限になります。</div>
+                          <div class="toggle-row-label">テストモードを有効にする</div>
+                          <div class="field-hint">返却締め切り後も貸出・返却を操作できます。テスト記録と録画は一時領域に保存し、終了時に削除します。スプレッドシート同期・メール送信・操作監査記録には反映しません。貸出時は実際に扉が解錠されるため、端末の取り扱いに注意してください。</div>
                         </div>
                         <label class="switch">
-                          <input type="checkbox" id="set-lending-suspended" onchange="markSettingsDirty()">
+                          <input type="checkbox" id="set-test-mode" data-csp-change-id="static-104">
+                          <span class="switch-track"></span>
+                        </label>
+                      </div>
+                      <div class="field-hint" style="margin-top:12px;color:var(--warn-strong);">
+                        テスト終了前に、貸出中の実機を返却してください。モードを終了すると一時記録はすべて削除され、復元できません。
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="card" data-settings-category="developer" id="test-mode-scenario-card">
+                    <div class="card-head">
+                      <div class="card-title">テストシナリオ</div>
+                    </div>
+                    <div class="card-body">
+                      <div class="field u-max-w-440">
+                        <label class="field-label" for="test-mode-scenario">表示・再現する状況</label>
+                        <select class="select" id="test-mode-scenario" data-csp-change-id="static-167">
+                          <option value="none">通常表示（シナリオ解除）</option>
+                          <option value="eco-mode">ECO MODE</option>
+                          <option value="overdue">延滞中の貸出（架空データ）</option>
+                          <option value="daily-checkout-closed">本日の貸出受付終了</option>
+                          <option value="maintenance">システムメンテナンス中</option>
+                          <option value="lending-suspended">貸出休止中</option>
+                          <option value="arduino-disconnected">施錠装置の接続切れ</option>
+                          <option value="page-preview">その他の画面プレビュー</option>
+                        </select>
+                      </div>
+                      <div class="field" id="test-mode-page-preview-field" style="max-width:440px;margin-top:12px;" hidden>
+                        <label class="field-label" for="test-mode-page-preview">プレビューする画面</label>
+                        <select class="select" id="test-mode-page-preview">
+                          <option value="top">トップ</option>
+                          <option value="checkout">貸出情報入力</option>
+                          <option value="checkout-confirm">貸出内容確認</option>
+                          <option value="checkout-door">貸出・扉操作</option>
+                          <option value="checkout-warning">貸出の注意案内</option>
+                          <option value="restriction-notice">貸出制限のお知らせ</option>
+                          <option value="return-select">返却する端末の選択</option>
+                          <option value="return-confirm">返却内容確認</option>
+                          <option value="return-checklist">返却チェックリスト</option>
+                          <option value="logout-guide">ログアウト確認の案内</option>
+                          <option value="logout-verify">ログアウト本人確認</option>
+                          <option value="damage-report">破損の報告</option>
+                          <option value="damage-teacher">先生への相談案内</option>
+                          <option value="damage-no-teacher">先生不在時の案内</option>
+                          <option value="return-door">返却・扉操作</option>
+                          <option value="return-done">返却完了</option>
+                        </select>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:12px;margin-top:16px;flex-wrap:wrap;">
+                        <button class="btn btn-primary btn-sm" id="test-mode-scenario-apply"
+                          data-csp-click-id="static-166" disabled>シナリオを適用</button>
+                        <span class="field-hint" id="test-mode-scenario-status" role="status" aria-live="polite">
+                          テストモードを有効にして保存すると設定できます。
+                        </span>
+                      </div>
+                      <div class="field-hint u-mt-12">
+                        シナリオはキオスク画面にも即時反映されます。延滞はテスト用DB内の架空貸出だけで再現し、返却操作は物理扉を動かしません。画面プレビューは表示確認用です。シナリオを切り替えると、前のシナリオ専用データは削除されます。
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="card" data-settings-category="teacher">
+                    <div class="card-head">
+                      <div class="card-title">利用停止の表示</div>
+                    </div>
+                    <div class="card-body">
+                      <div class="toggle-row">
+                        <div>
+                          <div class="toggle-row-label">システムメンテナンスを表示する</div>
+                          <div class="field-hint">ONにすると、生徒画面にメンテナンス中の案内を表示し、貸出・返却を停止します。</div>
+                        </div>
+                        <label class="switch">
+                          <input type="checkbox" id="set-maintenance-mode"
+                            data-csp-change-id="static-105">
+                          <span class="switch-track"></span>
+                        </label>
+                      </div>
+                      <div class="toggle-row u-mt-20">
+                        <div>
+                          <div class="toggle-row-label">端末の貸出を一時休止する</div>
+                          <div class="field-hint">ONにすると貸出のみ休止し、返却は引き続き利用できます。終了日を空欄にすると無期限です。メンテナンス表示とは同時にONにできません。</div>
+                        </div>
+                        <label class="switch">
+                          <input type="checkbox" id="set-lending-suspended"
+                            data-csp-change-id="static-106">
                           <span class="switch-track"></span>
                         </label>
                       </div>
                       <div class="field" style="max-width:280px;margin-top:16px;">
                         <label class="field-label" for="set-lending-suspended-until">貸出休止の終了日</label>
                         <input type="date" id="set-lending-suspended-until" class="input"
-                          oninput="markSettingsDirty()">
-                        <span class="field-hint">選択した日を含めて休止し、翌日から自動的に貸出を再開します。空欄は無期限です。</span>
+                          data-csp-input-id="static-107">
+                        <span class="field-hint">選択した日を含めて休止し、翌日から自動的に貸出を再開します。空欄は無期限です。延滞による自動停止が残っている場合は、下の「全体の貸出休止」から解除できます。</span>
+                      </div>
+                      <div class="global-suspension-panel">
+                        <div class="toggle-row-label">全体の貸出休止（延滞による自動停止を含む）</div>
+                        <p class="field-hint global-suspension-status" id="global-suspension-status" role="status" aria-live="polite">現在: 通常</p>
+                        <label class="field-label" for="set-global-suspension-until">全体の休止終了日</label>
+                        <div class="global-suspension-actions">
+                          <input type="date" id="set-global-suspension-until" class="input"
+                            data-csp-change-id="static-175">
+                          <button class="btn btn-ghost btn-sm" id="set-global-suspension-apply" type="button" data-csp-click-id="static-176">この日まで休止</button>
+                          <button class="btn btn-danger btn-sm" id="set-global-suspension-clear" type="button" data-csp-click-id="static-177">全体の休止を今すぐ解除</button>
+                        </div>
+                        <span class="field-hint">手動休止と延滞による自動停止の両方をまとめて変更・解除します。ブラックリストの個人制限は解除されません。</span>
+                      </div>
+                      <div class="toggle-row u-mt-20">
+                        <div>
+                          <div class="toggle-row-label">延滞発生時に全体の貸出を自動停止する</div>
+                          <div class="field-hint">オフにすると、延滞が発生しても本人への貸出制限のみ適用します。すでに発生している延滞による全体停止も解除されます。</div>
+                        </div>
+                        <label class="switch">
+                          <input type="checkbox" id="set-overdue-global-suspension-enabled"
+                            data-csp-change-id="static-108">
+                          <span class="switch-track"></span>
+                        </label>
+                      </div>
+                      <div class="field" id="overdue-global-suspension-days-field" style="max-width:280px;margin-top:16px;">
+                        <label class="field-label" for="set-overdue-global-suspension-days">全体貸出停止期間（日）</label>
+                        <input type="number" id="set-overdue-global-suspension-days" class="input" inputmode="numeric" data-admin-width="digits"
+                          min="1" max="365" step="1" data-csp-input-id="static-107">
+                        <span class="field-hint">有効時、貸出期限を過ぎると全員の新規貸出をこの日数だけ停止します（初期値: 7日）。返却は通常どおり利用できます。</span>
                       </div>
                     </div>
                   </div>
 
-                  <div class="card">
+                  <div class="card" data-settings-category="advanced">
                     <div class="card-head">
                       <div class="card-title">メールアドレス形式</div>
                     </div>
@@ -926,7 +1405,23 @@
                       </p>
                       <div id="email-patterns-list"
                         style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;"></div>
-                      <button class="btn btn-ghost btn-sm" onclick="addEmailPatternUI()">+ 新しいパターンを追加</button>
+                      <button class="btn btn-ghost btn-sm" data-csp-click-id="static-109">+ 新しいパターンを追加</button>
+                    </div>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-head">
+                      <div class="card-title">学級の候補</div>
+                    </div>
+                    <div class="card-body">
+                      <p class="field-hint" style="margin-bottom:10px;">
+                        全学年共通で表示する学級を、表示順にカンマ区切りで入力します（例：A,B,C,D,E,F または 1,2,3,4,5,6）。最大20件です。
+                      </p>
+                      <label class="field">
+                        <span class="field-label">学級</span>
+                        <input type="text" class="input" id="set-class-options" maxlength="259"
+                          placeholder="A,B,C,D,E,F" data-csp-input-id="static-107">
+                      </label>
                     </div>
                   </div>
 
@@ -935,39 +1430,44 @@
                       <div class="card-title">貸出時の入力項目</div>
                     </div>
                     <div class="card-body">
-                      <div style="display:flex;flex-direction:column;gap:8px;">
+                      <div class="u-stack-8">
                         <label class="radio-card">
-                          <input type="radio" name="set-checkout-fields" value="all" onchange="updateSettingsUI()"
+                          <input type="radio" name="set-checkout-fields" value="all" data-csp-change-id="static-108"
                             checked>
                           <div>
                             <div class="radio-card-title">すべて</div>
-                            <div class="radio-card-desc">名前、メールアドレス、生年月日</div>
+                            <div class="radio-card-desc">名前、学年・学級・出席番号、メールアドレス</div>
                           </div>
                         </label>
                         <label class="radio-card">
-                          <input type="radio" name="set-checkout-fields" value="name" onchange="updateSettingsUI()">
+                          <input type="radio" name="set-checkout-fields" value="name" data-csp-change-id="static-108">
                           <div>
                             <div class="radio-card-title">名前のみ</div>
-                            <div class="radio-card-desc">メールアドレスや生年月日は不要</div>
+                            <div class="radio-card-desc">返却時の本人確認方式に応じて必要な情報が追加されます</div>
                           </div>
                         </label>
                         <label class="radio-card">
                           <input type="radio" name="set-checkout-fields" value="email_dob"
-                            onchange="updateSettingsUI()">
+                            data-csp-change-id="static-108">
                           <div>
-                            <div class="radio-card-title">メールアドレスと生年月日</div>
-                            <div class="radio-card-desc">名前を CSV から自動取得します</div>
+                            <div class="radio-card-title">メールアドレス</div>
+                            <div class="radio-card-desc">返却時の本人確認方式に応じて必要な情報が追加されます</div>
+                          </div>
+                        </label>
+                        <label class="radio-card">
+                          <input type="radio" name="set-checkout-fields" value="email_dob_manual"
+                            data-csp-change-id="static-108">
+                          <div>
+                            <div class="radio-card-title">メールアドレスを直接入力</div>
+                            <div class="radio-card-desc">返却時の本人確認方式に応じて必要な情報が追加されます</div>
                           </div>
                         </label>
                       </div>
                       <div id="email-dob-instruction" class="banner banner-ok" style="margin-top:16px;display:none;">
-                        <div>
-                          <div class="banner-title">学生名簿データの配置について</div>
-                          サーバー内の <code>data/</code> フォルダにある学生名簿ファイル（students.csv）から、完全なメールアドレスに基づいて名前を自動取得します。
-                          <pre
-                            style="font-family:var(--font-mono);font-size:10.5px;background:var(--surface-sunken);padding:8px;border-radius:6px;overflow-x:auto;margin-top:8px;">email, name
-6043_2024_00001@g.miyazaki-c.ed.jp, 例田 一郎</pre>
-                        </div>
+                        学校メールアドレス形式は選択した学年に応じて適用され、入力した内容からメールアドレスを構成します。
+                      </div>
+                      <div id="email-manual-instruction" class="banner banner-ok" style="margin-top:16px;display:none;">
+                        メールアドレスを全文直接入力します。返却時の本人確認に必要な項目は、下の確認方式の設定に従います。
                       </div>
                     </div>
                   </div>
@@ -979,14 +1479,33 @@
                     <div class="card-body">
                       <div class="toggle-row">
                         <div>
-                          <div class="toggle-row-label" id="text-return-verify">生年月日による認証を行う（推奨）</div>
+                          <div class="toggle-row-label" id="text-return-verify">返却時に本人確認を行う</div>
                         </div>
                         <label class="switch"><input type="checkbox" id="set-return-verify" checked
-                            onchange="updateSettingsUI()"><span class="switch-track"></span></label>
+                            data-csp-change-id="static-108"><span class="switch-track"></span></label>
+                      </div>
+                      <div class="settings-radio-list" style="display:flex;flex-direction:column;gap:8px;margin-top:14px;">
+                        <label class="radio-card">
+                          <input type="radio" name="set-return-verify-method" value="dob"
+                            data-csp-change-id="static-108" checked>
+                          <div>
+                            <div class="radio-card-title">生年月日で確認（従来方式）</div>
+                            <div class="radio-card-desc">貸出時に生年月日を入力し、返却時に照合します。</div>
+                          </div>
+                        </label>
+                        <label class="radio-card">
+                          <input type="radio" name="set-return-verify-method" value="student_email"
+                            data-csp-change-id="static-108">
+                          <div>
+                            <div class="radio-card-title">学年・学級・出席番号とメールアドレスで確認</div>
+                            <div class="radio-card-desc">貸出時と返却時に入力された学生情報・メールアドレスを照合します。</div>
+                          </div>
+                        </label>
                       </div>
                       <p class="field-hint is-warn" id="hint-return-verify" style="display:none;margin-top:8px;">
-                        「名前のみ」設定時は生年月日が記録されないため、この項目は利用できません。</p>
-                      <p class="field-hint" style="margin-top:8px;">この設定をオフにすると、貸出時にも生年月日の入力を求めなくなります。</p>
+                        本人確認を有効にすると、選択した方式に必要な情報を貸出時に入力します。</p>
+                      <p class="field-hint u-mt-8" id="hint-return-verify-detail">
+                        選択した確認方式は、これから行う貸出に適用されます。入力項目の選択設定は別に維持されます。</p>
                     </div>
                   </div>
 
@@ -998,11 +1517,11 @@
                       <div class="toggle-row">
                         <div class="toggle-row-label">返却時にカメラでログアウト画面を自動確認する</div>
                         <label class="switch"><input type="checkbox" id="set-logout-camera-check"
-                            onchange="updateSettingsUI()"><span class="switch-track"></span></label>
+                            data-csp-change-id="static-108"><span class="switch-track"></span></label>
                       </div>
-                      <p class="field-hint" style="margin-top:8px;">
+                      <p class="field-hint u-mt-8">
                         オンにすると、返却時にChromebookのログアウト画面をカメラで自動認識して確認します。オフにすると、生徒が「確認しました」ボタンで手動確認する方式になります。</p>
-                      <p class="field-hint is-warn" style="margin-top:8px;">
+                      <p class="field-hint is-warn u-mt-8">
                         ChromeOSの更新などでログアウト画面の見た目が変わると、カメラの自動認識が効かなくなることがあります。そのような場合はこの設定をオフにしてください。</p>
                     </div>
                   </div>
@@ -1015,8 +1534,74 @@
                       <div class="toggle-row">
                         <div class="toggle-row-label">一定時間操作がない場合、自動的にトップ画面へ戻る</div>
                         <label class="switch"><input type="checkbox" id="set-idle-timeout"
-                            onchange="markSettingsDirty()"><span class="switch-track"></span></label>
+                            data-csp-change-id="static-110"><span class="switch-track"></span></label>
                       </div>
+                      <div class="field" style="max-width:180px;margin-top:12px;">
+                        <span class="field-label">無操作と判断する時間（分）</span>
+                        <input type="number" id="set-idle-timeout-minutes" class="input" inputmode="numeric" data-admin-width="digits" min="1" max="60" step="1"
+                          data-csp-input-id="static-107">
+                      </div>
+                      <p class="field-hint">設定時間が経過すると15秒の確認カウントダウンを表示し、操作がなければトップ画面へ戻ります。</p>
+                    </div>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-head">
+                      <div class="card-title">キオスクのエコ画面</div>
+                    </div>
+                    <div class="card-body">
+                      <div class="toggle-row">
+                        <div>
+                          <div class="toggle-row-label">無操作時にエコモードを表示する</div>
+                          <div class="field-hint">トップ画面の無操作時に休憩画面を表示し、タップするとトップ画面に戻ります。夜間のモニター消灯とは独立して設定できます。</div>
+                        </div>
+                        <label class="switch">
+                          <input type="checkbox" id="set-eco-mode-enabled" data-csp-change-id="static-110">
+                          <span class="switch-track"></span>
+                        </label>
+                      </div>
+                      <div class="row u-mt-12">
+                        <div class="field u-max-w-180">
+                          <span class="field-label">表示までの無操作時間（分）</span>
+                          <input type="number" id="set-eco-mode-idle-minutes" class="input" inputmode="numeric"
+                            data-admin-width="digits" min="1" max="30" step="1" data-csp-input-id="static-107">
+                        </div>
+                      </div>
+                      <p class="field-hint">初期設定ではトップ画面の無操作2分後に表示します。</p>
+                    </div>
+                  </div>
+
+                  <div class="card">
+                    <div class="card-head">
+                      <div class="card-title">夜間のモニター消灯（DPMS）</div>
+                    </div>
+                    <div class="card-body">
+                      <div class="toggle-row">
+                        <div>
+                          <div class="toggle-row-label">夜間の無操作時にモニターを消灯する</div>
+                          <div class="field-hint">エコ画面とは独立して動作します。停止画面中は消灯しません。Linux MintのX11環境が必要です。</div>
+                        </div>
+                        <label class="switch">
+                          <input type="checkbox" id="set-eco-mode-screen-off-enabled" data-csp-change-id="static-110">
+                          <span class="switch-track"></span>
+                        </label>
+                      </div>
+                      <div class="row u-mt-12">
+                        <div class="field u-max-w-180">
+                          <span class="field-label">消灯までの無操作時間（分）</span>
+                          <input type="number" id="set-eco-mode-screen-off-minutes" class="input" inputmode="numeric"
+                            data-admin-width="digits" min="1" max="60" step="1" data-csp-input-id="static-107">
+                        </div>
+                        <div class="field u-max-w-180">
+                          <span class="field-label">消灯開始時刻</span>
+                          <input type="time" id="set-eco-mode-night-start" class="input" data-csp-change-id="static-110">
+                        </div>
+                        <div class="field u-max-w-180">
+                          <span class="field-label">消灯終了時刻</span>
+                          <input type="time" id="set-eco-mode-night-end" class="input" data-csp-change-id="static-110">
+                        </div>
+                      </div>
+                      <p class="field-hint">初期設定は20:00〜翌5:00、無操作5分で消灯です。PCとGAS同期は停止しません。復帰はタッチパネルやモニターが入力での再点灯に対応している必要があります。</p>
                     </div>
                   </div>
 
@@ -1024,26 +1609,26 @@
                     <div class="card-head">
                       <div class="card-title">自動ブラックリスト設定（無断延滞）</div>
                     </div>
-                    <div class="card-body" style="display:flex;flex-direction:column;gap:16px;">
+                    <div class="card-body u-stack-16">
                       <p class="field-hint">「返却期限の時刻」を過ぎた場合の自動制限ルールです。</p>
                       <div class="row">
-                        <div class="field" style="max-width:140px;"><span class="field-label">延滞何回で制限？</span><input
-                            type="number" id="set-bl-threshold" class="input" min="1" max="10"
-                            oninput="markSettingsDirty()"></div>
-                        <div class="field" style="max-width:140px;"><span class="field-label">制限期間（ヶ月）</span><input
-                            type="number" id="set-bl-duration" class="input" min="1" max="12"
-                            oninput="markSettingsDirty()"></div>
+                        <div class="field u-max-w-140"><span class="field-label">延滞何回で制限？</span><input
+                            type="number" id="set-bl-threshold" class="input" inputmode="numeric" data-admin-width="digits" min="1" max="10"
+                            data-csp-input-id="static-107"></div>
+                        <div class="field u-max-w-140"><span class="field-label">制限期間（ヶ月）</span><input
+                            type="number" id="set-bl-duration" class="input" inputmode="numeric" data-admin-width="digits" min="1" max="12"
+                            data-csp-input-id="static-107"></div>
                       </div>
                       <div class="field">
                         <span class="field-label">再犯（2回目以降）時の対応</span>
                         <div class="row">
-                          <label class="radio-card" style="flex:1;">
-                            <input type="radio" name="set-bl-reoffense" value="double" onchange="markSettingsDirty()">
+                          <label class="radio-card u-flex-1">
+                            <input type="radio" name="set-bl-reoffense" value="double" data-csp-change-id="static-110">
                             <div class="radio-card-title">期間を2倍にする</div>
                           </label>
-                          <label class="radio-card" style="flex:1;">
+                          <label class="radio-card u-flex-1">
                             <input type="radio" name="set-bl-reoffense" value="permanent"
-                              onchange="markSettingsDirty()">
+                              data-csp-change-id="static-110">
                             <div class="radio-card-title">永久貸出停止</div>
                           </label>
                         </div>
@@ -1055,23 +1640,23 @@
                     <div class="card-head">
                       <div class="card-title">返却期限・猶予時間</div>
                     </div>
-                    <div class="card-body" style="display:flex;flex-direction:column;gap:16px;">
+                    <div class="card-body u-stack-16">
                       <div class="field">
                         <span class="field-label">返却期限の時刻</span>
                         <div class="flex-row">
-                          <input type="number" id="set-deadline-hour" class="input" style="width:70px;" min="0" max="23"
-                            oninput="markSettingsDirty()">
+                          <input type="number" id="set-deadline-hour" class="input u-width-70" inputmode="numeric" data-admin-width="digits" min="0" max="23"
+                            data-csp-input-id="static-107">
                           <span class="text-sub">時</span>
-                          <input type="number" id="set-deadline-minute" class="input" style="width:70px;" min="0"
-                            max="59" oninput="markSettingsDirty()">
+                          <input type="number" id="set-deadline-minute" class="input u-width-70" inputmode="numeric" data-admin-width="digits" min="0"
+                            max="59" data-csp-input-id="static-107">
                           <span class="text-sub">分 までに返却</span>
                         </div>
                       </div>
                       <div class="field">
                         <span class="field-label">猶予時間</span>
                         <div class="flex-row">
-                          <input type="number" id="set-grace-period" class="input" style="width:80px;" min="0" max="60"
-                            value="0" oninput="markSettingsDirty()">
+                          <input type="number" id="set-grace-period" class="input u-width-80" inputmode="numeric" data-admin-width="digits" min="0" max="60"
+                            value="0" data-csp-input-id="static-107">
                           <span class="text-sub">分（過ぎても延滞として扱わない猶予）</span>
                         </div>
                       </div>
@@ -1082,8 +1667,7 @@
             </div>
 
             <div class="settings-group" data-settings-group="mail">
-              <button type="button" class="settings-group-head" aria-expanded="false"
-                aria-controls="settings-group-body-mail" onclick="toggleSettingsGroup('mail')">
+              <div class="settings-group-head">
                 <span class="settings-group-icon">
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
                     stroke-linecap="round" stroke-linejoin="round">
@@ -1095,45 +1679,42 @@
                   <span class="settings-group-title">メール・通知</span>
                   <span class="settings-group-sub">即時アラート・本人確認メール・定期レポート</span>
                 </span>
-                <svg class="settings-group-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none"
-                  stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </button>
-              <div class="settings-group-body" id="settings-group-body-mail">
+              </div>
+              <div class="settings-group-body">
                 <div class="settings-group-body-inner">
 
                   <div class="card">
                     <div class="card-head">
                       <div class="card-title">① 即時アラート（Gmail）</div>
                     </div>
-                    <div class="card-body" style="display:flex;flex-direction:column;gap:14px;">
+                    <div class="card-body u-stack-14">
                       <p class="field-hint">故障報告・ブラックリスト登録があった際にその場でお知らせします。延滞は15分ごとに自動チェックします。</p>
                       <div class="toggle-row">
                         <div class="toggle-row-label">即時アラートを有効にする</div>
                         <label class="switch"><input type="checkbox" id="set-notify-email-enabled"
-                            onchange="updateSettingsUI()"><span class="switch-track"></span></label>
+                            data-csp-change-id="static-108"><span class="switch-track"></span></label>
                       </div>
                       <div class="field"><span class="field-label">通知先メールアドレス（複数はカンマ区切り）</span><input type="text"
-                          id="set-notify-email-address" class="input" placeholder="teacher@g.miyazaki-c.ed.jp"
-                          oninput="markSettingsDirty()"></div>
+                          id="set-notify-email-address" class="input" inputmode="email" autocapitalize="off"
+                          spellcheck="false" data-admin-width="ascii" placeholder="teacher@g.miyazaki-c.ed.jp"
+                          data-csp-input-id="static-107"></div>
                       <div>
-                        <div class="field-label" style="margin-bottom:8px;">通知するタイミング</div>
-                        <div style="display:flex;flex-direction:column;gap:8px;">
-                          <div class="toggle-row"><span style="font-size:13px;">故障の報告があったとき</span><label
+                        <div class="field-label u-mb-8">通知するタイミング</div>
+                        <div class="u-stack-8">
+                          <div class="toggle-row"><span class="u-fs-13">故障の報告があったとき</span><label
                               class="switch"><input type="checkbox" id="set-notify-on-failure"
-                                onchange="markSettingsDirty()"><span class="switch-track"></span></label></div>
-                          <div class="toggle-row"><span style="font-size:13px;">ブラックリストに登録されたとき</span><label
+                                data-csp-change-id="static-110"><span class="switch-track"></span></label></div>
+                          <div class="toggle-row"><span class="u-fs-13">ブラックリストに登録されたとき</span><label
                               class="switch"><input type="checkbox" id="set-notify-on-blacklist"
-                                onchange="markSettingsDirty()"><span class="switch-track"></span></label></div>
-                          <div class="toggle-row"><span style="font-size:13px;">延滞が発生したとき</span><label
+                                data-csp-change-id="static-110"><span class="switch-track"></span></label></div>
+                          <div class="toggle-row"><span class="u-fs-13">延滞が発生したとき</span><label
                               class="switch"><input type="checkbox" id="set-notify-on-overdue"
-                                onchange="markSettingsDirty()"><span class="switch-track"></span></label></div>
+                                data-csp-change-id="static-110"><span class="switch-track"></span></label></div>
                         </div>
                       </div>
-                      <div class="flex-row" style="flex-wrap:wrap;">
+                      <div class="flex-row u-flex-wrap">
                         <button type="button" class="btn btn-ghost btn-sm"
-                          onclick="sendTestEmailUI('instant', this)">今すぐテストメールを送信</button>
+                          data-csp-click-id="static-112">今すぐテストメールを送信</button>
                         <span id="test-email-result-instant" class="field-hint"></span>
                       </div>
                       <p id="notify-email-trigger-hint" class="field-hint"></p>
@@ -1144,19 +1725,19 @@
                     <div class="card-head">
                       <div class="card-title">生徒本人への確認メール（Gmail）</div>
                     </div>
-                    <div class="card-body" style="display:flex;flex-direction:column;gap:14px;">
+                    <div class="card-body u-stack-14">
                       <p class="field-hint">
                         貸出・返却の都度、その生徒自身が入力/選択したメールアドレス宛に確認メールを送ります。①②の先生向け通知とは別に、それぞれ個別にON/OFFできます。メールアドレスが未入力の貸出（名前のみ）には送信されません。
                       </p>
                       <div class="toggle-row">
                         <div class="toggle-row-label">貸出時に本人へ確認メールを送る</div>
                         <label class="switch"><input type="checkbox" id="set-notify-user-on-checkout"
-                            onchange="markSettingsDirty()"><span class="switch-track"></span></label>
+                            data-csp-change-id="static-110"><span class="switch-track"></span></label>
                       </div>
                       <div class="toggle-row">
                         <div class="toggle-row-label">返却時に本人へ確認メールを送る</div>
                         <label class="switch"><input type="checkbox" id="set-notify-user-on-return"
-                            onchange="markSettingsDirty()"><span class="switch-track"></span></label>
+                            data-csp-change-id="static-110"><span class="switch-track"></span></label>
                       </div>
                       <div id="email-status-box" class="field-hint"
                         style="border:1px solid var(--border,#e2e8f0);border-radius:8px;padding:10px 12px;"></div>
@@ -1167,26 +1748,27 @@
                     <div class="card-head">
                       <div class="card-title">② 先生向け定期レポート（Gmail）</div>
                     </div>
-                    <div class="card-body" style="display:flex;flex-direction:column;gap:14px;">
+                    <div class="card-body u-stack-14">
                       <p class="field-hint">指定した時刻に貸出・故障・ブラックリスト状況をまとめて送信します（最大6件）。</p>
                       <div class="toggle-row">
                         <div class="toggle-row-label">先生向け定期レポートを有効にする</div>
                         <label class="switch"><input type="checkbox" id="set-teacher-report-enabled"
-                            onchange="updateSettingsUI()"><span class="switch-track"></span></label>
+                            data-csp-change-id="static-108"><span class="switch-track"></span></label>
                       </div>
                       <div class="field"><span class="field-label">送信先メールアドレス（複数はカンマ区切り）</span><input type="text"
-                          id="set-teacher-report-address" class="input" placeholder="teachers@g.miyazaki-c.ed.jp"
-                          oninput="markSettingsDirty()"></div>
+                          id="set-teacher-report-address" class="input" inputmode="email" autocapitalize="off"
+                          spellcheck="false" data-admin-width="ascii" placeholder="teachers@g.miyazaki-c.ed.jp"
+                          data-csp-input-id="static-107"></div>
                       <div>
-                        <div class="field-label" style="margin-bottom:8px;">送信時刻</div>
+                        <div class="field-label u-mb-8">送信時刻</div>
                         <div id="teacher-report-times-list"
                           style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;"></div>
-                        <button type="button" class="btn btn-ghost btn-sm" onclick="addTeacherReportTimeUI()">+
+                        <button type="button" class="btn btn-ghost btn-sm" data-csp-click-id="static-113">+
                           送信時刻を追加</button>
                       </div>
-                      <div class="flex-row" style="flex-wrap:wrap;">
+                      <div class="flex-row u-flex-wrap">
                         <button type="button" class="btn btn-ghost btn-sm"
-                          onclick="sendTestEmailUI('teacherReport', this)">今すぐテストメールを送信</button>
+                          data-csp-click-id="static-114">今すぐテストメールを送信</button>
                         <span id="test-email-result-teacherReport" class="field-hint"></span>
                       </div>
                     </div>
@@ -1196,8 +1778,7 @@
             </div>
 
             <div class="settings-group" data-settings-group="board">
-              <button type="button" class="settings-group-head" aria-expanded="false"
-                aria-controls="settings-group-body-board" onclick="toggleSettingsGroup('board')">
+              <div class="settings-group-head">
                 <span class="settings-group-icon">
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
                     stroke-linecap="round" stroke-linejoin="round">
@@ -1210,54 +1791,66 @@
                   <span class="settings-group-title">サブモニター表示（貸出状況ボード）</span>
                   <span class="settings-group-sub">HDMI等の拡張ディスプレイに自動表示する管理者向け掲示画面</span>
                 </span>
-                <svg class="settings-group-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none"
-                  stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </button>
-              <div class="settings-group-body" id="settings-group-body-board">
+              </div>
+              <div class="settings-group-body">
                 <div class="settings-group-body-inner">
 
                   <div class="card">
                     <div class="card-head">
                       <div class="card-title">サブモニター表示</div>
                     </div>
-                    <div class="card-body" style="display:flex;flex-direction:column;gap:16px;">
+                    <div class="card-body u-stack-16">
                       <p class="field-hint">
                         職員室や貸出カウンターの2台目ディスプレイ（HDMI等）を接続すると、
                         「今どの端末を誰が借りているか」「延滞・故障の有無」を一覧できる
                         閲覧専用のスライドショー画面を自動で表示します。生徒側の貸出・返却画面や
                         このキオスク自体の操作には一切影響しません。
-                        自動検出そのものの有効・無効は初回セットアップ（./dls.sh setup）の
-                        「サブモニター表示の自動検出」項目で切り替えます。ここではその画面の
-                        表示内容だけを設定します。
+                        貸出中一覧と端末別状況には貸出者の氏名が表示されるため、
+                        生徒から見えない場所に設置してください。
+                        サブモニターの表示制御は常に有効で、ここからオフにはできません。
+                        表示する情報やスライド間隔は下の項目から変更できます。
                       </p>
-                      <div class="toggle-row">
-                        <div class="toggle-row-label">サブモニター表示を有効にする</div>
-                        <label class="switch"><input type="checkbox" id="set-board-enabled"
-                            onchange="markSettingsDirty()"><span class="switch-track"></span></label>
+                      <div class="field-hint" role="status">
+                        貸出状況ボードは設定画面へ戻れなくなることを防ぐため、常に有効です。
+                        表示内容は下の項目から調整できます。
                       </div>
                       <div class="field">
                         <span class="field-label">スライドの切り替え間隔</span>
                         <div class="flex-row">
-                          <input type="number" id="set-board-slide-interval" class="input" style="width:80px;" min="3"
-                            max="60" oninput="markSettingsDirty()">
-                          <span class="text-sub">秒（概観 → 端末別の状況 → 貸出中一覧 → 故障端末 →
+                          <input type="number" id="set-board-slide-interval" class="input u-width-80" inputmode="numeric" data-admin-width="digits" min="3"
+                            max="60" data-csp-input-id="static-107">
+                          <span class="text-sub">秒（概観 → 端末別の状況 → 貸出中一覧 → ログ分析 → 故障端末 →
                             貸出制限中、の順に自動で切り替わります。故障端末・貸出制限中は該当データがある時だけ表示されます）</span>
                         </div>
                       </div>
                       <div class="toggle-row">
-                        <div class="toggle-row-label">貸出制限中（ブラックリスト）の氏名も表示する</div>
+                        <div class="toggle-row-label">本日の貸出・返却者と端末を表示する</div>
+                        <label class="switch"><input type="checkbox" id="set-board-show-today-activity"
+                            data-csp-change-id="static-110"><span class="switch-track"></span></label>
+                      </div>
+                      <div class="toggle-row">
+                        <div class="toggle-row-label">学年・学級・出席番号を表示する</div>
+                        <label class="switch"><input type="checkbox" id="set-board-show-student-details"
+                            data-csp-change-id="static-110"><span class="switch-track"></span></label>
+                      </div>
+                      <div class="toggle-row">
+                        <div class="toggle-row-label">貸出・返却の時刻を表示する</div>
+                        <label class="switch"><input type="checkbox" id="set-board-show-event-times"
+                            data-csp-change-id="static-110"><span class="switch-track"></span></label>
+                      </div>
+                      <div class="toggle-row">
+                        <div class="toggle-row-label">貸出制限中の利用者名を表示する</div>
                         <label class="switch"><input type="checkbox" id="set-board-show-blacklist"
-                            onchange="markSettingsDirty()"><span class="switch-track"></span></label>
+                            data-csp-change-id="static-110"><span class="switch-track"></span></label>
                       </div>
                       <p class="field-hint">
-                        オフの場合、貸出制限中の人数のみが概観に含まれ、氏名は表示されません。
-                        生徒の目に触れる可能性がある設置場所では、オフのままにすることを推奨します。
+                        今日の履歴では、貸出・返却の区分、端末番号、氏名、時刻を表示します。
+                        学年・学級・出席番号は上の設定に従います。貸出制限中の氏名は上の設定が有効な場合のみ表示し、
+                        メールアドレスなどの連絡先は表示しません。氏名を表示するため、画面は生徒から見えない場所に設置してください。
                       </p>
-                      <div class="flex-row" style="flex-wrap:wrap;">
+                      <div class="flex-row u-flex-wrap">
                         <button type="button" class="btn btn-ghost btn-sm"
-                          onclick="window.open('board.html', '_blank')">ボード画面をプレビュー（別タブで開く）</button>
+                          data-csp-click-id="static-116">ボード画面をプレビュー</button>
                       </div>
                     </div>
                   </div>
@@ -1266,8 +1859,7 @@
             </div>
 
             <div class="settings-group" data-settings-group="devices">
-              <button type="button" class="settings-group-head" aria-expanded="false"
-                aria-controls="settings-group-body-devices" onclick="toggleSettingsGroup('devices')">
+              <div class="settings-group-head">
                 <span class="settings-group-icon">
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
                     stroke-linecap="round" stroke-linejoin="round">
@@ -1280,27 +1872,23 @@
                   <span class="settings-group-title">端末・データの運用</span>
                   <span class="settings-group-sub">充電待ち・録画の自動削除・扉の解錠時間</span>
                 </span>
-                <svg class="settings-group-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none"
-                  stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </button>
-              <div class="settings-group-body" id="settings-group-body-devices">
+              </div>
+              <div class="settings-group-body">
                 <div class="settings-group-body-inner">
 
                   <div class="card">
                     <div class="card-head">
                       <div class="card-title">端末の自動選定（お任せ貸出）</div>
                     </div>
-                    <div class="card-body" style="display:flex;flex-direction:column;gap:16px;">
+                    <div class="card-body u-stack-16">
                       <p class="field-hint">
                         生徒が端末を指定せず「お任せ」で借りる場合の選び方の設定です。12台の使用回数がなるべく均等になるよう、貸出回数が少ない端末を優先します。あわせて、返却直後で充電が不十分な可能性のある端末は、他に選べる端末があるうちは避けます（全台が該当する場合は、貸出を止めずに最も充電が進んでいる端末を選びます）。
                       </p>
                       <div class="field">
                         <span class="field-label">返却後、最低どれくらい経てば再度貸し出してよいか</span>
                         <div class="flex-row">
-                          <input type="number" id="set-device-rest-minutes" class="input" style="width:80px;" min="0"
-                            max="240" value="30" oninput="markSettingsDirty()">
+                          <input type="number" id="set-device-rest-minutes" class="input u-width-80" inputmode="numeric" data-admin-width="digits" min="0"
+                            max="240" value="30" data-csp-input-id="static-107">
                           <span class="text-sub">分（充電時間の目安。0にするとこの機能を無効化します）</span>
                         </div>
                       </div>
@@ -1311,16 +1899,16 @@
                     <div class="card-head">
                       <div class="card-title">録画データの自動削除</div>
                     </div>
-                    <div class="card-body" style="display:flex;flex-direction:column;gap:14px;">
+                    <div class="card-body u-stack-14">
                       <p class="field-hint">容量不足時はこの設定に関わらず古いものから自動削除される場合があります。</p>
                       <div class="toggle-row">
                         <div class="toggle-row-label">日数上限による自動削除を有効にする</div>
                         <label class="switch"><input type="checkbox" id="set-recording-retention-enabled"
-                            onchange="markSettingsDirty()"><span class="switch-track"></span></label>
+                            data-csp-change-id="static-110"><span class="switch-track"></span></label>
                       </div>
                       <div class="flex-row">
-                        <input type="number" id="set-recording-retention-days" class="input" style="width:80px;" min="1"
-                          max="365" oninput="markSettingsDirty()">
+                        <input type="number" id="set-recording-retention-days" class="input u-width-80" inputmode="numeric" data-admin-width="digits" min="1"
+                          max="365" data-csp-input-id="static-107">
                         <span class="text-sub">日間保存（それより古いものを削除）</span>
                       </div>
                     </div>
@@ -1330,24 +1918,24 @@
                     <div class="card-head">
                       <div class="card-title">扉ごとの解錠時間（電磁ロック）</div>
                     </div>
-                    <div class="card-body" style="display:flex;flex-direction:column;gap:16px;">
+                    <div class="card-body u-stack-16">
                       <p class="field-hint">
                         各電磁ロックに通電する時間(ms)を扉ごとに設定します。配線が長い・ロックが古い等で
                         1回の解錠（通電）に失敗してしまう箇所は、個別に長めに設定してください。
                         保存した瞬間にArduinoへ反映されます（有効範囲 100〜15000ms）。
                       </p>
                       <div class="flex-row" style="flex-wrap:wrap;gap:12px;">
-                        <div class="field" style="width:150px;">
+                        <div class="field u-width-150">
                           <span class="field-label">全扉に一括設定</span>
-                          <div class="flex-row" style="gap:8px;">
-                            <input type="number" id="set-door-unlock-all" class="input" style="width:86px;" min="100"
-                              max="15000" step="50" value="1000" oninput="markSettingsDirty()">
+                          <div class="flex-row u-gap-8">
+                            <input type="number" id="set-door-unlock-all" class="input u-width-86" inputmode="numeric" data-admin-width="digits" min="100"
+                              max="15000" step="50" value="1000" data-csp-input-id="static-107">
                             <button type="button" class="btn btn-ghost btn-sm"
-                              onclick="applyDoorUnlockAll()">適用</button>
+                              data-csp-click-id="static-118">適用</button>
                           </div>
                         </div>
                       </div>
-                      <div style="display:flex;flex-wrap:wrap;gap:14px;" id="door-unlock-durations-grid"></div>
+                      <div id="door-unlock-durations-grid" class="u-flex-wrap-gap-14"></div>
                       <p class="field-hint">現在のArduino側設定と一致させるため、通常は1000msのままにしてください。</p>
                     </div>
                   </div>
@@ -1356,8 +1944,7 @@
             </div>
 
             <div class="settings-group" data-settings-group="maintenance">
-              <button type="button" class="settings-group-head" aria-expanded="false"
-                aria-controls="settings-group-body-maintenance" onclick="toggleSettingsGroup('maintenance')">
+              <div class="settings-group-head">
                 <span class="settings-group-icon">
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
                     stroke-linecap="round" stroke-linejoin="round">
@@ -1369,12 +1956,8 @@
                   <span class="settings-group-title">保守・診断</span>
                   <span class="settings-group-sub">サーバーデバッグログ</span>
                 </span>
-                <svg class="settings-group-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none"
-                  stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </button>
-              <div class="settings-group-body" id="settings-group-body-maintenance">
+              </div>
+              <div class="settings-group-body">
                 <div class="settings-group-body-inner">
 
                   <div class="card">
@@ -1385,44 +1968,51 @@
                       <div class="toggle-row">
                         <div class="toggle-row-label">詳細なデバッグログを出力する</div>
                         <label class="switch"><input type="checkbox" id="set-debug-logs"
-                            onchange="markSettingsDirty()"><span class="switch-track"></span></label>
+                            data-csp-change-id="static-110"><span class="switch-track"></span></label>
                       </div>
                     </div>
                   </div>
+
                 </div>
               </div>
             </div>
 
-            <div class="banner" id="settings-no-results"
-              style="display:none;background:var(--surface-sunken);border-color:var(--border);color:var(--text-sub);">
+            <div class="banner banner-neutral" id="settings-no-results" style="display:none;">
               <div>「<span id="settings-no-results-query"></span>」に一致する設定が見つかりませんでした。</div>
             </div>
 
-            <div class="card">
-              <div class="card-body flex-row" style="flex-wrap:wrap;">
-                <button class="btn btn-primary" id="save-settings-btn" onclick="saveSettings(this)">設定を保存する</button>
-                <button class="btn btn-ghost" onclick="openSettingsRestoreDialog()">バックアップから復元</button>
-                <button class="btn btn-ghost btn-sm" onclick="runSettingsBackupNow(this)">今すぐバックアップを保存</button>
+            <div class="card" data-settings-category="common">
+              <div class="card-body flex-row u-flex-wrap">
+                <span id="settings-save-status" role="status" aria-live="polite">変更は自動で保存されます</span>
+                <button type="button" class="btn btn-ghost btn-sm" id="settings-save-retry" data-csp-click-id="static-120" hidden>再試行</button>
+              </div>
+            </div>
+            <div class="card" data-settings-category="advanced">
+              <div class="card-body flex-row u-flex-wrap">
+                <button class="btn btn-ghost" data-csp-click-id="static-121">バックアップから復元</button>
+                <button class="btn btn-ghost btn-sm" data-csp-click-id="static-122">今すぐバックアップを保存</button>
                 <input type="file" id="import-file-input" accept=".json" style="display:none"
-                  onchange="importSettings(event)">
+                  data-csp-change-id="static-123">
               </div>
             </div>
 
-            <div class="card" id="admin-password-card">
+            <div class="card" id="admin-password-card" data-settings-category="advanced">
               <div class="card-head">
                 <div class="card-title">パスワード変更</div>
               </div>
-              <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
+              <div class="card-body u-stack-12">
                 <p class="field-hint">管理者ログインと設定変更で共通のパスワードです。変更後は新しいパスワードでログインしてください。</p>
-                <div class="field"><span class="field-label">現在のパスワード</span><input type="password" id="pw-current-admin"
+                <div class="field"><label class="field-label" for="pw-current-admin">現在のパスワード</label><input type="password" id="pw-current-admin"
                     class="input" data-touch-keypad-input data-keypad-label="現在のパスワード" inputmode="none" maxlength="12"
-                    placeholder="現在のパスワード"></div>
-                <div class="field"><span class="field-label">新しいパスワード</span><input type="password" id="pw-new-admin"
+                    data-admin-width="digits" placeholder="現在のパスワード" autocomplete="current-password" aria-describedby="pw-current-admin-error" required><span id="pw-current-admin-error" class="password-field-error" aria-live="polite"></span></div>
+                <div class="field"><label class="field-label" for="pw-new-admin">新しいパスワード</label><input type="password" id="pw-new-admin"
                     class="input" data-touch-keypad-input data-keypad-label="新しいパスワード" inputmode="none"
-                    placeholder="新しいパスワード（6〜12桁）" maxlength="12"></div>
-                <div class="field"><span class="field-label">新しいパスワード（確認）</span><input type="password"
+                    data-admin-width="digits" placeholder="新しいパスワード（6〜12桁）" autocomplete="new-password" minlength="6" maxlength="12" pattern="[0-9]{6,12}"
+                    aria-describedby="pw-new-admin-error" required><span id="pw-new-admin-error" class="password-field-error" aria-live="polite"></span></div>
+                <div class="field"><label class="field-label" for="pw-confirm-admin">新しいパスワード（確認）</label><input type="password"
                     id="pw-confirm-admin" class="input" data-touch-keypad-input data-keypad-label="パスワードの確認"
-                    inputmode="none" placeholder="もう一度入力してください" maxlength="12"></div>
+                    inputmode="none" data-admin-width="digits" autocomplete="new-password" placeholder="もう一度入力してください" minlength="6" maxlength="12"
+                    aria-describedby="pw-confirm-admin-error" required><span id="pw-confirm-admin-error" class="password-field-error" aria-live="polite"></span></div>
                 <div class="password-touch-keypad" role="group" aria-label="数字パッド">
                   <div class="password-touch-keypad-status" data-keypad-target aria-live="polite">入力先: 現在のパスワード</div>
                   <div class="password-touch-keypad-grid">
@@ -1443,20 +2033,13 @@
                   </div>
                 </div>
                 <div class="flex-row">
-                  <button type="button" class="btn btn-primary btn-sm" onclick="changeAdminPassword()">パスワードを変更</button>
-                  <span id="pw-admin-result" style="font-size:12px"></span>
+                  <button type="button" class="btn btn-primary btn-sm" data-csp-click-id="static-124">パスワードを変更</button>
+                  <span id="pw-admin-result" style="font-size:12px" role="status" aria-live="polite"></span>
                 </div>
                 <p class="field-hint">パスワードを変更すると、すべての機能（設定変更・ログイン）で新しいパスワードが使用されます。ログイン画面では12桁まで入力できます。</p>
               </div>
             </div>
 
-            <div class="save-sticky" id="save-sticky">
-              <span class="save-sticky-text">未保存の変更があります</span>
-              <div class="save-sticky-actions">
-                <button type="button" class="btn btn-ghost btn-sm" onclick="discardSettingsChanges()">変更を破棄</button>
-                <button type="button" class="btn btn-primary btn-sm" onclick="saveSettings(this)">設定を保存する</button>
-              </div>
-            </div>
           </section>
 
           <!-- ============ バックアップ ============ -->
@@ -1481,15 +2064,25 @@
                   <div class="card-sub" id="spreadsheet-sync-status">同期状態を確認中...</div>
                 </div>
                 <div class="flex-row">
-                  <button class="btn btn-ghost btn-sm" onclick="loadSpreadsheetSyncStatus()">状態を更新</button>
+                  <button class="btn btn-ghost btn-sm" data-csp-click-id="static-125">状態を更新</button>
                   <button class="btn btn-primary btn-sm" id="spreadsheet-sync-now-btn"
-                    onclick="runManualSpreadsheetSync(this)">今すぐ同期</button>
+                    data-csp-click-id="static-126">今すぐ同期</button>
                 </div>
               </div>
-              <div class="card-body">
+              <div class="card-body u-stack-10">
                 <div class="field-hint" id="spreadsheet-sync-detail">ローカルの貸出データをGASへ手動で再送します。</div>
-                <div id="spreadsheet-sync-error" class="field-hint"
-                  style="color:var(--danger-strong);white-space:pre-wrap;word-break:break-word;margin:0;"></div>
+                <!-- エラー詳細パネル: consecutiveFailures > 0 のときだけ表示 -->
+                <div id="spreadsheet-sync-error-panel" style="display:none;background:var(--danger-dim,#fff0f0);border:1px solid var(--danger-border,#f5c2c2);border-radius:var(--r-md,6px);padding:12px 14px;flex-direction:column;gap:8px;">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                    <div style="display:flex;align-items:center;gap:8px;">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="color:var(--danger-strong);flex-shrink:0;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                      <span id="spreadsheet-sync-error-kind" style="font-size:12px;font-weight:700;color:var(--danger-strong);"></span>
+                    </div>
+                    <button class="btn btn-ghost btn-sm" id="spreadsheet-sync-clear-btn" data-csp-click-id="static-168" style="font-size:11px;">エラー記録をリセット</button>
+                  </div>
+                  <div id="spreadsheet-sync-error" style="font-size:12px;color:var(--danger-strong);white-space:pre-wrap;word-break:break-word;font-family:monospace;"></div>
+                  <div id="spreadsheet-sync-error-at" style="font-size:11px;color:var(--text-sub);"></div>
+                </div>
               </div>
             </div>
 
@@ -1497,15 +2090,15 @@
               <div class="card-head">
                 <div class="card-title">データベースのバックアップ</div>
               </div>
-              <div class="card-body" style="display:flex;flex-direction:column;gap:12px;">
+              <div class="card-body u-stack-12">
                 <p class="field-hint">
                   6時間ごとに自動でバックアップが作成されます。手動作成と復元もできます。復元すると現在のDB全体が置き換わり、サーバーが再起動します。復元前に現在のDBを自動退避します。</p>
-                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <div class="u-inline-wrap-10">
                   <div id="backup-storage-label" style="font-size:12px;color:var(--text-sub);"></div>
-                  <button class="btn btn-ghost btn-sm" onclick="rescanStorage(this)">USB/SDを再確認</button>
+                  <button class="btn btn-ghost btn-sm" data-csp-click-id="static-70">USB/SDを再確認</button>
                 </div>
                 <div id="backup-storage-pending"></div>
-                <div><button class="btn btn-primary btn-sm" onclick="runManualBackup()">今すぐバックアップを作成</button></div>
+                <div><button class="btn btn-primary btn-sm" data-csp-click-id="static-127">今すぐバックアップを作成</button></div>
                 <div id="backup-status-msg" class="field-hint"></div>
                 <div class="table-wrap">
                   <table class="table" id="backup-table">
@@ -1513,7 +2106,7 @@
                       <tr>
                         <th>名前（作成日時）</th>
                         <th>サイズ</th>
-                        <th style="text-align:right">操作</th>
+                        <th class="u-text-right">操作</th>
                       </tr>
                     </thead>
                     <tbody id="backup-table-body"></tbody>
@@ -1524,16 +2117,43 @@
 
             <div class="card">
               <div class="card-head">
+                <div>
+                  <div class="card-title">データ整合性の確認と修復</div>
+                  <div class="card-sub" id="integrity-status" style="color:var(--text-sub);">まだ確認していません</div>
+                </div>
+                <div class="flex-row">
+                  <button class="btn btn-ghost btn-sm" id="integrity-check-btn"
+                    data-csp-click-id="static-128">整合性を確認</button>
+                  <button class="btn btn-warn-solid btn-sm" id="integrity-repair-btn"
+                    data-csp-click-id="static-129" disabled>問題を修復</button>
+                </div>
+              </div>
+              <div class="card-body u-stack-10">
+                <p class="field-hint" style="margin:0;">
+                  データベースの破損、貸出中と履歴の食い違い、送信できないメールなどを調べます。
+                  確認は読み取りだけで、データは変更しません（タブを開いたときにも自動で確認します）。
+                  「問題を修復」は、既存の処理と同じ結果になる修正だけを自動で行い、判断が必要な項目は修正せずに対処方法を表示します。実行前に確認ダイアログを出します。
+                </p>
+                <div id="integrity-result" class="u-stack-8"></div>
+                <div id="integrity-repair-msg" class="field-hint" style="margin:0;"></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
                 <div class="card-title">データの初期化</div>
               </div>
-              <div class="card-body" style="display:flex;flex-direction:column;gap:10px;">
+              <div class="card-body u-stack-10">
                 <div class="flex-between"
                   style="padding:12px 14px;background:var(--surface-sunken);border-radius:var(--r-md);">
                   <div>
                     <div style="font-weight:700;font-size:13px;">貸出中データを空にする</div>
                     <div class="field-hint">現在貸出中の記録をすべて削除します（履歴には影響しません）</div>
                   </div>
-                  <button class="btn btn-danger btn-sm" onclick="confirmClearData('active')">実行</button>
+                  <button class="btn btn-danger btn-sm" data-csp-click-id="static-130">
+                    <svg class="admin-action-icon lucide lucide-trash-2" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><use href="#admin-icon-trash" /></svg>
+                    実行
+                  </button>
                 </div>
                 <div class="flex-between"
                   style="padding:12px 14px;background:var(--surface-sunken);border-radius:var(--r-md);">
@@ -1541,15 +2161,26 @@
                     <div style="font-weight:700;font-size:13px;">全履歴を削除する</div>
                     <div class="field-hint">貸出・返却の全履歴を削除します</div>
                   </div>
-                  <button class="btn btn-danger btn-sm" onclick="confirmClearData('history')">実行</button>
+                  <button class="btn btn-danger btn-sm" data-csp-click-id="static-65">
+                    <svg class="admin-action-icon lucide lucide-trash-2" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><use href="#admin-icon-trash" /></svg>
+                    実行
+                  </button>
                 </div>
               </div>
             </div>
           </section>
 
           <!-- ============ 使用統計 ============ -->
-          <section class="view" id="view-stats" data-title="使用統計" data-desc="貸出状況の集計と傾向">
-            <div class="tile-grid">
+          <section class="view" id="view-stats" data-title="貸出統計" data-desc="貸出状況の集計と傾向">
+            <section class="stats-section" id="stats-section-overview" aria-labelledby="stats-overview-title">
+              <div class="stats-section-heading">
+                <span class="stats-section-index" aria-hidden="true">01</span>
+                <div>
+                  <h2 class="stats-section-title" id="stats-overview-title">貸出の概況</h2>
+                  <p class="stats-section-description">直近の貸出件数と、履歴上の延滞返却件数を確認します。</p>
+                </div>
+              </div>
+              <div class="tile-grid stats-overview-grid">
               <div class="tile"><span class="tile-label">今日の貸出</span>
                 <div class="tile-value" id="stats-today-loans">-</div>
               </div>
@@ -1559,96 +2190,407 @@
               <div class="tile"><span class="tile-label">今月の貸出</span>
                 <div class="tile-value" id="stats-month-loans">-</div>
               </div>
-              <div class="tile"><span class="tile-label">延滞件数</span>
+              <div class="tile"><span class="tile-label">延滞返却件数</span>
                 <div class="tile-value" id="stats-overdue-count" style="color:var(--warn-strong)">-</div>
+                <div class="tile-note">直近5,000件の履歴</div>
               </div>
-              <div class="tile"><span class="tile-label">故障台数</span>
-                <div class="tile-value" id="stats-failed-count" style="color:var(--danger-strong)">-</div>
               </div>
-              <div class="tile"><span class="tile-label">BL登録数</span>
-                <div class="tile-value" id="stats-bl-count" style="color:var(--danger-strong)">-</div>
-              </div>
-            </div>
+            </section>
 
-            <div class="card">
-              <div class="card-head">
-                <div class="card-title">時間帯別の貸出傾向（直近30日）</div>
+            <section class="stats-section" id="stats-section-trends" aria-labelledby="stats-trends-title">
+              <div class="stats-section-heading">
+                <span class="stats-section-index" aria-hidden="true">02</span>
+                <div>
+                  <h2 class="stats-section-title" id="stats-trends-title">貸出の傾向</h2>
+                  <p class="stats-section-description">時間帯と日ごとの利用を並べて、混みやすいタイミングを把握します。</p>
+                </div>
               </div>
-              <div class="card-body">
-                <div class="bar-chart" id="stats-hourly-bars"></div>
-                <div class="bar-chart-labels" id="stats-hourly-labels"></div>
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title">学年・学級別の利用状況</div>
+                    <div class="card-sub">貸出履歴を学年・学級別に集計します。氏名・メールアドレス・出席番号は含みません。CSVはUSB/SD接続時に自動作成し、記録変更時と日次に更新します。</div>
+                  </div>
+                  <div class="flex-row stats-range-control">
+                    <label class="field-label" for="grade-class-usage-range">集計期間</label>
+                    <select class="select u-w-auto" id="grade-class-usage-range" data-csp-action="refresh-grade-class-usage">
+                      <option value="30">直近30日</option>
+                      <option value="90">直近90日</option>
+                      <option value="365" selected>直近1年</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="card-body">
+                  <div id="grade-class-usage-status" class="field-hint" aria-live="polite">利用状況を読み込みます。</div>
+                  <div class="table-wrap">
+                    <table class="table">
+                      <thead>
+                        <tr>
+                          <th>貸出月</th>
+                          <th>学年</th>
+                          <th>学級</th>
+                          <th>貸出件数</th>
+                          <th>利用者数</th>
+                          <th>返却済</th>
+                          <th>延滞返却</th>
+                        </tr>
+                      </thead>
+                      <tbody id="grade-class-usage-body"></tbody>
+                    </table>
+                  </div>
+                </div>
               </div>
-            </div>
+              <div class="stats-trend-grid">
+                <div class="card stats-chart-card">
+                  <div class="card-head">
+                    <div>
+                      <div class="card-title">時間帯別の貸出</div>
+                      <div class="card-sub">直近30日</div>
+                    </div>
+                  </div>
+                  <div class="card-body">
+                    <div class="bar-chart" id="stats-hourly-bars"></div>
+                    <div class="bar-chart-labels" id="stats-hourly-labels"></div>
+                    <div class="bar-chart-detail" id="stats-hourly-detail" aria-live="polite">棒グラフに件数を表示しています。各棒をタップすると時間帯の詳細を確認できます。</div>
+                  </div>
+                </div>
+                <div class="card stats-chart-card">
+                  <div class="card-head">
+                    <div>
+                      <div class="card-title">日別の貸出件数</div>
+                      <div class="card-sub">直近14日</div>
+                    </div>
+                  </div>
+                  <div class="card-body">
+                    <div class="bar-chart" id="stats-daily-bars"></div>
+                    <div class="bar-chart-labels" id="stats-daily-labels"></div>
+                    <div class="bar-chart-detail" id="stats-daily-detail" aria-live="polite">棒グラフに件数を表示しています。各棒をタップすると日付の詳細を確認できます。</div>
+                  </div>
+                </div>
+              </div>
+            </section>
 
-            <div class="card">
-              <div class="card-head">
-                <div class="card-title">日別の貸出件数（直近14日）</div>
-              </div>
-              <div class="card-body">
-                <div class="bar-chart" id="stats-daily-bars"></div>
-                <div class="bar-chart-labels" id="stats-daily-labels"></div>
-              </div>
-            </div>
             <p class="field-hint">履歴データが多くなるとこの画面の集計に時間がかかる場合があります。</p>
           </section>
 
+          <!-- ============ 保守ログ ============ -->
+          <section class="view" id="view-logs" data-title="システムログ" data-desc="ログを検索・絞り込みできます。詳細な診断情報は必要なときだけ展開できます。">
+            <section class="stats-section stats-section-logs" id="stats-section-logs" aria-labelledby="stats-logs-title">
+              <div class="stats-section-heading">
+                <span class="stats-section-index" aria-hidden="true">01</span>
+                <div>
+                  <h2 class="stats-section-title" id="stats-logs-title">システムログ</h2>
+                  <p class="stats-section-description">期間・ログ種別・重要度・キーワードで絞り込めます。詳細なイベント分析は下の診断サマリーを参照してください。</p>
+                </div>
+              </div>
+              <section class="card analytics-log-card analytics-log-explorer" aria-label="システムログコンソール">
+                <div class="analytics-log-console-topbar">
+                  <div class="analytics-log-console-brand">
+                    <span class="analytics-log-console-lamp" aria-hidden="true"></span>
+                    <span class="analytics-log-console-name">システムログ</span>
+                    <span class="analytics-log-console-mode">閲覧専用</span>
+                  </div>
+                  <div class="analytics-log-console-actions">
+                    <p class="analytics-log-status" id="analytics-log-status" role="status" aria-live="polite">ログを読み込んでいます…</p>
+                    <button class="btn btn-ghost btn-sm" id="analytics-logs-refresh-btn" type="button" data-csp-click-id="static-135"><span class="btn-spinner" id="analytics-logs-refresh-btn-spinner" aria-hidden="true"></span>更新</button>
+                  </div>
+                </div>
+                <div class="analytics-log-console-body">
+                  <div class="analytics-log-toolbar" role="group" aria-label="ログの絞り込み">
+                    <label class="analytics-log-control" for="analytics-log-period">
+                      <span>期間</span>
+                      <select id="analytics-log-period" class="select" data-csp-change-id="static-171">
+                        <option value="today">今日</option>
+                        <option value="yesterday">昨日</option>
+                        <option value="7">直近7日間</option>
+                        <option value="30" selected>直近30日間</option>
+                        <option value="90">直近90日間</option>
+                        <option value="custom">期間を指定</option>
+                      </select>
+                    </label>
+                    <label class="analytics-log-control" for="analytics-log-source">
+                      <span>ログ種別</span>
+                      <select id="analytics-log-source" class="select" data-csp-change-id="static-136">
+                        <option value="all">すべて</option>
+                        <option value="server">サーバーログ</option>
+                        <option value="analytics">分析イベント</option>
+                      </select>
+                    </label>
+                    <label class="analytics-log-control" for="analytics-log-level">
+                      <span>重要度</span>
+                      <select id="analytics-log-level" class="select" data-csp-change-id="static-136">
+                        <option value="all">すべて</option>
+                        <option value="error">エラー</option>
+                        <option value="warn">警告</option>
+                        <option value="info">情報</option>
+                      </select>
+                    </label>
+                    <div class="analytics-log-search">
+                      <label for="analytics-log-search">キーワード</label>
+                      <div class="analytics-log-search-row">
+                        <input type="search" id="analytics-log-search" class="input" maxlength="120"
+                          placeholder="ログメッセージを検索" autocomplete="off" data-csp-keydown-id="static-174">
+                        <button class="btn btn-primary analytics-log-search-btn" id="analytics-log-search-btn"
+                          type="button" data-csp-click-id="static-137">検索</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="analytics-log-custom" id="analytics-log-custom" hidden role="group" aria-label="指定期間">
+                    <div class="analytics-log-datetime-group">
+                      <div class="analytics-log-datetime-heading">開始日時</div>
+                      <div class="analytics-log-datetime-fields">
+                        <label class="analytics-log-control" for="analytics-log-from-date">
+                          <span>日付</span>
+                          <input type="date" id="analytics-log-from-date" class="input" aria-label="開始日"
+                            data-filter-date-picker data-csp-change-id="static-172">
+                        </label>
+                        <label class="analytics-log-control" for="analytics-log-from-time">
+                          <span>時刻</span>
+                          <input type="time" id="analytics-log-from-time" class="input" data-csp-change-id="static-172">
+                        </label>
+                      </div>
+                    </div>
+                    <div class="analytics-log-datetime-group">
+                      <div class="analytics-log-datetime-heading">終了日時</div>
+                      <div class="analytics-log-datetime-fields">
+                        <label class="analytics-log-control" for="analytics-log-to-date">
+                          <span>日付</span>
+                          <input type="date" id="analytics-log-to-date" class="input" aria-label="終了日"
+                            data-filter-date-picker data-csp-change-id="static-172">
+                        </label>
+                        <label class="analytics-log-control" for="analytics-log-to-time">
+                          <span>時刻</span>
+                          <input type="time" id="analytics-log-to-time" class="input" data-csp-change-id="static-172">
+                        </label>
+                      </div>
+                    </div>
+                    <button class="btn btn-primary analytics-log-custom-apply" id="analytics-log-custom-apply"
+                      type="button" data-csp-click-id="static-173">適用</button>
+                  </div>
+
+                  <p class="analytics-log-range-error" id="analytics-log-range-error" role="status" aria-live="polite" hidden></p>
+
+                  <div class="analytics-log-stats" role="group" aria-label="現在の検索結果">
+                    <div class="analytics-log-stat analytics-log-stat-total">
+                      <span>一致件数</span><strong id="analytics-log-stat-total">—</strong>
+                    </div>
+                    <div class="analytics-log-stat analytics-log-stat-error">
+                      <span>表示中のエラー</span><strong id="analytics-log-stat-error">—</strong>
+                    </div>
+                    <div class="analytics-log-stat analytics-log-stat-warning">
+                      <span>表示中の警告</span><strong id="analytics-log-stat-warning">—</strong>
+                    </div>
+                    <div class="analytics-log-stat analytics-log-stat-info">
+                      <span>表示中の情報</span><strong id="analytics-log-stat-info">—</strong>
+                    </div>
+                  </div>
+
+                  <div class="analytics-log-output-heading">
+                    <span><span class="analytics-log-prompt" aria-hidden="true">&gt;</span> ログ一覧</span>
+                    <span id="analytics-log-line-count">0行</span>
+                  </div>
+                  <div class="analytics-log-terminal" id="analytics-log-list" role="list"
+                    aria-label="システムログ出力" aria-busy="false"></div>
+                  <div class="analytics-log-pagination" aria-label="ログ一覧のページ操作">
+                    <button class="btn btn-ghost btn-sm" id="analytics-log-prev" type="button" data-csp-click-id="static-138">前へ</button>
+                    <span class="field-hint" id="analytics-log-page-label"></span>
+                    <button class="btn btn-ghost btn-sm" id="analytics-log-next" type="button" data-csp-click-id="static-139">次へ</button>
+                  </div>
+                </div>
+              </section>
+            </section>
+            <section class="stats-section stats-section-logs" id="stats-section-diagnostics" aria-labelledby="analytics-diagnostics-title">
+              <details class="analytics-diagnostics-disclosure" id="analytics-diagnostics-details">
+                <summary class="stats-section-heading analytics-diagnostics-summary" aria-controls="analytics-diagnostics-content">
+                  <span class="stats-section-index" aria-hidden="true">02</span>
+                  <span class="analytics-diagnostics-summary-copy">
+                    <span class="stats-section-title" id="analytics-diagnostics-title">詳細なシステム診断</span>
+                    <span class="stats-section-description">イベント内訳・エラー分類・日別推移を必要なときだけ確認できます。</span>
+                  </span>
+                  <span class="analytics-diagnostics-summary-action"><span class="analytics-diagnostics-open-label">詳細を表示</span><span class="analytics-diagnostics-close-label">詳細を閉じる</span><span class="analytics-diagnostics-chevron" aria-hidden="true"></span></span>
+                </summary>
+                <div class="analytics-diagnostics-content" id="analytics-diagnostics-content">
+              <div class="card analytics-card" id="analytics-summary-card">
+                  <div class="card-head analytics-card-head">
+                    <div class="analytics-heading">
+                      <span class="analytics-heading-icon" aria-hidden="true">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                          stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M3 3v18h18" /><path d="m19 9-5 5-4-4-5 5" />
+                        </svg>
+                      </span>
+                      <div>
+                        <div class="card-title">システム診断データ</div>
+                        <div class="card-sub">保守用のイベント・エラー集計</div>
+                      </div>
+                    </div>
+                    <div class="analytics-toolbar">
+                      <label class="analytics-range-label" for="analytics-range">集計期間</label>
+                      <select id="analytics-range" class="select analytics-range-select" aria-label="分析の集計期間" data-csp-change-id="static-131">
+                        <option value="7">直近7日間</option>
+                        <option value="30" selected>直近30日間</option>
+                      </select>
+                      <button class="btn btn-ghost btn-sm analytics-refresh-btn" id="analytics-refresh-btn" type="button" data-csp-click-id="static-132">
+                        <span class="btn-spinner" id="analytics-refresh-btn-spinner" aria-hidden="true"></span>
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                          stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M20 7v5h-5" /><path d="M4 17v-5h5" /><path d="M5.6 9a7 7 0 0 1 11.6-2L20 12M4 12l2.8 5a7 7 0 0 0 11.6-2" />
+                        </svg>
+                        更新
+                      </button>
+                    </div>
+                  </div>
+                  <div class="card-body analytics-card-body">
+                    <div class="analytics-status-stack">
+                      <p id="analytics-summary-status" class="analytics-status-message" role="status" aria-live="polite">詳細を展開すると診断データを読み込みます。</p>
+                      <p id="analytics-completeness-status" class="analytics-completeness-message" role="status" aria-live="polite">
+                        診断データを展開すると記録状況を確認します。
+                      </p>
+                    </div>
+                    <p class="analytics-disclaimer">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="12" r="10" /><path d="M12 16v-4M12 8h.01" />
+                      </svg>
+                      表示件数は個人情報を含まない分析イベント数です。実際の貸出件数とは異なる場合があります。
+                    </p>
+                    <div class="tile-grid analytics-summary-totals" id="analytics-summary-totals"></div>
+                    <div class="analytics-breakdown-grid">
+                      <section class="analytics-breakdown-card">
+                        <h3 class="analytics-section-title">イベント内訳</h3>
+                        <div id="analytics-event-breakdown" class="field-hint">-</div>
+                      </section>
+                      <section class="analytics-breakdown-card">
+                        <h3 class="analytics-section-title">エラー分類</h3>
+                        <div id="analytics-error-breakdown" class="field-hint">-</div>
+                      </section>
+                      <section class="analytics-breakdown-card">
+                        <h3 class="analytics-section-title">HTTPステータス</h3>
+                        <div id="analytics-status-breakdown" class="field-hint">-</div>
+                      </section>
+                    </div>
+                    <section class="analytics-trend-section" aria-labelledby="analytics-trend-title">
+                      <div class="analytics-section-heading analytics-trend-heading">
+                        <div class="analytics-trend-title-group">
+                          <h3 class="analytics-section-title" id="analytics-trend-title">日別イベントの推移</h3>
+                          <p class="analytics-section-sub">日ごとの記録件数と期間内の傾向</p>
+                        </div>
+                        <div class="analytics-daily-insights" id="analytics-daily-insights" aria-live="polite" aria-label="日別イベントの集計"></div>
+                      </div>
+                      <div class="analytics-chart-panel">
+                        <div class="analytics-daily-axis" id="analytics-daily-axis" aria-hidden="true"></div>
+                        <div class="analytics-chart-main">
+                          <div class="analytics-daily-plot" id="analytics-daily-chart" role="img" aria-label="日別の分析イベント件数。詳細は以下の表を確認してください。"></div>
+                          <div class="analytics-daily-labels" id="analytics-daily-labels" aria-hidden="true"></div>
+                        </div>
+                      </div>
+                    </section>
+                    <section class="analytics-daily-section" aria-labelledby="analytics-daily-title">
+                      <div class="analytics-section-heading analytics-daily-heading">
+                        <div>
+                          <h3 class="analytics-section-title" id="analytics-daily-title">日別の詳細</h3>
+                          <p class="analytics-section-sub">新しい日付から順に表示しています</p>
+                        </div>
+                        <span class="analytics-daily-record-count" id="analytics-daily-record-count">— 日分</span>
+                      </div>
+                      <div class="analytics-table-wrap">
+                        <table class="table analytics-daily-table">
+                          <colgroup>
+                            <col class="col-w-22">
+                            <col class="col-w-17">
+                            <col class="col-w-21">
+                            <col class="col-w-20">
+                            <col class="col-w-20">
+                          </colgroup>
+                          <thead>
+                            <tr>
+                              <th scope="col">日付</th>
+                              <th scope="col" class="analytics-daily-numeric">全イベント</th>
+                              <th scope="col" class="analytics-daily-numeric">操作成功</th>
+                              <th scope="col" class="analytics-daily-numeric">操作失敗</th>
+                              <th scope="col" class="analytics-daily-numeric">APIエラー</th>
+                            </tr>
+                          </thead>
+                          <tbody id="analytics-daily-body"></tbody>
+                        </table>
+                      </div>
+                    </section>
+                  </div>
+              </div>
+                </div>
+              </details>
+            </section>
+          </section>
+
           <!-- ============ リモート設定 ============ -->
-          <section class="view" id="view-remote" data-title="リモート設定" data-desc="遠隔からの設定変更の依頼を、差分を確認してから承認します">
-            <div class="banner" style="background:var(--surface-sunken);border-color:var(--border);color:var(--text-sub);">
-              <span class="chip-dot" id="rs-status-dot"
-                style="width:7px;height:7px;border-radius:50%;background:var(--text-dim);flex-shrink:0;margin-top:5px;"></span>
-              <div style="flex:1;"><span id="rs-status-text">読み込み中…</span></div>
-              <button class="btn btn-ghost btn-sm" id="rs-poll-btn" onclick="rsPollNow()">今すぐ確認</button>
+          <section class="view remote-settings-view" id="view-remote" data-title="リモート設定" data-desc="遠隔からの設定変更の依頼を、差分を確認してから承認します">
+            <div class="banner rs-status-banner">
+              <span class="chip-dot" id="rs-status-dot"></span>
+              <div class="rs-status-message" id="rs-status-text" role="status" aria-live="polite">読み込み中…</div>
+              <div class="rs-status-actions">
+                <button class="btn btn-ghost btn-sm" id="rs-refresh-btn" data-csp-click-id="static-140"><span class="btn-spinner" id="rs-refresh-btn-spinner" aria-hidden="true"></span>画面を更新</button>
+                <button class="btn btn-primary btn-sm" id="rs-poll-btn" data-csp-click-id="static-141">GASを確認</button>
+              </div>
             </div>
 
-            <div class="card">
+            <div class="card rs-section-card">
               <div class="card-head">
                 <div>
                   <div class="card-title">承認待ちの依頼</div>
-                  <div class="card-sub" id="rs-pending-count">読み込み中…</div>
+                  <div class="card-sub" id="rs-pending-count">依頼を読み込んでいます…</div>
                 </div>
-                <button class="btn btn-ghost btn-sm" id="rs-refresh-btn" onclick="loadRemoteSettingsView()">更新</button>
               </div>
               <div class="card-body">
-                <p class="field-hint" style="margin-top:0;">届いた依頼は、ここで承認するまで運用設定に反映されません。項目ごとに適用するかどうかを選べます。</p>
+                <p class="rs-section-intro">依頼内容を確認し、適用する項目だけを選択してください。承認するまではこの端末の設定に反映されません。</p>
                 <div id="rs-pending-list"></div>
               </div>
             </div>
 
-            <div class="card" style="margin-top:16px;">
+            <div class="card rs-section-card">
               <div class="card-head">
                 <div>
                   <div class="card-title">受信設定</div>
-                  <div class="card-sub">遠隔からの変更を受け付けるか、どの項目をこの端末のローカル設定に固定するか</div>
+                  <div class="card-sub">受信方法と、この端末での適用ルールを設定します</div>
                 </div>
               </div>
               <div class="card-body">
-                <label class="radio-card" style="margin-bottom:8px;">
-                  <input type="radio" name="rs-mode" value="approve">
-                  <div><div class="radio-card-title">承認制で受け付ける（推奨）</div>
-                    <div class="radio-card-desc">依頼を受信して承認待ちにします。承認するまで何も変わりません。</div></div>
-                </label>
-                <label class="radio-card" style="margin-bottom:14px;">
-                  <input type="radio" name="rs-mode" value="off">
-                  <div><div class="radio-card-title">受け付けない（ローカルの設定のみで運用）</div>
-                    <div class="radio-card-desc">GASへ問い合わせず、遠隔の依頼を一切受信しません。</div></div>
-                </label>
-                <div class="field-label">ローカル固定にする項目</div>
-                <p class="field-hint" style="margin-top:0;">チェックした項目は、遠隔の依頼に含まれていても無視され、承認画面にも出ません。</p>
+                <div class="rs-config-group">
+                  <div class="rs-config-heading">受信モード</div>
+                  <div class="rs-mode-options">
+                    <label class="radio-card rs-mode-card">
+                      <input type="radio" name="rs-mode" value="approve">
+                      <div><div class="radio-card-title">承認制で受け付ける <span class="rs-recommended">推奨</span></div>
+                        <div class="radio-card-desc">依頼を受信して承認待ちにします。承認するまで設定は変わりません。</div></div>
+                    </label>
+                    <label class="radio-card rs-mode-card">
+                      <input type="radio" name="rs-mode" value="off">
+                      <div><div class="radio-card-title">受け付けない</div>
+                        <div class="radio-card-desc">GASへ問い合わせず、この端末の設定だけで運用します。</div></div>
+                    </label>
+                  </div>
+                </div>
+                <div class="rs-config-group">
+                  <div class="rs-config-heading">この端末で変更を受け付けない項目 <span class="rs-config-count">ローカル固定</span></div>
+                  <p class="rs-config-help">選択した項目は、遠隔依頼を受信しても適用対象から除外されます。</p>
                 <div id="rs-lock-list"></div>
-                <div class="field-label" style="margin-top:16px;">承認なしで自動適用する項目</div>
-                <p class="field-hint" style="margin-top:0;">チェックした項目は、署名と値の検証を通った依頼であれば、承認を待たずにすぐ反映されます（メンテナンスモードの切り替えなど、急ぐ操作向け）。反映した内容は「操作ログ」と履歴に残ります。「ローカル固定」にした項目は自動適用されません。</p>
+                </div>
+                <div class="rs-config-group">
+                  <div class="rs-config-heading">承認なしで自動適用する項目 <span class="rs-config-count">自動適用</span></div>
+                  <p class="rs-config-help">選択した項目は、署名と値の検証後に自動反映されます。安全上、承認必須の項目は選択できません。</p>
                 <div id="rs-auto-list"></div>
-                <div style="margin-top:12px;"><button class="btn btn-primary" id="rs-config-save-btn" onclick="rsSaveConfig()">受信設定を保存</button></div>
-                <p class="field-hint">通知先・生徒メールアドレス形式・扉ごとの解錠時間も変更依頼できます。これらは安全のため常に教室PCで承認が必要です。管理者パスワードとGAS連携のURL/トークンは遠隔変更できません。</p>
+                </div>
+                <div class="rs-config-footer">
+                  <button class="btn btn-primary" id="rs-config-save-btn" data-csp-click-id="static-142">受信設定を保存</button>
+                  <span class="rs-config-footnote">通知先・メール形式・扉ごとの解錠時間は常に承認が必要です。管理者パスワードとGAS接続情報は遠隔変更できません。</span>
+                </div>
               </div>
             </div>
 
-            <div class="card" style="margin-top:16px;">
+            <div class="card rs-section-card">
               <div class="card-head">
                 <div>
                   <div class="card-title">履歴</div>
-                  <div class="card-sub">直近30件（適用した内容は「操作ログ」にも残ります）</div>
+                  <div class="card-sub">直近30件の依頼と処理結果</div>
                 </div>
               </div>
               <div class="table-wrap">
@@ -1668,7 +2610,13 @@
                   <div class="card-title">操作履歴</div>
                   <div class="card-sub" id="audit-count-label">読み込み中…</div>
                 </div>
-                <button class="btn btn-ghost btn-sm" id="audit-refresh-btn" onclick="loadAuditLog()">更新</button>
+                <div class="flex-row">
+                  <button class="btn btn-ghost btn-sm" id="audit-refresh-btn" data-csp-click-id="static-143"><span class="btn-spinner" id="audit-refresh-btn-spinner" aria-hidden="true"></span>更新</button>
+                  <button class="btn btn-danger btn-sm" id="audit-clear-btn" data-csp-click-id="static-169">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4h6v2"/></svg>
+                    ログをクリア
+                  </button>
+                </div>
               </div>
               <div class="table-toolbar">
                 <div class="search-input-wrap">
@@ -1676,11 +2624,14 @@
                     <circle cx="11" cy="11" r="8" />
                     <path d="m21 21-4.3-4.3" />
                   </svg>
-                  <input type="text" id="audit-search-input" placeholder="ログを検索（端末番号・氏名・内容）" oninput="filterAuditLog()">
+                  <input type="text" id="audit-search-input" placeholder="ログを検索（端末番号・氏名・内容）" data-csp-input-id="static-144">
+                  <button type="button" class="search-clear-btn" aria-label="検索をクリア" data-csp-click-id="static-145">
+                    <svg class="lucide lucide-x" aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
+                  </button>
                 </div>
               </div>
               <div class="table-toolbar" id="audit-filter-row" style="gap:6px;"></div>
-              <div id="audit-list" style="max-height:560px;overflow-y:auto;"></div>
+              <div id="audit-list"></div>
             </div>
           </section>
 
@@ -1689,7 +2640,7 @@
             <div class="card">
               <div class="card-head">
                 <div class="card-head-title-wrap">
-                  <div class="card-icon" style="background:var(--ok-dim);color:var(--ok-strong)">
+                  <div class="card-icon u-tone-ok">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                       stroke-linecap="round" stroke-linejoin="round">
                       <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
@@ -1706,9 +2657,9 @@
               </div>
               <div class="docs-tabs" id="docs-tabs" role="tablist" aria-label="ドキュメント種別">
                 <button class="btn btn-ghost btn-sm" id="docs-tab-spec"
-                  onclick="loadDoc('SPECIFICATION', this)">技術仕様書</button>
+                  data-csp-click-id="static-147">技術仕様書</button>
                 <button class="btn btn-ghost btn-sm" id="docs-tab-guide"
-                  onclick="loadDoc('GUIDE', this)">管理者ガイド</button>
+                  data-csp-click-id="static-148">管理者ガイド</button>
                 <div class="docs-toolbar">
                   <div class="docs-search-wrap">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -1780,6 +2731,10 @@
         <div class="login-sub" id="login-sub">パスワードを入力してください（6〜12桁）</div>
       </div>
       <div class="pin-dots" id="pin-dots" aria-live="polite"></div>
+      <input type="password" id="login-password-input" class="login-password-input"
+        aria-label="管理者パスワード（数字）" placeholder="キーボードからも入力できます"
+        inputmode="numeric" data-admin-width="digits" pattern="[0-9]*" maxlength="12" autocomplete="off"
+        data-1p-ignore="true" data-lpignore="true">
       <div class="login-error" id="login-error"></div>
       <div class="pin-pad" id="pin-pad">
         <button class="pin-key" data-key="1">1</button>
@@ -1793,7 +2748,7 @@
         <button class="pin-key" data-key="9">9</button>
         <button class="pin-key" data-key="clear"><span class="pin-key-sub">クリア</span></button>
         <button class="pin-key" data-key="0">0</button>
-        <button class="pin-key" data-key="back">
+        <button class="pin-key" data-key="back" aria-label="最後の数字を削除">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z" />
@@ -1802,8 +2757,14 @@
           </svg>
         </button>
       </div>
-      <button class="btn btn-ghost" style="width:100%; margin-top:12px;" onclick="window.location.href='index.html'">キオスク画面（生徒用）に戻る</button>
-      <button class="login-exit-fs" onclick="exitAdministratorFullscreen()">全画面を終了（デスクトップへ）</button>
+      <button type="button" class="login-board-return" data-csp-click-id="static-149"
+        aria-label="貸出状況ボードへ戻る" title="貸出状況ボードへ戻る">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M19 12H5M12 5l-7 7 7 7" />
+        </svg>
+        貸出状況ボードへ戻る
+      </button>
     </div>
   </div>
 
@@ -1823,19 +2784,6 @@
     </div>
   </div>
 
-  <!-- ============ 共通お知らせダイアログ ============ -->
-  <div class="overlay" id="alert-overlay">
-    <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="alert-title">
-      <div class="dialog-head">
-        <div class="dialog-title" id="alert-title">お知らせ</div>
-      </div>
-      <div class="dialog-body">
-        <div class="dialog-msg" id="alert-message"></div>
-      </div>
-      <div class="dialog-foot"><button class="btn btn-primary" id="alert-ok-btn">閉じる</button></div>
-    </div>
-  </div>
-
   <!-- ============ 設定バックアップの復元ダイアログ ============ -->
   <div class="overlay" id="settings-restore-overlay">
     <div class="dialog dialog-wide" role="dialog" aria-modal="true" aria-labelledby="settings-restore-title">
@@ -1844,17 +2792,16 @@
       </div>
       <div class="dialog-body">
         <p class="field-hint">保存されているバックアップを選んでください。内容を確認してから復元できます。</p>
-        <div id="settings-restore-list"
-          style="display:flex;flex-direction:column;gap:8px;max-height:52vh;overflow-y:auto;">
+        <div id="settings-restore-list" class="u-stack-8">
           <p class="text-sub" style="padding:8px 2px;">読み込み中...</p>
         </div>
         <p class="field-hint">目的のバックアップが一覧に無い場合は、<a href="#"
-            onclick="event.preventDefault(); closeDialog('settings-restore-overlay'); document.getElementById('import-file-input').click();">ファイルから復元する</a>こともできます。
+            data-csp-click-id="static-150">ファイルから復元する</a>こともできます。
         </p>
       </div>
       <div class="dialog-foot">
-        <button class="btn btn-ghost" onclick="closeDialog('settings-restore-overlay')">キャンセル</button>
-        <button class="btn btn-primary" id="settings-restore-confirm-btn" onclick="restoreSelectedSettingsBackup(this)"
+        <button class="btn btn-ghost" data-csp-click-id="static-151">キャンセル</button>
+        <button class="btn btn-primary" id="settings-restore-confirm-btn" data-csp-click-id="static-152"
           disabled>選択した内容で復元する</button>
       </div>
     </div>
@@ -1866,11 +2813,11 @@
       <div class="dialog-head">
         <div class="dialog-title" id="db-backup-inspect-title">バックアップの中身</div>
       </div>
-      <div class="dialog-body" id="db-backup-inspect-body" style="max-height:70vh;overflow-y:auto;">
+      <div class="dialog-body" id="db-backup-inspect-body">
         <p class="text-sub">読み込み中...</p>
       </div>
       <div class="dialog-foot">
-        <button class="btn btn-ghost" onclick="closeDialog('db-backup-inspect-overlay')">閉じる</button>
+        <button class="btn btn-ghost" data-csp-click-id="static-153">閉じる</button>
       </div>
     </div>
   </div>
@@ -1884,7 +2831,10 @@
       <div class="dialog-body">
         <input type="hidden" id="eh-id">
         <div class="field"><span class="field-label">氏名</span><input type="text" id="eh-name" class="input"></div>
-        <div class="field"><span class="field-label">メールアドレス</span><input type="email" id="eh-email" class="input">
+        <div class="field"><span class="field-label">学年</span><input type="text" id="eh-grade" class="input"></div>
+        <div class="field"><span class="field-label">学級</span><input type="text" id="eh-class-name" class="input"></div>
+        <div class="field"><span class="field-label">出席番号</span><input type="text" id="eh-attendance-number" class="input" inputmode="numeric" data-admin-width="digits" maxlength="2" placeholder="例: 01"></div>
+        <div class="field"><span class="field-label">メールアドレス</span><input type="email" id="eh-email" class="input" inputmode="email" autocapitalize="off" spellcheck="false" data-admin-width="ascii">
         </div>
         <div class="field"><span class="field-label">端末番号</span><input type="text" id="eh-device" class="input"></div>
         <div class="field"><span class="field-label">状態</span>
@@ -1896,8 +2846,8 @@
         </div>
       </div>
       <div class="dialog-foot">
-        <button class="btn btn-ghost" onclick="closeDialog('edit-history-overlay')">キャンセル</button>
-        <button class="btn btn-primary" onclick="submitEditHistory(this)">保存する</button>
+        <button class="btn btn-ghost" data-csp-click-id="static-154">キャンセル</button>
+        <button class="btn btn-primary" data-csp-click-id="static-155">保存する</button>
       </div>
     </div>
   </div>
@@ -1913,19 +2863,19 @@
         <div class="field"><span class="field-label">氏名</span><input type="text" id="eu-name" class="input" disabled>
         </div>
         <div class="field"><span class="field-label">メールアドレス</span><input type="email" id="eu-email" class="input"
-            disabled></div>
+            inputmode="email" autocapitalize="off" spellcheck="false" data-admin-width="ascii" disabled></div>
         <div class="row">
-          <div class="field"><span class="field-label">延滞回数</span><input type="number" id="eu-overdue" class="input"
+          <div class="field"><span class="field-label">延滞回数</span><input type="number" id="eu-overdue" class="input" inputmode="numeric" data-admin-width="digits"
               min="0"></div>
-          <div class="field"><span class="field-label">ペナルティ回数</span><input type="number" id="eu-penalty" class="input"
+          <div class="field"><span class="field-label">ペナルティ回数</span><input type="number" id="eu-penalty" class="input" inputmode="numeric" data-admin-width="digits"
               min="0"></div>
         </div>
         <div class="field"><span class="field-label">制限期限（空欄で制限なし）</span><input type="date" id="eu-restricted"
             class="input"></div>
       </div>
       <div class="dialog-foot">
-        <button class="btn btn-ghost" onclick="closeDialog('edit-user-overlay')">キャンセル</button>
-        <button class="btn btn-primary" onclick="submitEditUser(this)">保存する</button>
+        <button class="btn btn-ghost" data-csp-click-id="static-156">キャンセル</button>
+        <button class="btn btn-primary" data-csp-click-id="static-157">保存する</button>
       </div>
     </div>
   </div>
@@ -1938,7 +2888,7 @@
       </div>
       <div class="dialog-body">
         <div class="field"><span class="field-label">指定日数より古いデータを削除</span>
-          <div class="flex-row"><input type="number" id="maint-days" class="input" style="width:90px;" min="1" max="365"
+          <div class="flex-row"><input type="number" id="maint-days" class="input u-width-90" inputmode="numeric" data-admin-width="digits" min="1" max="365"
               value="30"><span class="text-sub">日より古いもの</span></div>
         </div>
         <div class="banner banner-warn"><svg class="banner-icon" width="15" height="15" viewBox="0 0 24 24" fill="none"
@@ -1951,8 +2901,11 @@
         </div>
       </div>
       <div class="dialog-foot">
-        <button class="btn btn-ghost" onclick="closeDialog('maintenance-overlay')">キャンセル</button>
-        <button class="btn btn-danger-solid" onclick="submitMaintenance(this)">削除する</button>
+        <button class="btn btn-ghost" data-csp-click-id="static-158">キャンセル</button>
+        <button class="btn btn-danger-solid" data-csp-click-id="static-159">
+          <svg class="admin-action-icon lucide lucide-trash-2" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><use href="#admin-icon-trash" /></svg>
+          削除する
+        </button>
       </div>
     </div>
   </div>
@@ -1962,7 +2915,7 @@
     <div class="dialog dialog-video" role="dialog" aria-modal="true" aria-labelledby="video-player-title">
       <div class="dialog-head">
         <div class="dialog-title" id="video-player-title">録画の再生</div>
-        <button class="btn btn-ghost btn-sm" onclick="closeVideoPlayer()" aria-label="閉じる">閉じる</button>
+        <button class="btn btn-ghost btn-sm" data-csp-click-id="static-160" aria-label="閉じる">閉じる</button>
       </div>
       <div class="dialog-body dialog-body-video">
         <div id="video-player-status" class="video-player-status" style="display:none"></div>
@@ -1977,7 +2930,7 @@
   <div id="migrate-float"
     style="display:none;position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:998;width:min(92vw,560px);background:var(--surface);border:1px solid var(--border-strong);box-shadow:var(--shadow-lg);border-radius:var(--r-md);padding:10px 14px;font-size:12px;box-sizing:border-box;">
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-      <span class="chip chip-warn">移行中</span>
+      <span id="migrate-float-status" class="chip chip-warn">移行中</span>
       <span id="migrate-float-detail" style="color:var(--text-sub);"></span>
     </div>
     <div id="migrate-float-current" style="margin-top:5px;color:var(--text);word-break:break-all;"></div>
@@ -1989,6 +2942,7 @@
   </div>
 
   <script src="js/nav-lock.js"></script>
+  <script src="js/fullscreen.js"></script>
   <script src="js/vendor/marked.min.js"></script>
   <script src="js/devices.js"></script>
   <script src="js/config.js"></script>
@@ -1996,18 +2950,11 @@
   <script src="js/admin.js"></script>
   <script src="js/admin-remote-settings.js"></script>
   <script src="js/admin-select.js"></script>
-  <script src="js/fullscreen.js"></script>
-  <script>
-    // メイン画面へ遷移する前に管理者セッションをログアウトする。
-    // アンカータグでは logoutAdmin() を挟めないため専用関数を用意する。
-    function goToMainScreen() {
-      if (typeof logoutAdmin === 'function') {
-        logoutAdmin({ redirectTo: 'index.html' });
-      } else {
-        location.href = 'index.html';
-      }
-    }
-  </script>
+  <script src="js/admin-startup.js"></script>
+  <script src="js/vendor/flatpickr/flatpickr.min.js"></script>
+  <script src="js/vendor/flatpickr/l10n/ja.js"></script>
+  <script src="js/admin-date-filters.js"></script>
+  <script src="js/csp-bindings.js"></script>
 </body>
 
 </html>

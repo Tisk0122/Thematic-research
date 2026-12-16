@@ -2,6 +2,10 @@
 
 let _backInProgress = false;
 let _processing = false;
+let _checkoutPolicySettingsLoaded = false;
+let _checkoutPolicySignature = '';
+let _checkoutWarningDeadlineLabel = '';
+let _checkoutConfirmIdentitySignature = '';
 // _navLocked は js/config.js で一元宣言している（詳細はそちらのコメント参照）。
 // ui.js が app.js より先に読み込まれる構成でも参照できるようにするため。
 
@@ -22,7 +26,17 @@ let _pendingReturnRetryRunning = false;
 function _readPendingReturns() {
   try {
     const value = JSON.parse(localStorage.getItem(RETURN_QUEUE_KEY) || '[]');
-    return Array.isArray(value) ? value.filter(r => r && typeof r.id === 'string') : [];
+    return Array.isArray(value)
+      ? value
+        .filter(r => r && typeof r.id === 'string')
+        .map(r => ({
+          id: r.id,
+          deviceId: typeof r.deviceId === 'string' ? r.deviceId : '',
+          isDamaged: r.isDamaged === true,
+          queuedAt: Number(r.queuedAt) || 0,
+          attempts: Number(r.attempts) || 0
+        }))
+      : [];
   } catch (e) {
     console.warn('保留中の返却キューを読み込めません:', e);
     return [];
@@ -37,10 +51,22 @@ function _writePendingReturns(queue) {
 }
 function _getPendingReturns() {
   const now = Date.now();
-  const queue = _readPendingReturns().filter(r =>
-    now - Number(r.queuedAt || 0) <= RETURN_QUEUE_TTL_MS
-    && Number(r.attempts || 0) < RETURN_QUEUE_MAX_ATTEMPTS
-  );
+  const all = _readPendingReturns();
+  const queue = [];
+  for (const r of all) {
+    const expired = now - Number(r.queuedAt || 0) > RETURN_QUEUE_TTL_MS;
+    const exhausted = Number(r.attempts || 0) >= RETURN_QUEUE_MAX_ATTEMPTS;
+    if (expired || exhausted) {
+      // 黙って捨てると「貸出中のまま記録なし」になるため、必ず痕跡を残す。
+      _reportReturnIncident(exhausted ? 'retry_exhausted' : 'retry_expired', {
+        loanId: r.id,
+        deviceId: r.deviceId || '',
+        attempts: Number(r.attempts || 0)
+      });
+      continue;
+    }
+    queue.push(r);
+  }
   _writePendingReturns(queue);
   return queue;
 }
@@ -50,7 +76,9 @@ function _enqueuePendingReturn(loan) {
   const queue = current.filter(r => r.id !== loan.id);
   const previous = current.find(r => r.id === loan.id);
   queue.push({
-    ...loan,
+    id: loan.id,
+    deviceId: typeof loan.deviceId === 'string' ? loan.deviceId : '',
+    isDamaged: loan.isDamaged === true,
     queuedAt: previous ? previous.queuedAt : Date.now(),
     attempts: previous ? Number(previous.attempts || 0) : Number(loan.attempts || 0),
   });
@@ -58,6 +86,22 @@ function _enqueuePendingReturn(loan) {
 }
 function _clearPendingReturn(loanId) {
   _writePendingReturns(_getPendingReturns().filter(r => r.id !== loanId));
+}
+
+// 返却が確定しないまま終わった事実を、端末の localStorage だけでなく
+// サーバーログにも残す。端末のデータ削除や別端末からの確認でも追跡できるようにする。
+function _reportReturnIncident(kind, detail = {}) {
+  try {
+    const payload = Object.assign({ kind, at: new Date().toISOString() }, detail);
+    fetch(`${ARDUINO_SERVER}/logs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        level: 'WARN',
+        msg: `[返却未確定] ${String(kind)} ${JSON.stringify(payload)}`.slice(0, 900)
+      })
+    }).catch(() => { });
+  } catch (_) { /* ログ送信失敗は返却処置自体を止めない */ }
 }
 async function _retryPendingReturns() {
   if (_pendingReturnRetryRunning) return;
@@ -71,6 +115,12 @@ async function _retryPendingReturns() {
         if (r && r.success) {
           _clearPendingReturn(loan.id);
         } else if (r && PENDING_RETURN_PERMANENT_RE.test(r.message || '')) {
+          // 再送しても直らないエラー。ここで黙って消さず、必ず痕跡を残す。
+          _reportReturnIncident('retry_permanent_error', {
+            loanId: loan.id,
+            deviceId: loan.deviceId || '',
+            message: String(r.message || '').slice(0, 300)
+          });
           _clearPendingReturn(loan.id);
         } else {
           loan.attempts = Number(loan.attempts || 0) + 1;
@@ -106,6 +156,13 @@ const BTN_HTML = {
       <path d="M5 12h14M13 5l7 7-7 7"/>
     </svg>
   `,
+  checkoutConfirm: `
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
+         stroke-linecap="round" stroke-linejoin="round">
+      <path d="M20 6L9 17l-5-5"/>
+    </svg>
+    確認して扉を開ける
+  `,
   returnConfirm: `
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white"
          stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
@@ -121,21 +178,6 @@ const BTN_HTML = {
     Chromebookを入れました。返却完了
   `,
 };
-
-// 共有キオスクの画面上で、他人のメールアドレスがそのまま見えないよう
-// マスクして表示するためのヘルパー。例: 6043_2024_12345@g.miyazaki-c.ed.jp
-// → 60***@g.miyazaki-c.ed.jp。あくまで画面表示専用で、API送信や録画
-// メタデータなど内部で使う完全なメールアドレスには影響させないこと。
-function maskEmail(email) {
-  const s = String(email || '').trim();
-  if (!s) return '';
-  const at = s.indexOf('@');
-  if (at <= 0) return s;
-  const local = s.slice(0, at);
-  const domain = s.slice(at);
-  const shown = local.length >= 2 ? local.slice(0, 2) : local;
-  return shown + '***' + domain;
-}
 
 function toFullWidth(str) {
   if (!str) return '';
@@ -231,10 +273,8 @@ function initNameInput() {
 // わ行の空きマス（い段・う段の2マス）には、専用の機能キー行を
 // 別途設けず、この五十音表の中に埋め込む形で ん／ー を配置し、
 // 行数を1段減らして縦の高さを抑えている（詳細は KANA_EXTRA_KEYS 参照）。
-// 濁点(゛゜)は、五十音表のどこに埋め込んでも文字キーの間に紛れて
-// 位置が分かりにくく押し間違いの元になるため、他の一般的なかな入力
-// キーボードと同様に、常に同じ場所にある機能キー行（小／スペース／
-// 削除／全消去の並び）の先頭に固定で配置する（KANA_LAST_ROW_EXTRA参照）。
+// 濁点(゛゜)は五十音表の文字キーの間に埋め込まず、
+// 常に同じ場所にある機能キー行の先頭に固定で配置する。
 const KANA_GOJUON = {
   hiragana: [
     ['あ', 'か', 'さ', 'た', 'な', 'は', 'ま', 'や', 'ら', 'わ'],
@@ -265,7 +305,7 @@ const KANA_EXTRA_KEYS = {
   ],
 };
 
-// 濁点／半濁点を「゛」キーで巡回させるためのグループ（例：は→ば→ぱ→は）
+// 濁点／半濁点キーが直前のかなを変換するためのグループ。
 const KANA_DAKUTEN_CYCLES = {
   hiragana: [
     ['か', 'が'], ['き', 'ぎ'], ['く', 'ぐ'], ['け', 'げ'], ['こ', 'ご'],
@@ -334,18 +374,14 @@ function renderNameKeypad() {
       </div>
     `).join('') + `
       <div class="onkey-row onkey-row--actions">
-        <button type="button" class="onkey-key onkey-key--space" data-ch=" ">スペース</button>
-        <button type="button" class="onkey-key onkey-key--del" id="co-name-key-del">${_delSvg()}</button>
-      </div>
-      <div class="onkey-row">
+        <button type="button" class="onkey-key onkey-key--del" id="co-name-key-del" aria-label="1文字削除">${_delSvg()}</button>
         <button type="button" class="onkey-key onkey-key--ghost onkey-key--func" id="co-name-key-clear">全消去</button>
       </div>
     `;
     return;
   }
-
   // ひらがな／カタカナ：五十音表に ん／ー／濁点(゛゜) を埋め込み、
-  // 「小文字」／スペース／削除／全消去だけを最終行にまとめることで、
+  // 「濁点」「小文字」／削除／全消去だけを最終行にまとめることで、
   // 専用の機能キー行を1段削減し、キーパッド全体の縦幅を抑えている。
   const table = KANA_GOJUON[_nameKeyboardMode];
   const extras = KANA_EXTRA_KEYS[_nameKeyboardMode] || [];
@@ -371,10 +407,12 @@ function renderNameKeypad() {
   `;
   }).join('') + `
     <div class="onkey-row">
-      <button type="button" class="onkey-key onkey-key--func" id="co-name-key-dakuten">゛゜</button>
+      <button type="button" class="onkey-key onkey-key--func onkey-key--modifier" id="co-name-key-dakuten"
+        aria-label="濁点を付ける"><span class="onkey-key--modifier-mark">゛</span><span class="onkey-key--modifier-label">濁点</span></button>
+      <button type="button" class="onkey-key onkey-key--func onkey-key--modifier" id="co-name-key-handakuten"
+        aria-label="半濁点を付ける"><span class="onkey-key--modifier-mark">゜</span><span class="onkey-key--modifier-label">半濁点</span></button>
       <button type="button" class="onkey-key onkey-key--func" id="co-name-key-small">小文字</button>
-      <button type="button" class="onkey-key onkey-key--space" data-ch=" ">スペース</button>
-      <button type="button" class="onkey-key onkey-key--del" id="co-name-key-del">${_delSvg()}</button>
+      <button type="button" class="onkey-key onkey-key--del" id="co-name-key-del" aria-label="1文字削除">${_delSvg()}</button>
       <button type="button" class="onkey-key onkey-key--ghost onkey-key--func" id="co-name-key-clear">全消去</button>
     </div>
   `;
@@ -409,10 +447,8 @@ function clearNameInput() {
   _shakeElement(el);
 }
 
-// 「゛゜」「小文字」キーは、ひらがな／カタカナのどちらでも
-//「直前の1文字を取り出し、濁点を巡回させる／大小を入れ替える」という
-//同じ規則で動く。昔はこの2つで重複した実装だったが、判定条件が微妙に
-//ずれていたため、共通パイプライン1本にまとめる。
+// 濁点・半濁点・小文字キーは、ひらがな／カタカナ共通で直前の1文字を
+//変換する。変換後の文字を明示して、濁点キーの連続操作に依存させない。
 //
 // 分解済みかな（NFD: 「は」+濁点のように2コードポイントで入る状態）が
 //渡ってきても末尾1文字の判定が壊れないよう、毎回 NFC に合成してから扱う。
@@ -421,13 +457,14 @@ function _composeKanaText(text) {
   return typeof text.normalize === 'function' ? text.normalize('NFC') : text;
 }
 
-// 直前の文字に濁点/半濁点を次の段階へ進める。対象の文字でなければ null。
-function _nextDakutenChar(last) {
+// 直前の文字に指定された濁点を付ける。対象外なら null。
+function _getDakutenChar(last, mark) {
   const cycles = KANA_DAKUTEN_CYCLES[_nameKeyboardMode];
   if (!cycles) return null;
   for (const cycle of cycles) {
-    const i = cycle.indexOf(last);
-    if (i !== -1) return cycle[(i + 1) % cycle.length];
+    if (!cycle.includes(last)) continue;
+    if (mark === 'dakuten') return cycle[1] || null;
+    if (mark === 'handakuten' && cycle.length === 3) return cycle[2];
   }
   return null;
 }
@@ -450,7 +487,13 @@ function _applyNameModifier(nextCharOf) {
   vibrate(8);
 }
 
-function toggleNameDakuten() { _applyNameModifier(_nextDakutenChar); }
+function toggleNameDakuten() {
+  _applyNameModifier(last => _getDakutenChar(last, 'dakuten'));
+}
+
+function toggleNameHandakuten() {
+  _applyNameModifier(last => _getDakutenChar(last, 'handakuten'));
+}
 
 function toggleNameSmall() { _applyNameModifier(_nextSmallChar); }
 
@@ -487,6 +530,7 @@ function initNameKeypad() {
     if (keyBtn.id === 'co-name-key-del') { deleteNameChar(); return; }
     if (keyBtn.id === 'co-name-key-clear') { clearNameInput(); return; }
     if (keyBtn.id === 'co-name-key-dakuten') { toggleNameDakuten(); return; }
+    if (keyBtn.id === 'co-name-key-handakuten') { toggleNameHandakuten(); return; }
     if (keyBtn.id === 'co-name-key-small') { toggleNameSmall(); return; }
 
     const ch = keyBtn.dataset.ch;
@@ -507,6 +551,10 @@ function initEmailPartInput() {
   if (!el) return;
 
   el.addEventListener('input', () => {
+    if (_sysSettings.checkoutFields === 'email_dob_manual') {
+      return;
+    }
+
     let val = el.value;
 
     val = val.replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0));
@@ -522,7 +570,7 @@ function initEmailPartInput() {
     if (filtered !== el.value) {
       el.value = filtered;
     }
-    _updateEmailKeypadCaret();
+    _updateCheckoutEmailCompletion();
   });
 }
 
@@ -552,7 +600,7 @@ function renderEmailKeypad(pattern) {
       </div>
     `).join('') + `
       <div class="onkey-row onkey-row--actions">
-        <button type="button" class="onkey-key onkey-key--wide onkey-key--del" id="co-email-key-del">
+        <button type="button" class="onkey-key onkey-key--wide onkey-key--del" id="co-email-key-del" aria-label="1文字削除">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><line x1="18" y1="9" x2="12" y2="15"/><line x1="12" y1="9" x2="18" y2="15"/>
           </svg>
@@ -582,7 +630,7 @@ function renderEmailKeypad(pattern) {
       <div class="onkey-row">
         <button type="button" class="onkey-key onkey-key--ghost" id="co-email-key-clear">全消去</button>
         <button type="button" class="onkey-key" data-ch="0">0</button>
-        <button type="button" class="onkey-key onkey-key--del" id="co-email-key-del">
+        <button type="button" class="onkey-key onkey-key--del" id="co-email-key-del" aria-label="1文字削除">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><line x1="18" y1="9" x2="12" y2="15"/><line x1="12" y1="9" x2="18" y2="15"/>
           </svg>
@@ -627,14 +675,17 @@ function clearEmailInput() {
   _shakeElement(document.querySelector('.email-input-group') || el);
 }
 
-// キーパッドで入力中であることが見た目でも分かるよう、入力欄に
-// 「アクティブ」状態のスタイルを付ける（フォーカスリングの代わり）。
-function _updateEmailKeypadCaret() {
+// 所定の桁数まで入力できたことを、貸出・返却で同じ見た目にする。
+function _updateCheckoutEmailCompletion() {
   const el = document.getElementById('co-email-part');
-  const group = document.querySelector('.email-input-group');
-  if (!el || !group) return;
-  const max = _emailMaxLength();
-  group.classList.toggle('email-input-group--full', el.value.length >= max);
+  _updateEmailInputCompletion(el, _emailMaxLength());
+}
+
+function _updateEmailInputCompletion(input, requiredLength) {
+  const group = input?.closest('.email-input-group');
+  if (!input || !group) return;
+  const max = Number.isInteger(requiredLength) && requiredLength > 0 ? requiredLength : 0;
+  group.classList.toggle('email-input-group--full', max > 0 && input.value.length >= max);
 }
 
 function initEmailKeypad() {
@@ -660,6 +711,8 @@ function initEmailKeypad() {
 }
 
 let _selectedEmailPattern = null;
+let _selectedClass = '';
+let _classPickedByUser = false;
 
 function normalizeEmailPattern(p) {
   if (!p) return p;
@@ -691,24 +744,105 @@ function _splitEmailTemplate(template) {
 
 function renderEmailPatterns() {
   const container = document.getElementById('co-email-patterns');
-  if (!container || !_sysSettings.emailPatterns) return;
+  if (!container) return;
+  if (!_sysSettings.emailPatterns) {
+    renderClassOptions();
+    return;
+  }
 
   _sysSettings.emailPatterns = _sysSettings.emailPatterns.map(normalizeEmailPattern);
 
   const prevLabel = _selectedEmailPattern ? _selectedEmailPattern.label : null;
 
   container.innerHTML = _sysSettings.emailPatterns.map((p, i) => `
-    <div class="email-chip" data-index="${i}" onclick="selectEmailPattern(${i}, true)">
+    <div class="email-chip" data-index="${i}" data-csp-action="select-email-pattern">
       ${escHtml(p.label)}
     </div>
   `).join('');
 
-  let idx = _sysSettings.emailPatterns.findIndex(p => p.label === prevLabel);
-  if (idx === -1 && _sysSettings.emailPatterns.length > 0) idx = 0;
-
+  // 以前に選択済みの学年があればその状態を復元する。
+  // 未選択（prevLabel === null）の場合はデフォルト選択せず、
+  // 生徒自身に学年を選ばせる（誤送信防止）。
+  const idx = _sysSettings.emailPatterns.findIndex(p => p.label === prevLabel);
   if (idx !== -1) {
     selectEmailPattern(idx);
   }
+  renderClassOptions();
+}
+
+function renderClassOptions() {
+  const container = document.getElementById('co-class-options');
+  if (!container) return;
+  const options = Array.isArray(_sysSettings.classOptions) && _sysSettings.classOptions.length
+    ? _sysSettings.classOptions
+    : ['A', 'B', 'C', 'D', 'E', 'F'];
+  container.innerHTML = options.map(value => {
+    const option = String(value);
+    const active = option === _selectedClass;
+    return `<button type="button" class="class-chip${active ? ' active' : ''}" aria-pressed="${active}" data-class="${escHtml(option)}">${escHtml(option)}</button>`;
+  }).join('');
+}
+
+function formatClassName(className) {
+  const value = String(className || '');
+  const suffix = /^\d+$/.test(value) ? '組' : (/^[A-Za-z]+$/.test(value) ? '級' : '組');
+  return value + suffix;
+}
+
+function selectClass(className, fromUserTap) {
+  const options = Array.isArray(_sysSettings.classOptions) && _sysSettings.classOptions.length
+    ? _sysSettings.classOptions.map(String)
+    : ['A', 'B', 'C', 'D', 'E', 'F'];
+  if (!options.includes(className)) return;
+  _selectedClass = className;
+  _classPickedByUser = !!fromUserTap;
+  const input = document.getElementById('co-attendance-number');
+  if (input) input.value = '';
+  renderClassOptions();
+  if (fromUserTap) vibrate(15);
+}
+
+function _resetStudentInfo() {
+  _selectedClass = '';
+  _classPickedByUser = false;
+  const attendance = document.getElementById('co-attendance-number');
+  if (attendance) attendance.value = '';
+  renderClassOptions();
+}
+
+function _normalizeAttendanceNumber(value) {
+  const raw = String(value || '').trim();
+  if (!/^\d{1,2}$/.test(raw)) return '';
+  const number = Number(raw);
+  if (!Number.isInteger(number) || number < 1 || number > 99) return '';
+  return String(number).padStart(2, '0');
+}
+
+function _initAttendanceKeypad() {
+  const keypad = document.getElementById('co-attendance-keypad');
+  const input = document.getElementById('co-attendance-number');
+  if (!keypad || !input || keypad.dataset.initialized === 'true') return;
+  keypad.dataset.initialized = 'true';
+  const rows = [
+    ['1', '2', '3'],
+    ['4', '5', '6'],
+    ['7', '8', '9'],
+    ['clear', '0', 'backspace']
+  ];
+  keypad.innerHTML = rows.map(row => `
+    <div class="onkey-row${row.includes('clear') ? ' onkey-row--actions' : ''}">
+      ${row.map(key => `<button type="button" class="onkey-key${key === 'backspace' ? ' onkey-key--del' : ''}" data-attendance-key="${key}" aria-label="${key === 'backspace' ? '1文字削除' : key === 'clear' ? 'クリア' : key}">${key === 'backspace' ? _delSvg() : key === 'clear' ? 'クリア' : key}</button>`).join('')}
+    </div>
+  `).join('');
+  keypad.addEventListener('click', event => {
+    const button = event.target.closest('[data-attendance-key]');
+    if (!button) return;
+    const key = button.dataset.attendanceKey;
+    if (key === 'clear') input.value = '';
+    else if (key === 'backspace') input.value = input.value.slice(0, -1);
+    else if (input.value.length < 2) input.value += key;
+    vibrate(10);
+  });
 }
 
 // パターンを比較するための識別子。ラベル/テンプレート/桁数/文字種の
@@ -772,7 +906,7 @@ function selectEmailPattern(index, fromUserTap) {
   }
 
   renderEmailKeypad(p);
-  _updateEmailKeypadCaret();
+  _updateCheckoutEmailCompletion();
 }
 
 async function fetchSettings() {
@@ -780,15 +914,22 @@ async function fetchSettings() {
     const res = await fetch(`${ARDUINO_SERVER}/settings?_t=${Date.now()}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('設定応答の形式が不正です');
+    }
     if (typeof _setConnState === 'function') _setConnState('server', true);
     if (typeof _sysSettings !== 'undefined') {
       Object.assign(_sysSettings, data);
+      if (typeof setTestModeScenario === 'function') {
+        setTestModeScenario(data.testScenario);
+      }
+      if (typeof data.settingsUpdatedAt === 'string') {
+        _lastSettingsUpdatedAt = data.settingsUpdatedAt;
+      }
       if (Array.isArray(_sysSettings.emailPatterns)) {
         _sysSettings.emailPatterns = _sysSettings.emailPatterns.map(normalizeEmailPattern);
       }
     }
-
-
     if (typeof stopIdleTimer === 'function' && typeof startIdleTimer === 'function') {
       if (_sysSettings.idleTimeoutEnabled !== true) {
         stopIdleTimer();
@@ -796,14 +937,19 @@ async function fetchSettings() {
         startIdleTimer();
       }
     }
+    _checkoutPolicySettingsLoaded = true;
+    return true;
   } catch (e) {
     if (typeof _setConnState === 'function') _setConnState('server', false);
     console.warn('設定の取得に失敗しました:', e);
+    return false;
   }
 }
 
 function applySettingsToUI() {
+  if (window.EcoMode) window.EcoMode.refresh();
   renderEmailPatterns();
+  configureCheckoutEmailInput();
 
   // 貸出フォームはステップ入力（1画面1項目）になっているため、行の表示/非表示は
   // ウィザード側（renderCheckoutStep）でステップに応じて制御する。ここでは設定変更に
@@ -813,65 +959,270 @@ function applySettingsToUI() {
 
   const selectedLoan = window._selectedLoan;
   const returnVerifyRequired = isReturnVerificationRequiredForLoan(selectedLoan);
+  const identityAvailable = _loanHasReturnIdentity(selectedLoan);
   const returnLayout = document.querySelector('#page-return-confirm .return-confirm-layout');
-  if (returnLayout) returnLayout.style.display = returnVerifyRequired ? '' : 'none';
+  if (returnLayout) returnLayout.style.display = returnVerifyRequired && !identityAvailable ? '' : 'none';
+  const identityEntry = document.getElementById('rc-identity-entry');
+  if (identityEntry) identityEntry.style.display = returnVerifyRequired && identityAvailable ? '' : 'none';
+  const skipConfirmButton = document.getElementById('return-skip-confirm-btn');
+  if (skipConfirmButton) skipConfirmButton.style.display = selectedLoan && !returnVerifyRequired ? '' : 'none';
   const rcQuestion = document.querySelector('#page-return-confirm .confirm-question');
   if (rcQuestion) {
     rcQuestion.style.display = returnVerifyRequired ? '' : 'none';
   }
 
-  const maintenanceOverlay = document.getElementById('maintenance-overlay');
-  if (maintenanceOverlay) {
-    maintenanceOverlay.style.display = (_sysSettings.maintenanceMode) ? 'flex' : 'none';
-    document.getElementById('maintenance-title').textContent = 'システムメンテナンス中';
-    document.getElementById('maintenance-msg').innerHTML = '現在、システムの保守点検を行っております。<br>しばらくお待ちください。';
-  }
-  _updateLendingSuspensionNotice();
+  _applyOperatingModeSettings(_sysSettings);
 
   const deadlineEl = document.getElementById('warn-deadline-time');
   if (deadlineEl) {
-    const h = (typeof _sysSettings.returnDeadlineHour === 'number') ? _sysSettings.returnDeadlineHour : 16;
-    const m = (typeof _sysSettings.returnDeadlineMinute === 'number') ? _sysSettings.returnDeadlineMinute : 0;
-    deadlineEl.textContent = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+    deadlineEl.textContent = _checkoutWarningDeadlineLabel
+      || _buildCheckoutPolicy(_sysSettings).deadlineLabel;
   }
+
+  _renderCheckoutPolicy();
 
   if (typeof _updateActionCards === 'function') _updateActionCards();
 
   _applyLogoutCheckMode();
 }
 
+function _applyOperatingModeSettings(settings) {
+  _sysSettings.maintenanceMode = settings.maintenanceMode === true;
+  _sysSettings.lendingSuspended = settings.lendingSuspended === true;
+  _sysSettings.lendingSuspendedUntil = typeof settings.lendingSuspendedUntil === 'string'
+    ? settings.lendingSuspendedUntil
+    : '';
+  _sysSettings.overdueLendingSuspendedUntil = typeof settings.overdueLendingSuspendedUntil === 'string'
+    ? settings.overdueLendingSuspendedUntil
+    : '';
+
+  const overlay = document.getElementById('maintenance-overlay');
+  if (overlay) {
+    // テストモードではメンテナンス中でも動作確認ができるよう、全面停止画面は出さない
+    // （設定値そのものは保持し、管理画面の表示は従来どおり）。
+    _setSystemStatusOverlay('maintenance-overlay', _sysSettings.maintenanceMode && _sysSettings.testMode !== true);
+    const title = document.getElementById('maintenance-title');
+    const message = document.getElementById('maintenance-msg');
+    if (title) title.textContent = 'システムメンテナンス中';
+    _setSystemStatusMessageLines(message, [
+      '現在、システムの保守点検を行っております。',
+      'しばらくお待ちください。'
+    ]);
+  }
+  _updateLendingSuspensionNotice();
+  if (typeof _updateActionCards === 'function') _updateActionCards();
+}
+
 function _studentDateString(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+function _getLendingSuspensionStatus(settings = _sysSettings, now = new Date()) {
+  const manualUntil = settings.lendingSuspendedUntil || '';
+  const manualActive = !!settings.lendingSuspended &&
+    (!/^\d{4}-\d{2}-\d{2}$/.test(manualUntil) || manualUntil >= _studentDateString(now));
+  const automaticUntil = settings.overdueLendingSuspendedUntil || '';
+  const automaticEnd = Date.parse(automaticUntil);
+  const automaticActive = Number.isFinite(automaticEnd) && automaticEnd > now.getTime();
+  if (!manualActive && !automaticActive) return { active: false, until: '' };
+  if (manualActive && (!manualUntil || !/^\d{4}-\d{2}-\d{2}$/.test(manualUntil))) {
+    return { active: true, until: '' };
+  }
+  if (!manualActive) return { active: true, until: automaticUntil };
+
+  const [year, month, day] = manualUntil.split('-').map(Number);
+  const manualEnd = new Date(year, month - 1, day, 23, 59, 59, 999).getTime();
+  return {
+    active: true,
+    until: automaticActive && automaticEnd > manualEnd ? automaticUntil : manualUntil
+  };
+}
+
 function _isLendingSuspensionActive(settings = _sysSettings, now = new Date()) {
-  if (!settings.lendingSuspended) return false;
-  const until = settings.lendingSuspendedUntil;
-  return !/^\d{4}-\d{2}-\d{2}$/.test(until || '') || until >= _studentDateString(now);
+  return _getLendingSuspensionStatus(settings, now).active;
 }
 
 function _formatSuspensionEndDate(until) {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(until || '');
-  if (!match) return '';
-  const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
-  const date = new Date(Date.UTC(year, month - 1, day));
-  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return '';
-  return `${year}年${month}月${day}日`;
+  if (match) {
+    const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return '';
+    return `${year}年${month}月${day}日`;
+  }
+  const date = new Date(until || '');
+  if (Number.isNaN(date.getTime())) return '';
+  if (date.getHours() === 0 && date.getMinutes() === 0
+    && date.getSeconds() === 0 && date.getMilliseconds() === 0) {
+    date.setDate(date.getDate() - 1);
+  }
+  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+}
+
+function _buildCheckoutPolicy(settings = _sysSettings, now = new Date()) {
+  const settingInt = (value, fallback, min, max) => {
+    const number = Number(value);
+    return Number.isFinite(number)
+      ? Math.min(max, Math.max(min, Math.trunc(number)))
+      : fallback;
+  };
+  const hour = settingInt(settings.returnDeadlineHour, 17, 0, 23);
+  const minute = settingInt(settings.returnDeadlineMinute, 0, 0, 59);
+  const graceMinutes = settingInt(settings.gracePeriodMinutes, 0, 0, 1440);
+  const deadline = new Date(now);
+  deadline.setHours(hour, minute, 0, 0);
+  if (deadline.getTime() <= now.getTime()) deadline.setDate(deadline.getDate() + 1);
+  deadline.setMinutes(deadline.getMinutes() + graceMinutes);
+
+  const weekday = ['日', '月', '火', '水', '木', '金', '土'][deadline.getDay()];
+  const deadlineLabel = `${deadline.getFullYear()}年${deadline.getMonth() + 1}月${deadline.getDate()}日（${weekday}）${String(deadline.getHours()).padStart(2, '0')}:${String(deadline.getMinutes()).padStart(2, '0')}`;
+  const threshold = settingInt(settings.blThreshold, 1, 1, 10);
+  const durationMonths = settingInt(settings.blDuration, 1, 1, 12);
+  const firstPenalty = threshold > 1
+    ? `延滞1回ごとに1か月停止。累積${threshold}回でブラックリスト登録・${durationMonths}か月停止`
+    : `延滞1回でブラックリスト登録・${durationMonths}か月停止`;
+  const repeatPenalty = settings.blReoffense === 'permanent'
+    ? `累積${threshold * 2}回で無期限停止`
+    : `累積${threshold * 2}回で${durationMonths * 2}か月停止`;
+  const personalRule = `${firstPenalty}。再発時は${repeatPenalty}。`;
+  const globalEnabled = settings.overdueGlobalSuspensionEnabled === true;
+  const globalDays = settingInt(settings.overdueGlobalSuspensionDays, 7, 1, 365);
+
+  return {
+    deadlineLabel,
+    personalRule,
+    globalEnabled,
+    globalRule: `延滞発生時、新規貸出を全体で${globalDays}日停止します。`,
+    signature: JSON.stringify({
+      deadlineLabel,
+      threshold,
+      durationMonths,
+      reoffense: settings.blReoffense === 'permanent' ? 'permanent' : 'double',
+      globalEnabled,
+      globalDays
+    })
+  };
+}
+
+function _getCheckoutIdentitySettingsSignature() {
+  return JSON.stringify({
+    checkoutFields: _sysSettings.checkoutFields,
+    returnVerify: _sysSettings.returnVerify,
+    returnVerifyMethod: _sysSettings.returnVerifyMethod || 'dob',
+    checkoutSteps: _checkoutSteps,
+    emailPatterns: (_sysSettings.emailPatterns || []).map(pattern => ({
+      label: pattern.label,
+      template: pattern.template,
+      length: pattern.length,
+      inputType: pattern.inputType
+    }))
+  });
+}
+
+function updateCheckoutConsentState() {
+  const consent = document.getElementById('checkout-policy-consent');
+  const button = document.getElementById('checkout-confirm-btn');
+  if (button) {
+    button.disabled = _processing || !_checkoutPolicySettingsLoaded || !consent || !consent.checked;
+  }
+}
+
+function _resetCheckoutConsent() {
+  const consent = document.getElementById('checkout-policy-consent');
+  if (consent) consent.checked = false;
+  updateCheckoutConsentState();
+}
+
+function _renderCheckoutPolicy() {
+  const deadline = document.getElementById('checkout-policy-deadline');
+  const personal = document.getElementById('checkout-policy-personal');
+  const globalRow = document.getElementById('checkout-policy-global-row');
+  const globalRule = document.getElementById('checkout-policy-global');
+  const status = document.getElementById('checkout-policy-status');
+  const consent = document.getElementById('checkout-policy-consent');
+  const card = document.getElementById('checkout-policy-title')?.parentElement;
+  if (!deadline || !personal || !globalRow || !globalRule || !consent || !card) return;
+
+  const available = _checkoutPolicySettingsLoaded;
+  card.style.display = '';
+  deadline.parentElement.style.display = available ? '' : 'none';
+  personal.parentElement.style.display = available ? '' : 'none';
+  if (status) {
+    status.style.display = available ? 'none' : 'block';
+    status.textContent = available ? '' : '貸出ルールを読み込めません。接続を確認して、もう一度お試しください。';
+  }
+  consent.disabled = !available;
+  if (!available) {
+    globalRow.style.display = 'none';
+    _resetCheckoutConsent();
+    return;
+  }
+
+  const policy = _buildCheckoutPolicy();
+  deadline.textContent = policy.deadlineLabel;
+  personal.textContent = policy.personalRule;
+  globalRule.textContent = policy.globalRule;
+  globalRow.style.display = policy.globalEnabled ? 'grid' : 'none';
+  if (_checkoutPolicySignature !== policy.signature) {
+    _checkoutPolicySignature = policy.signature;
+    _resetCheckoutConsent();
+  } else {
+    updateCheckoutConsentState();
+  }
+}
+
+// 停止画面の説明文を文単位で表示する。日本語は語中で折り返されるため、
+// 1366×768 のカード幅でも「通常どおり」などが分割されないようにする。
+function _setSystemStatusMessageLines(element, lines) {
+  if (!element) return;
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    element.textContent = (lines || []).filter(Boolean).join('');
+    return;
+  }
+  element.replaceChildren(...lines.filter(Boolean).map(text => {
+    const span = document.createElement('span');
+    span.className = 'system-status-line';
+    span.textContent = text;
+    return span;
+  }));
 }
 
 function _updateLendingSuspensionNotice() {
   const overlay = document.getElementById('lending-suspended-overlay');
   if (!overlay) return;
   const topPage = document.getElementById('page-top');
-  const active = _isLendingSuspensionActive() && !_sysSettings.maintenanceMode
+  const suspension = _getLendingSuspensionStatus();
+  // テストモードでは貸出休止中でも動作確認ができるよう、停止画面は出さない。
+  const active = suspension.active && !_sysSettings.maintenanceMode
+    && _sysSettings.testMode !== true
     && !!topPage && topPage.classList.contains('active');
-  overlay.style.display = active ? 'flex' : 'none';
+  _setSystemStatusOverlay('lending-suspended-overlay', active);
+  const loansFresh = _areLoansFresh();
+  const hasReturnableLoans = loansFresh && _hasFreshReturnableLoans();
+  overlay.classList.toggle('no-returnable-loans', loansFresh && !hasReturnableLoans);
   const message = document.getElementById('lending-suspended-msg');
   if (message) {
-    const endDate = _formatSuspensionEndDate(_sysSettings.lendingSuspendedUntil);
-    message.textContent = endDate
-      ? `貸出は${endDate}まで休止しています。お持ちの端末の返却は通常どおり行えます。`
-      : '貸出を休止しています。お持ちの端末の返却は通常どおり行えます。';
+    const endDate = _formatSuspensionEndDate(suspension.until);
+    const suspensionMessage = endDate
+      ? `貸出は${endDate}まで休止しています。`
+      : '貸出を休止しています。';
+    const messageLines = [suspensionMessage];
+    if (loansFresh) {
+      messageLines.push(hasReturnableLoans
+        ? 'お持ちの端末の返却は通常どおり行えます。'
+        : '現在、返却する端末はありません。');
+    }
+    _setSystemStatusMessageLines(message, messageLines);
+  }
+  const returnButton = overlay.querySelector('.lending-suspended-return-btn');
+  const note = document.getElementById('lending-suspended-note');
+  if (returnButton) {
+    returnButton.disabled = !hasReturnableLoans;
+    if (note) {
+      note.textContent = !loansFresh
+        ? '貸出状況を確認しています。'
+        : '再開予定は、学校からのお知らせをご確認ください。';
+    }
   }
 }
 
@@ -889,6 +1240,12 @@ window.addEventListener('load', async () => {
   initDobKeypad('co-dob');
   initDobPicker('rc-dob');
   initDobKeypad('rc-dob');
+  _initAttendanceKeypad();
+  _handleReturnAuthControls();
+  document.getElementById('co-class-options')?.addEventListener('click', event => {
+    const button = event.target.closest('[data-class]');
+    if (button) selectClass(button.dataset.class, true);
+  });
   _initDoorGrid();
 
   // 貸出ステップ入力：名前欄・学籍番号欄でEnterキーを押したら次のステップへ進む
@@ -971,42 +1328,41 @@ window.addEventListener('load', async () => {
   // 目立たないよう、CSS側でトランジションを無効化してある。
   document.body.classList.add('is-app-ready');
 
-  let _lastSettingsUpdatedAt = null;
-  setInterval(async () => {
+  setInterval(() => {
     _updateLendingSuspensionNotice();
-    if (typeof _updateActionCards === 'function') _updateActionCards();
-    try {
-      const res = await fetch(`${ARDUINO_SERVER}/settings/meta?_t=${Date.now()}`);
-      const meta = await res.json();
-      if (meta.ok && meta.updatedAt && meta.updatedAt !== _lastSettingsUpdatedAt) {
-        _lastSettingsUpdatedAt = meta.updatedAt;
-        await fetchSettings();
-        applySettingsToUI();
-      }
-      if (!_lastSettingsUpdatedAt && meta.updatedAt) {
-        _lastSettingsUpdatedAt = meta.updatedAt;
-      }
-    } catch (_) { }
-  }, 30000);
+  }, 5000);
 
   setInterval(() => {
     const topPage = document.getElementById('page-top');
     if (topPage && topPage.classList.contains('active')) {
-      refreshDoorGrid().catch(() => { });
+      refreshDoorGrid().catch(error => console.error('[DoorGrid] 定期更新に失敗しました:', error));
     }
   }, 3000);
 
   setInterval(() => {
     const topPage = document.getElementById('page-top');
-    if (topPage && topPage.classList.contains('active') && typeof _isGasOnCooldown === 'function' && _isGasOnCooldown()) {
-      updateStatusBanner();
+    if (topPage && topPage.classList.contains('active')) {
+      _updateActionCards();
+      _updateDailyCheckoutNotice();
+      if (typeof _isGasOnCooldown === 'function' && _isGasOnCooldown()) updateStatusBanner();
     }
   }, 1000);
+
+  setInterval(async () => {
+    const topPage = document.getElementById('page-top');
+    if (!topPage || !topPage.classList.contains('active')) return;
+    try {
+      await syncLoans();
+      updateStatusBanner();
+    } catch (error) {
+      console.error('[BackgroundSync] 貸出状況の定期更新に失敗しました:', error);
+    }
+  }, 15000);
 
   // キオスク運用ではページ再読み込みがほぼ発生しないため、起動時だけでなく
   // 定期的にも保留中の返却の再送を試みる(ネットワーク瞬断からの自動復旧)。
   setInterval(() => {
-    _retryPendingReturns().catch(() => { });
+    _retryPendingReturns().catch(error => console.error('[PendingReturn] 定期再送に失敗しました:', error));
   }, 60000);
 
   _initTopSse();
@@ -1016,7 +1372,48 @@ window.addEventListener('load', async () => {
 let _topSse = null;
 let _sseRetryDelay = 1000;
 let _sseReconnectTimer = null;
+let _lastSettingsUpdatedAt = null;
+let _settingsRefreshPromise = null;
 const SSE_MAX_RETRY = 30000;
+
+async function _refreshSettingsIfUpdated(updatedAt) {
+  if (typeof updatedAt !== 'string' || !updatedAt || updatedAt === _lastSettingsUpdatedAt) return;
+  if (_settingsRefreshPromise) return _settingsRefreshPromise;
+
+  _settingsRefreshPromise = (async () => {
+    if (await fetchSettings()) {
+      _lastSettingsUpdatedAt = _sysSettings.settingsUpdatedAt || updatedAt;
+      applySettingsToUI();
+    }
+  })();
+  try {
+    await _settingsRefreshPromise;
+  } finally {
+    _settingsRefreshPromise = null;
+  }
+}
+
+function _applyTestScenarioState(state) {
+  const next = {
+    scenario: typeof state?.scenario === 'string' ? state.scenario : 'none',
+    pageId: typeof state?.pageId === 'string' ? state.pageId : ''
+  };
+  const previous = JSON.stringify(_sysSettings.testScenario || { scenario: 'none', pageId: '' });
+  _sysSettings.testScenario = next;
+  if (typeof setTestModeScenario === 'function') setTestModeScenario(next);
+  if (previous === JSON.stringify(next)) return;
+
+  if (next.scenario !== 'overdue' &&
+      window._selectedLoan && window._selectedLoan.isTestScenarioLoan === true) {
+    window._selectedLoan = null;
+    goTo('top', true);
+  }
+  syncLoans().then(result => {
+    if (!result.loansFresh) return;
+    updateStatusBanner();
+    if (isPageActive('return-select')) renderReturnList();
+  }).catch(error => console.warn('テストシナリオ後の貸出情報更新に失敗しました:', error));
+}
 
 function _initTopSse() {
   if (!window.EventSource) return;
@@ -1043,9 +1440,31 @@ function _initTopSse() {
           _handleArduinoDisconnectedDuringCheckout();
         }
         if (typeof _updateActionCards === 'function') _updateActionCards();
-        refreshDoorGrid().catch(() => { });
+        refreshDoorGrid().catch(error => console.error('[DoorGrid] SSE受信後の更新に失敗しました:', error));
+      } else if (data.type === 'settings_changed') {
+        if (typeof setTestModeScenario === 'function' && data.testScenario) {
+          _applyTestScenarioState(data.testScenario);
+        }
+        if (typeof data.maintenanceMode === 'boolean' &&
+            typeof data.lendingSuspended === 'boolean' &&
+            typeof data.lendingSuspendedUntil === 'string' &&
+            typeof data.overdueLendingSuspendedUntil === 'string') {
+          _applyOperatingModeSettings(data);
+        }
+        if (typeof data.testMode === 'boolean' && data.testMode !== _sysSettings.testMode) {
+          _sysSettings.testMode = data.testMode;
+          _updateActionCards();
+          _updateDailyCheckoutNotice();
+        }
+        _refreshSettingsIfUpdated(data.settingsUpdatedAt)
+          .catch(error => console.warn('SSE経由の設定更新に失敗しました:', error));
+      } else if (data.type === 'test_scenario_changed' &&
+          typeof setTestModeScenario === 'function') {
+        _applyTestScenarioState({ scenario: data.scenario, pageId: data.pageId || '' });
       }
-    } catch (err) { }
+    } catch (err) {
+      console.warn('[TopSSE] イベントの処理に失敗しました:', err);
+    }
   };
   _topSse.onerror = () => {
     _topSse.close();
@@ -1069,54 +1488,148 @@ function _updateDoorCacheAndRender(deviceId, state) {
   }
 }
 
-let _syncLoansBusy = false;
+let _syncLoansPromise = null;
+function _projectKioskLoans(loans) {
+  if (!Array.isArray(loans)) return [];
+  return loans
+    .filter(loan => loan && typeof loan.id === 'string' && typeof loan.deviceId === 'string')
+    .map(loan => ({
+      id: loan.id,
+      deviceId: loan.deviceId,
+      name: typeof loan.name === 'string' ? loan.name : '',
+      maskedEmail: typeof loan.maskedEmail === 'string' ? loan.maskedEmail : '',
+      checkoutTime: typeof loan.checkoutTime === 'string' ? loan.checkoutTime : '',
+      dueTime: typeof loan.dueTime === 'string' ? loan.dueTime : '',
+      overdue: loan.overdue === true,
+      isTestScenarioLoan: loan.isTestScenarioLoan === true,
+      unlockAuthorized: loan.unlockAuthorized === true,
+      isPrepared: loan.isPrepared === true,
+      returnVerifyRequired: loan.returnVerifyRequired === true,
+      returnIdentityAvailable: loan.returnIdentityAvailable === true
+    }));
+}
+
+function _getReturnableLoans(loans) {
+  if (!Array.isArray(loans)) return [];
+  return loans.filter(loan => !loan.isPrepared || loan.unlockAuthorized);
+}
+
+function _areLoansFresh(now = Date.now()) {
+  return typeof store !== 'undefined'
+    && Number.isFinite(store.loansFreshAt)
+    && store.loansFreshAt > 0
+    && now - store.loansFreshAt <= 45000;
+}
+
+function _hasFreshReturnableLoans(now = Date.now()) {
+  return _areLoansFresh(now) && _getReturnableLoans(store.loans).length > 0;
+}
+
+function _projectKioskFailures(failures) {
+  if (!Array.isArray(failures)) return [];
+  return failures
+    .filter(failure => failure && typeof failure.deviceId === 'string' && failure.status === '故障中')
+    .map(failure => ({ deviceId: failure.deviceId, status: '故障中' }));
+}
+
 async function syncLoans() {
-  if (_syncLoansBusy) return;
-  _syncLoansBusy = true;
+  if (_syncLoansPromise) return _syncLoansPromise;
+
+  _syncLoansPromise = (async () => {
+    const state = { loansFresh: false, failuresFresh: false };
+    let settingsUpdatedAt = null;
+    const loadLoans = async () => {
+      try {
+        const result = await gasCall('getKioskLoans');
+        if (!result || result.success !== true || !Array.isArray(result.loans)) {
+          throw new Error('貸出情報の応答形式が正しくありません');
+        }
+        settingsUpdatedAt = result.settingsUpdatedAt;
+        const loans = _projectKioskLoans(result.loans);
+        if (loans.length !== result.loans.length
+          || result.loans.some(loan => typeof loan.isPrepared !== 'boolean'
+            || typeof loan.unlockAuthorized !== 'boolean')) {
+          throw new Error('貸出情報に不正な記録、または復旧判定情報が不足しています');
+        }
+        store.loans = loans;
+        store.loansFreshAt = Date.now();
+        state.loansFresh = true;
+        if (typeof _saveCache === 'function') _saveCache(CACHE_KEYS.loans, store.loans);
+      } catch (e) {
+        store.loansFreshAt = 0;
+        if (!e._gasCooldown) console.warn('貸出データ読み込み失敗:', e);
+        if (typeof _loadCache === 'function' && typeof CACHE_KEYS !== 'undefined') {
+          const cachedLoans = _loadCache(CACHE_KEYS.loans);
+          if (cachedLoans && Array.isArray(cachedLoans.data)) {
+            store.loans = _projectKioskLoans(cachedLoans.data);
+            if (typeof _saveCache === 'function') _saveCache(CACHE_KEYS.loans, store.loans);
+          }
+        }
+      }
+    };
+    const loadFailures = async () => {
+      try {
+        const result = await gasCall('getKioskFailures');
+        if (!result || result.success !== true || !Array.isArray(result.failures)) {
+          throw new Error('故障情報の応答形式が正しくありません');
+        }
+        store.failures = _projectKioskFailures(result.failures);
+        state.failuresFresh = true;
+        if (typeof _saveCache === 'function') _saveCache(CACHE_KEYS.failures, store.failures);
+      } catch (e) {
+        if (!e._gasCooldown) console.warn('故障データ読み込み失敗:', e);
+        if (typeof _loadCache === 'function' && typeof CACHE_KEYS !== 'undefined') {
+          const cachedFailures = _loadCache(CACHE_KEYS.failures);
+          if (cachedFailures && Array.isArray(cachedFailures.data)) {
+            store.failures = _projectKioskFailures(cachedFailures.data);
+            if (typeof _saveCache === 'function') _saveCache(CACHE_KEYS.failures, store.failures);
+          }
+        }
+      }
+    };
+    await Promise.all([loadLoans(), loadFailures()]);
+    await _refreshSettingsIfUpdated(settingsUpdatedAt);
+    if (typeof _updateDailyCheckoutNotice === 'function') _updateDailyCheckoutNotice();
+    if (typeof _updateLendingSuspensionNotice === 'function') _updateLendingSuspensionNotice();
+    return state;
+  })();
+
   try {
-    const [resL, resF] = await Promise.all([
-      gasCall('getLoans'),
-      gasCall('getFailures')
-    ]);
-    if (resL.success) store.loans = resL.loans || [];
-    if (resF.success) store.failures = resF.failures || [];
-    if (typeof _saveCache === 'function') {
-      _saveCache(CACHE_KEYS.loans, store.loans);
-      _saveCache(CACHE_KEYS.failures, store.failures);
-    }
-  } catch (e) {
-    if (!e._gasCooldown) {
-      console.warn('貸出・故障データ読み込み失敗:', e);
-    }
-    if (typeof _loadCache === 'function' && typeof CACHE_KEYS !== 'undefined') {
-      const cachedLoans = _loadCache(CACHE_KEYS.loans);
-      const cachedFailures = _loadCache(CACHE_KEYS.failures);
-      if (cachedLoans && cachedLoans.data) store.loans = cachedLoans.data;
-      if (cachedFailures && cachedFailures.data) store.failures = cachedFailures.data;
-    }
+    return await _syncLoansPromise;
   } finally {
-    _syncLoansBusy = false;
+    _syncLoansPromise = null;
   }
 }
 
 async function goToCheckout() {
   if (_processing) return;
   vibrate(20);
+  // テストモードは「貸出休止中」「メンテナンス中」「Arduino切断」などの運用状態に
+  // 関係なく動作確認できる必要があるため、これらによる停止は本番モードだけに適用する
+  // （カードの有効/無効を決める ui.js の _updateActionCards と同じ扱いにそろえる）。
+  const testMode = _sysSettings.testMode === true;
   if (typeof _isFullyConnected === 'function' && !_isFullyConnected()) {
     showCustomAlert('お知らせ', 'サーバーに接続されていないため、貸出は利用できません。');
     return;
   }
-  if (typeof _connState !== 'undefined' && _connState.arduino === false) {
+  if (!testMode && typeof _connState !== 'undefined' && _connState.arduino === false) {
     showCustomAlert('お知らせ', 'Arduino（施錠装置）が接続されていないため、現在貸出はご利用いただけません。しばらくお待ちいただくか、係の先生にお知らせください。');
     return;
   }
-  if (_sysSettings.maintenanceMode) {
+  if (!testMode && _sysSettings.maintenanceMode) {
     showCustomAlert('お知らせ', 'ただいまシステムメンテナンス中のため、ご利用いただけません。');
     return;
   }
-  if (_isLendingSuspensionActive()) {
-    const endDate = _formatSuspensionEndDate(_sysSettings.lendingSuspendedUntil);
+  if (!testMode && _isLendingSuspensionActive()) {
+    const endDate = _formatSuspensionEndDate(_getLendingSuspensionStatus().until);
     showCustomAlert('お知らせ', `現在、端末の貸出を休止しています${endDate ? `（${endDate}まで）` : ''}。`);
+    return;
+  }
+  const cutoffMessage = _sysSettings.testMode === true ? '' : (typeof _getDailyCheckoutCutoffMessage === 'function'
+    ? _getDailyCheckoutCutoffMessage()
+    : '');
+  if (cutoffMessage) {
+    showCustomAlert('本日の貸出受付は終了しました', `${cutoffMessage} 返却は通常どおりご利用いただけます。`);
     return;
   }
   // 空き0台なら入力画面・カメラ録画に進まず、他の休止と同じアラートで止める。
@@ -1124,23 +1637,50 @@ async function goToCheckout() {
     showCustomAlert('お知らせ', '現在、貸出できる端末がありません。返却されるまでしばらくお待ちください。');
     return;
   }
-  showLoading('カメラ準備中...');
+  // 孤立録画のクリーンアップ（録画中の場合のみ。通常は不要なため先に判定して遷移をブロックしない）
   if (CameraModule.isRecording()) {
+    showLoading('カメラ準備中...');
     await CameraModule.stopAndDeleteRecording('orphan');
+    hideLoading();
   }
-  goTo('checkout');
+  _setCheckoutRecordingNotice('本人確認の映像を準備中（音声なし）', '扉が閉まると保存されます');
+  // フォームを遷移前に組み立て、画面表示後のDOM更新によるガタつきを防ぐ。
+  // ローディングオーバーレイは表示せず直接ページ遷移することで、
+  // ローディング→フェードイン→ローディング消滅 という多段階変化によるガタつきを解消する。
+  // カメラ初期化は遷移完了後に行い、getUserMedia がアニメーションを妨げないようにする。
   initCheckoutSteps();
+  const activation = goTo('checkout');
+  await activation;
+  // ページ遷移完了後にカメラを起動。時間がかかる場合のみ共通ローディングを表示する。
+  showLoading('カメラ準備中...');
   try {
-    await CameraModule.startRecording({
+    const recordingStarted = await CameraModule.startRecording({
       action: 'checkout_form',
       kind: 'checkout', // 録画の種別（貸出）を明示する
       startedAt: new Date().toISOString(),
     }, 'checkout');
+    if (!recordingStarted) {
+      _setCheckoutRecordingNotice('録画を開始できませんでした', '管理者にお知らせください');
+      showFlash('checkout', 'error', '録画を開始できませんでした。手続きは続けられますが管理者にお知らせください。');
+    } else {
+      _setCheckoutRecordingNotice('本人確認のため映像のみ録画中（音声なし）', '扉が閉まると保存されます');
+    }
   } catch (e) {
     console.warn('録画開始失敗:', e);
+    _setCheckoutRecordingNotice('録画を開始できませんでした', '管理者にお知らせください');
+    showFlash('checkout', 'error', '録画を開始できませんでした。手続きは続けられますが管理者にお知らせください。');
   } finally {
     hideLoading();
   }
+}
+
+function _setCheckoutRecordingNotice(status, detail) {
+  const notice = document.getElementById('checkout-rec-notice');
+  const statusElement = document.getElementById('checkout-rec-notice-text');
+  const detailElement = document.getElementById('checkout-rec-notice-sub');
+  if (notice) notice.style.display = 'flex';
+  if (statusElement) statusElement.textContent = status;
+  if (detailElement) detailElement.textContent = detail;
 }
 
 // 貸出フォーム入力中（端末をまだ確保していない段階）にArduinoが切断された場合、
@@ -1159,7 +1699,8 @@ function _handleArduinoDisconnectedDuringCheckout() {
 
   vibrate([80, 40, 80]);
   if (typeof CameraModule !== 'undefined' && CameraModule.isRecording && CameraModule.isRecording()) {
-    CameraModule.stopAndDeleteRecording('arduino_disconnected').catch(() => { });
+    CameraModule.stopAndDeleteRecording('arduino_disconnected')
+      .catch(error => console.warn('切断時の録画削除に失敗しました:', error));
   }
   showCustomAlert(
     '貸出を中止しました',
@@ -1176,8 +1717,26 @@ async function goToReturn() {
     showCustomAlert('お知らせ', 'サーバーに接続されていないため、返却は利用できません。');
     return;
   }
-  if (_sysSettings.maintenanceMode) {
+  // テストモードはメンテナンス中でも返却動作を確認できるよう停止しない。
+  if (_sysSettings.testMode !== true && _sysSettings.maintenanceMode) {
     showCustomAlert('お知らせ', 'ただいまシステムメンテナンス中のため、ご利用いただけません。');
+    return;
+  }
+  showLoading('確認中...', '貸出状況を取得しています');
+  let syncState;
+  try {
+    syncState = await syncLoans();
+  } catch (e) {
+    console.error('返却前の貸出状況確認に失敗しました:', e);
+  } finally {
+    hideLoading();
+  }
+  if (!syncState || !syncState.loansFresh) {
+    showCustomAlert('お知らせ', '貸出状況を確認できませんでした。接続を確認して、もう一度お試しください。');
+    return;
+  }
+  if (_getReturnableLoans(store.loans).length === 0) {
+    showCustomAlert('お知らせ', '現在、返却する端末はありません。');
     return;
   }
   goTo('return-select');
@@ -1185,50 +1744,94 @@ async function goToReturn() {
 
 /* ==========================================================================
    貸出フォーム：ステップ入力ウィザード
-   （名前 → メールアドレス → 生年月日 を1画面1項目ずつ入力させる）
+   （名前 → 学生情報 → メールアドレスを1画面1項目ずつ入力させる）
    ========================================================================== */
 
 const CHECKOUT_STEP_ROW_ID = {
   name: 'row-co-name',
-  grade: 'row-co-grade',
-  email: 'row-co-email',
+  student: 'row-co-grade',
   dob: 'row-co-dob',
+  email: 'row-co-email',
 };
 
 const CHECKOUT_STEP_LABEL = {
   name: 'お名前を入力してください',
-  grade: '学年を選択してください',
+  student: '学年・学級・出席番号を入力してください',
+  dob: '生年月日を入力してください',
   email: '学籍番号を入力してください',
-  dob: '生年月日を入力してください（本人確認）',
 };
 
-let _checkoutSteps = ['name', 'grade', 'email', 'dob'];
+let _checkoutSteps = ['name', 'student', 'email'];
 let _checkoutStepIndex = 0;
 
 function _computeCheckoutSteps() {
+  const directEmailMode = _sysSettings.checkoutFields === 'email_dob_manual';
+  const returnVerify = _sysSettings.returnVerify === true;
+  const verificationMethod = _sysSettings.returnVerifyMethod || 'dob';
+  const verifyByStudentEmail = returnVerify && verificationMethod === 'student_email';
   const steps = [];
-  const showName = (_sysSettings.checkoutFields === 'all' || _sysSettings.checkoutFields === 'name');
-  const showEmail = (_sysSettings.checkoutFields === 'all' || _sysSettings.checkoutFields === 'email_dob');
-  // 学年（メールパターン）選択は、選べる学年が2つ以上ある場合だけ独立したステップにする。
-  // 1つしか設定されていない場合はそれを自動選択し、わざわざ聞かない。
+  const fields = _sysSettings.checkoutFields || 'all';
+  const showName = verifyByStudentEmail || (fields === 'all' || fields === 'name');
+  const showEmail = verifyByStudentEmail || (fields === 'all'
+    || _sysSettings.checkoutFields === 'email_dob'
+    || directEmailMode);
   const patternCount = (_sysSettings.emailPatterns || []).length;
-  const showGrade = showEmail && patternCount > 1;
-  const showDob = !!_sysSettings.returnVerify;
+  const showStudentInfo = showEmail && ((!directEmailMode && patternCount > 0) || verifyByStudentEmail);
   if (showName) steps.push('name');
-  if (showGrade) steps.push('grade');
+  if (showStudentInfo) steps.push('student');
+  if (returnVerify && verificationMethod === 'dob') steps.push('dob');
   if (showEmail) steps.push('email');
-  if (showDob) steps.push('dob');
   return steps.length ? steps : ['name'];
 }
 
 // checkout画面に入る際に呼び出し、ステップを最初(お名前)からやり直す
+function configureCheckoutEmailInput() {
+  const directEmailMode = _sysSettings.checkoutFields === 'email_dob_manual';
+  const input = document.getElementById('co-email-part');
+  const pad = document.getElementById('co-email-keypad');
+  const prefix = document.getElementById('co-email-prefix');
+  const suffix = document.getElementById('co-email-suffix');
+  if (input) {
+    if (directEmailMode) {
+      input.removeAttribute('readonly');
+      input.removeAttribute('pattern');
+      input.type = 'email';
+      input.inputMode = 'email';
+      input.maxLength = 254;
+      input.placeholder = 'name@example.com';
+      input.autocomplete = 'email';
+      input.setAttribute('aria-label', 'メールアドレス');
+    } else {
+      input.setAttribute('readonly', '');
+      input.type = 'text';
+      input.inputMode = 'none';
+      input.maxLength = _selectedEmailPattern ? _selectedEmailPattern.length : 4;
+      input.placeholder = '----';
+      input.autocomplete = 'off';
+      input.setAttribute('aria-label', '学籍番号');
+    }
+  }
+  if (directEmailMode) {
+    if (prefix) prefix.textContent = '';
+    if (suffix) suffix.textContent = '';
+  }
+  if (pad) pad.style.display = directEmailMode ? 'none' : '';
+  if (directEmailMode) {
+    const group = document.querySelector('.email-input-group');
+    if (group) group.classList.remove('email-input-group--full');
+  }
+  updateEmailHint();
+}
+
 function initCheckoutSteps() {
+  _lastCheckoutStepIndex = -1;
   // 前の生徒が選んだ学年が残らないよう、毎回1年生（先頭のパターン）にリセットしてから開始する
   resetGradeSelection();
   // 名前の文字種タブも前の生徒の状態を引き継がないよう、毎回ひらがなに戻す
   if (typeof resetNameKeyboardMode === 'function') resetNameKeyboardMode();
   _checkoutSteps = _computeCheckoutSteps();
   _checkoutStepIndex = 0;
+  resetDobPickerInput('co-dob');
   renderCheckoutStep();
 }
 
@@ -1237,12 +1840,25 @@ function initCheckoutSteps() {
 // 別に追跡する。validateCheckoutStep('grade')（＝「次へ」ボタン）で参照する。
 let _gradePickedByUser = false;
 
-// 学年選択を初期状態（先頭＝1年生想定）に戻す
+// 学年選択を初期状態（未選択）に戻す
+// 以前は先頭（1年生）を自動選択していたが、生徒が自分で意識して
+// 選択することで誤送信を防ぐため、未選択状態で開始するよう変更。
 function resetGradeSelection() {
   _selectedEmailPattern = null;
   _gradePickedByUser = false;
-  const patterns = _sysSettings.emailPatterns || [];
-  if (patterns.length > 0) selectEmailPattern(0);
+  // チップの active クラスを全て外して未選択状態を見せる
+  document.querySelectorAll('.email-chip').forEach(chip => chip.classList.remove('active'));
+  // 学籍番号入力欄もリセット
+  const prefixEl = document.getElementById('co-email-prefix');
+  const suffixEl = document.getElementById('co-email-suffix');
+  const partEl = document.getElementById('co-email-part');
+  if (prefixEl) prefixEl.textContent = '';
+  if (suffixEl) suffixEl.textContent = '';
+  if (partEl) {
+    partEl.value = '';
+    partEl.placeholder = _sysSettings.checkoutFields === 'email_dob_manual' ? 'name@example.com' : '----';
+  }
+  _resetStudentInfo();
 }
 
 // 設定変更などで表示項目が変わったときの再計算。既に入力を始めている場合、
@@ -1285,7 +1901,11 @@ function renderCheckoutStep() {
   });
 
   const labelEl = document.getElementById('checkout-section-label');
-  if (labelEl) labelEl.textContent = CHECKOUT_STEP_LABEL[currentStepId] || '利用者情報';
+  if (labelEl) {
+    labelEl.textContent = currentStepId === 'email' && _sysSettings.checkoutFields === 'email_dob_manual'
+      ? 'メールアドレスを入力してください'
+      : CHECKOUT_STEP_LABEL[currentStepId] || '利用者情報';
+  }
 
   const backBtn = document.querySelector('#page-checkout .back-btn');
   if (backBtn) {
@@ -1310,7 +1930,6 @@ function renderCheckoutStep() {
   const btn = document.getElementById('checkout-btn');
   if (btn) {
     btn.innerHTML = isLastStep ? BTN_HTML.checkout : BTN_HTML.checkoutNext;
-    btn.onclick = isLastStep ? doCheckout : checkoutGoNext;
   }
 
   requestAnimationFrame(() => {
@@ -1319,8 +1938,19 @@ function renderCheckoutStep() {
       document.getElementById(family ? 'co-given-name' : 'co-family-name')?.focus({ preventScroll: true });
     } else if (currentStepId === 'email') {
       document.getElementById('co-email-part')?.focus({ preventScroll: true });
+    } else if (currentStepId === 'student') {
+      document.getElementById('co-attendance-number')?.focus({ preventScroll: true });
+    } else if (currentStepId === 'dob') {
+      document.getElementById('co-dob-part')?.focus({ preventScroll: true });
     }
   });
+}
+
+function checkoutButtonAction() {
+  if (_checkoutStepIndex >= _checkoutSteps.length - 1) {
+    return doCheckout();
+  }
+  checkoutGoNext();
 }
 
 function validateCheckoutStep(stepId) {
@@ -1336,26 +1966,47 @@ function validateCheckoutStep(stepId) {
     return true;
   }
 
-  if (stepId === 'grade') {
-    // resetGradeSelection() が先頭パターンを自動選択するため、「選択されて
-    // いること」だけではチェックを通らない。ユーザーが自分で学年を選んで
-    // タップした場合のみ有効とする（学年チップ → 「次へ」ボタン、の2段構え）。
+  if (stepId === 'student') {
     if (!_selectedEmailPattern || !_gradePickedByUser) {
       vibrate(80);
       showFlash('checkout', 'error', '学年を選択してください');
       return false;
     }
+    if (!_selectedClass || !_classPickedByUser) {
+      vibrate(80);
+      showFlash('checkout', 'error', '学級を選択してください');
+      return false;
+    }
+    const attendanceInput = document.getElementById('co-attendance-number');
+    const attendanceNumber = _normalizeAttendanceNumber(attendanceInput ? attendanceInput.value : '');
+    if (!attendanceNumber) {
+      vibrate(80);
+      showFlash('checkout', 'error', '出席番号を1〜99の数字で入力してください');
+      return false;
+    }
+    if (attendanceInput) attendanceInput.value = attendanceNumber;
     return true;
   }
 
   if (stepId === 'email') {
     const emailPart = document.getElementById('co-email-part')?.value?.trim() || '';
-    if (!emailPart) {
+    const directEmailMode = _sysSettings.checkoutFields === 'email_dob_manual';
+    if (_sysSettings.returnVerify === true && !directEmailMode && !_selectedEmailPattern) {
       vibrate(80);
-      showFlash('checkout', 'error', '学籍番号を入力してください');
+      showFlash('checkout', 'error', '学年に対応するメールアドレス形式が設定されていません');
       return false;
     }
-    if (_selectedEmailPattern && emailPart.length !== _selectedEmailPattern.length) {
+    if (!emailPart) {
+      vibrate(80);
+      showFlash('checkout', 'error', directEmailMode ? 'メールアドレスを入力してください' : '学籍番号を入力してください');
+      return false;
+    }
+    if (directEmailMode && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailPart)) {
+      vibrate(80);
+      showFlash('checkout', 'error', '正しいメールアドレスを入力してください');
+      return false;
+    }
+    if (!directEmailMode && _selectedEmailPattern && emailPart.length !== _selectedEmailPattern.length) {
       vibrate(80);
       showFlash('checkout', 'error', `学籍番号は${_selectedEmailPattern.length}桁で入力してください（${emailPart.length}桁）`);
       return false;
@@ -1364,10 +2015,9 @@ function validateCheckoutStep(stepId) {
   }
 
   if (stepId === 'dob') {
-    const dob = getDobValue('co-dob');
-    if (!dob) {
+    if (!getDobValue('co-dob')) {
       vibrate(80);
-      showFlash('checkout', 'error', '生年月日を選択してください');
+      showFlash('checkout', 'error', '正しい生年月日を8桁で入力してください');
       return false;
     }
     return true;
@@ -1401,7 +2051,13 @@ async function checkoutGoBack() {
   await backFromCheckout();
 }
 
-let _checkoutData = { name: '', email: '', dob: '' };
+let _checkoutData = { name: '', email: '', dob: '', grade: '', className: '', attendanceNumber: '' };
+
+function shouldLookupStudentDirectory(fullEmail, directEmailMode) {
+  const studentEmailVerification = _sysSettings.returnVerify === true
+    && _sysSettings.returnVerifyMethod === 'student_email';
+  return !!fullEmail && !directEmailMode && !studentEmailVerification;
+}
 
 async function doCheckout() {
   if (_processing) return;
@@ -1410,16 +2066,23 @@ async function doCheckout() {
 
   const nameParts = _getCheckoutNameParts();
   const emailPartEl = document.getElementById('co-email-part');
-  const name = _getCheckoutFullName();
+  const directEmailMode = _sysSettings.checkoutFields === 'email_dob_manual';
   const emailPart = emailPartEl ? emailPartEl.value.trim() : '';
-  const dob = getDobValue('co-dob');
+  const name = directEmailMode && !_checkoutSteps.includes('name')
+    ? emailPart
+    : _getCheckoutFullName();
+  const attendanceInput = document.getElementById('co-attendance-number');
+  const attendanceNumber = _normalizeAttendanceNumber(attendanceInput ? attendanceInput.value : '');
+  const studentInfoRequired = _checkoutSteps.includes('student');
 
   let fullEmail = '';
-  if (_selectedEmailPattern && emailPart) {
+  if (directEmailMode) {
+    fullEmail = emailPart;
+  } else if (_selectedEmailPattern && emailPart) {
     fullEmail = _selectedEmailPattern.template.replace('{{input}}', emailPart);
   }
 
-  if (_sysSettings.checkoutFields === 'all' || _sysSettings.checkoutFields === 'name') {
+  if (_checkoutSteps.includes('name')) {
     if (!nameParts.family || !nameParts.given) {
       const missingPart = nameParts.family ? '名' : '姓';
       document.getElementById(nameParts.family ? 'co-given-name' : 'co-family-name')?.focus({ preventScroll: true });
@@ -1429,28 +2092,51 @@ async function doCheckout() {
       return;
     }
   }
-  if (_sysSettings.checkoutFields === 'all' || _sysSettings.checkoutFields === 'email_dob') {
-    if (!emailPart) { vibrate(80); showFlash('checkout', 'error', '学籍番号を入力してください'); _processing = false; return; }
-    if (_selectedEmailPattern && emailPart.length !== _selectedEmailPattern.length) {
+  if (_checkoutSteps.includes('email')) {
+    if (!emailPart) {
+      vibrate(80);
+      showFlash('checkout', 'error', directEmailMode ? 'メールアドレスを入力してください' : '学籍番号を入力してください');
+      _processing = false;
+      return;
+    }
+    if (directEmailMode && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fullEmail)) {
+      vibrate(80); showFlash('checkout', 'error', '正しいメールアドレスを入力してください'); _processing = false; return;
+    }
+    if (!directEmailMode && _selectedEmailPattern && emailPart.length !== _selectedEmailPattern.length) {
       vibrate(80); showFlash('checkout', 'error', `学籍番号は${_selectedEmailPattern.length}桁で入力してください（${emailPart.length}桁）`); _processing = false; return;
     }
   }
 
-  if (_sysSettings.returnVerify && !dob) {
+  if (studentInfoRequired && (!_selectedEmailPattern || !_gradePickedByUser || !_selectedClass
+    || !_classPickedByUser || !attendanceNumber)) {
     vibrate(80);
-    showFlash('checkout', 'error', '生年月日を選択してください');
+    showFlash('checkout', 'error', '学年・学級・出席番号を確認してください');
     _processing = false;
     return;
   }
 
-  _checkoutData = { name, email: fullEmail, dob: _sysSettings.returnVerify ? dob : '' };
+  const dob = _checkoutSteps.includes('dob') ? getDobValue('co-dob') : '';
+  _checkoutData = {
+    name,
+    email: fullEmail,
+    dob,
+    grade: studentInfoRequired && _selectedEmailPattern ? _selectedEmailPattern.label : '',
+    className: studentInfoRequired ? _selectedClass : '',
+    attendanceNumber: studentInfoRequired ? attendanceNumber : '',
+  };
 
   const btn = document.getElementById('checkout-btn');
   setBtnLoading(btn, '照会中...');
-  showLoading('照会中...', '名簿データを確認しています', 'default', 40);
+  const shouldLookupStudent = shouldLookupStudentDirectory(fullEmail, directEmailMode);
+  showLoading(
+    shouldLookupStudent ? '照会中...' : '入力内容を確認中...',
+    shouldLookupStudent ? '名簿データを確認しています' : '貸出情報を確認しています',
+    'default',
+    40
+  );
 
   try {
-    if (fullEmail) {
+    if (shouldLookupStudent) {
       const res = await fetch(`${ARDUINO_SERVER}/students/lookup`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1462,8 +2148,6 @@ async function doCheckout() {
       } else if (_sysSettings.checkoutFields === 'email_dob') {
         vibrate([80, 40, 80]);
         const errMsg = data.error || '学生が見つかりませんでした';
-        // showLoading は body 全体を pointer-events:none にする。ダイアログの
-        // 操作を有効にするため、確認ダイアログを出す前に必ず解除しておく。
         hideLoading();
         const retry = await showCustomConfirm(
           '入力エラー',
@@ -1481,12 +2165,22 @@ async function doCheckout() {
 
     const confirmName = document.getElementById('co-confirm-name');
     const confirmEmail = document.getElementById('co-confirm-email');
-    const confirmDob = document.getElementById('co-confirm-dob');
+    const confirmStudentInfo = document.getElementById('co-confirm-student-info');
 
-    if (confirmName) confirmName.textContent = (_checkoutData.name || '---') + ' さん';
-    if (confirmEmail) confirmEmail.textContent = fullEmail ? 'メールアドレス：' + fullEmail : '';
-    if (confirmDob) confirmDob.textContent = dob ? '生年月日：' + dob.replace(/-/g, '/') : '';
+    if (confirmName) {
+      confirmName.textContent = directEmailMode
+        ? (_checkoutData.name || '---')
+        : (_checkoutData.name || '---') + ' さん';
+    }
+    if (confirmEmail) confirmEmail.textContent = fullEmail || '---';
+    if (confirmStudentInfo) {
+      confirmStudentInfo.textContent = studentInfoRequired
+        ? `${_checkoutData.grade}・${formatClassName(_checkoutData.className)}・${_checkoutData.attendanceNumber}番`
+        : '---';
+    }
 
+    _checkoutConfirmIdentitySignature = _getCheckoutIdentitySettingsSignature();
+    _resetCheckoutConsent();
     vibrate(30);
     hideLoading();
     goTo('checkout-confirm');
@@ -1500,14 +2194,52 @@ async function doCheckout() {
   }
 }
 
+function showRestrictionNotice(message) {
+  const studentName = _sysSettings.checkoutFields === 'email_dob_manual'
+    ? ''
+    : String(_checkoutData.name || '').trim();
+  const grade = String(_checkoutData.grade || '').trim();
+  const className = String(_checkoutData.className || '').trim();
+  const classLabel = [grade, className ? formatClassName(className) : ''].filter(Boolean).join('・');
+  const values = {
+    'restriction-notice-name': studentName,
+    'restriction-notice-email': _checkoutData.email,
+    'restriction-notice-class': classLabel,
+    'restriction-notice-attendance': _checkoutData.attendanceNumber
+      ? `${_checkoutData.attendanceNumber}番`
+      : ''
+  };
+
+  Object.entries(values).forEach(([id, value]) => {
+    const element = document.getElementById(id);
+    if (element) element.textContent = String(value || '').trim() || '入力なし';
+  });
+  const reason = document.getElementById('restriction-notice-reason');
+  if (reason) {
+    reason.textContent = String(message || '登録されている貸出制限があります。担当の先生に確認してください。')
+      .replace(/^【貸出制限】\s*/, '')
+      .replace(/\n詳細は管理者に確認してください。?$/, '');
+  }
+  goTo('restriction-notice', true);
+}
+
 async function finalizeCheckout() {
-  const { name, email, dob } = _checkoutData;
+  const { name, email, dob, grade, className, attendanceNumber } = _checkoutData;
 
   const isConfirmPage = isPageActive('checkout-confirm');
   const btnId = isConfirmPage ? 'checkout-confirm-btn' : 'checkout-btn';
   const btn = document.getElementById(btnId);
 
   if (_processing) return;
+  if (isConfirmPage) {
+    _renderCheckoutPolicy();
+    const consent = document.getElementById('checkout-policy-consent');
+    if (!_checkoutPolicySettingsLoaded || !consent || !consent.checked) {
+      showFlash('checkout-confirm', 'error', '貸出ルールを確認し、チェックを入れてください');
+      return;
+    }
+  }
+  _checkoutWarningDeadlineLabel = _buildCheckoutPolicy(_sysSettings).deadlineLabel;
   _processing = true;
 
   if (btn) setBtnLoading(btn, '処理中...');
@@ -1515,8 +2247,34 @@ async function finalizeCheckout() {
   showLoading('貸出処理中...', 'GASサーバーに接続しています', 'checkout', 30);
 
   try {
+    if (isConfirmPage) {
+      const settingsLoaded = await fetchSettings();
+      if (!settingsLoaded) {
+        _resetCheckoutConsent();
+        hideLoading();
+        showFlash('checkout-confirm', 'error', '貸出ルールを確認できませんでした。接続を確認して、もう一度お試しください');
+        return;
+      }
+      if (_checkoutConfirmIdentitySignature !== _getCheckoutIdentitySettingsSignature()) {
+        _renderCheckoutPolicy();
+        _resetCheckoutConsent();
+        hideLoading();
+        showFlash('checkout-confirm', 'error', '貸出条件が更新されました。入力画面に戻り、内容を確認してやり直してください');
+        return;
+      }
+      _renderCheckoutPolicy();
+      const consent = document.getElementById('checkout-policy-consent');
+      if (!consent || !consent.checked) {
+        hideLoading();
+        showFlash('checkout-confirm', 'error', '貸出ルールが更新されました。内容を確認し、もう一度同意してください');
+        return;
+      }
+    }
+
     const sessionId = CameraModule.sessionId();
-    const r = await gasCall('checkoutPrepare', { name, email, dob, sessionId });
+    const r = await gasCall('checkoutPrepare', {
+      name, email, dob, grade, className, attendanceNumber, sessionId
+    });
 
     if (r.success) {
       const assignedDevice = r.deviceId;
@@ -1528,39 +2286,124 @@ async function finalizeCheckout() {
 
       flipDeviceNum(document.getElementById('door-checkout-num'), assignedDevice);
       document.getElementById('done-checkout-detail').textContent =
-        `${name}さん / 端末 ${assignedDevice}`;
+        `${_sysSettings.checkoutFields === 'email_dob_manual' ? name : `${name}さん`} / 端末 ${assignedDevice}`;
+      const recordingStatus = document.getElementById('checkout-recording-save-status');
+      if (recordingStatus) {
+        recordingStatus.textContent = '本人確認録画を保存しました';
+        recordingStatus.classList.remove('is-error');
+        recordingStatus.style.display = 'none';
+      }
+      const warningRecordingStatus = document.getElementById('checkout-warning-recording-status');
+      if (warningRecordingStatus) {
+        warningRecordingStatus.style.display = 'none';
+        warningRecordingStatus.classList.remove('is-error');
+      }
       highlightDoorTile(assignedDevice);
 
       resetCheckoutForm({
-        resetDobPickerInput,
         resetGradeSelection,
         resetNameKeyboardMode,
       });
 
       await syncLoans();
       updateStatusBanner();
-      refreshDoorGrid().catch(() => { });
-
-      await CameraModule.stopAndSaveRecording({
-        reason: 'checkout_success',
-        kind: 'checkout', // 録画の種別（貸出）を明示する
-        name, email, deviceId: assignedDevice,
-      });
+      refreshDoorGrid().catch(error => console.error('[DoorGrid] 貸出完了後の更新に失敗しました:', error));
 
       hideLoading();
-      goTo('checkout-door');
+      const doorPageActivation = goTo('checkout-door');
+      _navLocked = true;
+      await doorPageActivation;
+      showLoading('解錠中...', '扉の応答を待っています');
 
-      const cmdResult = await sendArduinoCommand('open', assignedDevice, loanId);
+      // 解錠指示の前にSSEと状態ポーリングを開始し、開扉イベントを取り逃がさない。
+      // 解錠応答を待ってから監視を始めると、応答待ちの間に開閉が完了した場合、
+      // hasOpened が false のままになり閉扉確認バーが始まらない。
+      // commandPromise を最初から Promise として初期化しておく。
+      // undefined のまま startDoorPolling を呼ぶと、解錠応答が返る前に
+      // 扉の閉じが検出された場合（稀だが起こりうる）に onClosed 内の
+      // await commandPromise が undefined を解決してしまい、
+      // 確定失敗チェックが機能しなくなる競合を防ぐ。
+      let _resolveCommandPromise;
+      let commandPromise = new Promise(resolve => { _resolveCommandPromise = resolve; });
+      startDoorPolling(
+        async () => {
+          const cmdResult = await commandPromise;
+          if (cmdResult && !cmdResult.ok && !cmdResult.uncertain) return;
 
-      // 解錠コマンドが成功しなかった場合（Arduino未接続はもちろん、認証失敗や
-      // シリアル通信エラーなど「接続はしているが解錠できなかった」場合も含む）は、
-      // 扉は実際には解錠されていないため、閉扉を待つポーリングには進まず、
-      // 手動完了ボタンをその場で表示する。
+          let committed = false;
+          try {
+            const commitResult = await _retryWithBackoff(() => gasCall('checkoutCommit', {
+              loanId, sessionId: window._pendingCheckoutSessionId
+            }));
+            // gasCall は HTTP 200 でも { success: false, error: ... } を返すことがある。
+            // ただし「既に確定済み」の場合は二重送信であり実態は貸出済みなので成功扱いにする。
+            if (commitResult && commitResult.success !== false) {
+              committed = true;
+            } else if (commitResult && typeof commitResult.message === 'string'
+                       && commitResult.message.includes('既に確定済み')) {
+              committed = true;
+            }
+          } catch (e) {
+            console.error('貸出確定エラー（リトライ上限到達）:', e);
+          }
+
+          if (!committed) {
+            // 確定に失敗したのに成功画面へ進むと、貸出が未記録のまま終わる。
+            // この場合は手動完了ボタンを表示して再試行させる。
+            hideLoading();
+            const waitEl = document.getElementById('checkout-door-wait');
+            const btnEl = document.getElementById('checkout-manual-btn-area');
+            if (waitEl) waitEl.style.display = 'none';
+            if (btnEl) btnEl.style.display = '';
+            window._pendingCheckoutLoanId = loanId;
+            startManualCompleteAutoReturn('checkout');
+            return;
+          }
+
+          _saveCheckoutRecording(name, email, assignedDevice, _checkoutData).catch(e => {
+            console.error('貸出録画の保存処理に失敗しました:', e);
+          });
+          window._pendingCheckoutLoanId = null;
+          window._pendingCheckoutSessionId = null;
+          _markCheckoutDoorCompleteSteps();
+          vibrate([20, 50, 20]);
+          setTimeout(() => { applySettingsToUI(); goTo('checkout-warning', true); }, 1000);
+        },
+        async () => {
+          const cmdResult = await commandPromise;
+          if (cmdResult && !cmdResult.ok && !cmdResult.uncertain) return;
+          console.warn('[DoorPoll] タイムアウト。手動完了ボタンを表示します。');
+          const waitEl = document.getElementById('checkout-door-wait');
+          const btnEl = document.getElementById('checkout-manual-btn-area');
+          if (waitEl) waitEl.style.display = 'none';
+          if (btnEl) btnEl.style.display = '';
+          window._pendingCheckoutLoanId = loanId;
+          startManualCompleteAutoReturn('checkout');
+        },
+        assignedDevice,
+        () => _startDoorHelpEscalation(true)
+      );
+
+      const _rawCommandPromise = sendArduinoCommand('open', assignedDevice, loanId).catch((e) => {
+        console.error('[Arduino] 解錠処理で予期しないエラー:', e);
+        return { ok: false, uncertain: e.uncertain === true, error: e.message || '解錠処理に失敗しました' };
+      });
+      // onClosed / onTimeout が await できるよう Promise を解決する
+      _rawCommandPromise.then(_resolveCommandPromise);
+      commandPromise = _rawCommandPromise;
+      const cmdResult = await commandPromise;
+      hideLoading('解錠中...');
+
+      // 確定失敗なら手動確認へ移る。応答不明の場合は実際に開閉した可能性があるため、
+      // センサー監視を止めず、閉扉が確認できたときだけ処理を確定する。
       // ※以前は `!cmdResult.arduinoConnected` も条件に含めていたため、
       //   「Arduinoには接続できているが解錠許可の取得や解錠自体に失敗した」場合に
       //   誤ってポーリング処理に進んでしまい、実際には開いていない扉が
       //   閉まるのをタイムアウト(2分)まで待ち続けるバグがあった。
-      if (cmdResult && !cmdResult.ok) {
+      if (cmdResult && !cmdResult.ok && !cmdResult.uncertain) {
+        hideLoading();
+        stopDoorPolling();
+        _navLocked = false;
         const waitEl = document.getElementById('checkout-door-wait');
         const btnEl = document.getElementById('checkout-manual-btn-area');
         const hintEl = document.getElementById('checkout-manual-hint');
@@ -1571,54 +2414,6 @@ async function finalizeCheckout() {
         if (btnEl) btnEl.style.display = '';
         window._pendingCheckoutLoanId = loanId;
         startManualCompleteAutoReturn('checkout');
-      } else {
-        _navLocked = true;
-        startDoorPolling(
-          async () => {
-            let committed = false;
-            try {
-              const commitResult = await _retryWithBackoff(() => gasCall('checkoutCommit', {
-                loanId, sessionId: window._pendingCheckoutSessionId
-              }));
-              // gasCall は HTTP 200 でも { success: false, error: ... } を返すことがある
-              // （例: 貸出予約が掃除済み/既に確定済み）。この場合も再試行を
-              // リトライ対象に出来ないため、明示的に success を確認する。
-              committed = !!(commitResult && commitResult.success !== false);
-            } catch (e) {
-              console.error('貸出確定エラー（リトライ上限到達）:', e);
-            }
-
-            if (!committed) {
-              // 確定に失敗したのに成功画面へ進むと、貸出が未記録のまま終わる。
-              // この場合は手動完了ボタンを表示して再試行させる。
-              const waitEl = document.getElementById('checkout-door-wait');
-              const btnEl = document.getElementById('checkout-manual-btn-area');
-              if (waitEl) waitEl.style.display = 'none';
-              if (btnEl) btnEl.style.display = '';
-              window._pendingCheckoutLoanId = loanId;
-              startManualCompleteAutoReturn('checkout');
-              return;
-            }
-
-            window._pendingCheckoutLoanId = null;
-            window._pendingCheckoutSessionId = null;
-            const s3 = document.getElementById('checkout-door-step3-num');
-            _markStepDone(s3);
-            vibrate([20, 50, 20]);
-            setTimeout(() => { applySettingsToUI(); goTo('checkout-warning', true); }, 600);
-          },
-          () => {
-            console.warn('[DoorPoll] タイムアウト。手動完了ボタンを表示します。');
-            const waitEl = document.getElementById('checkout-door-wait');
-            const btnEl = document.getElementById('checkout-manual-btn-area');
-            if (waitEl) waitEl.style.display = 'none';
-            if (btnEl) btnEl.style.display = '';
-            window._pendingCheckoutLoanId = loanId;
-            startManualCompleteAutoReturn('checkout');
-          },
-          assignedDevice,
-          () => _startDoorHelpEscalation(true)
-        );
       }
 
     } else {
@@ -1632,8 +2427,12 @@ async function finalizeCheckout() {
       if (isBlacklisted || isDuplicate || isNoDevice) {
         await CameraModule.stopAndDeleteRecording('cancel');
         hideLoading();
-        await showCustomAlert('貸出エラー', isBlacklisted ? '現在この端末をご利用いただけません。担当の先生に確認してください。' : r.message);
-        goTo('top', true);
+        if (isBlacklisted) {
+          showRestrictionNotice(r.message);
+        } else {
+          await showCustomAlert('貸出エラー', r.message);
+          goTo('top', true);
+        }
       } else {
         showFlash(activeFlashPage, 'error', r.message || 'エラーが発生しました');
         await CameraModule.stopAndDeleteRecording('cancel');
@@ -1649,10 +2448,9 @@ async function finalizeCheckout() {
   } finally {
     _processing = false;
     if (btn) {
-      resetBtn(btn, isConfirmPage ?
-        `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>はい、間違いありません` :
-        BTN_HTML.checkout);
+      resetBtn(btn, isConfirmPage ? BTN_HTML.checkoutConfirm : BTN_HTML.checkout);
     }
+    if (isConfirmPage) updateCheckoutConsentState();
   }
 }
 
@@ -1692,6 +2490,15 @@ async function doCheckoutComplete() {
     if (!commitResult || commitResult.success === false) {
       throw new Error((commitResult && commitResult.message) || '貸出の確定に失敗しました');
     }
+    _saveCheckoutRecording(
+      _checkoutData.name,
+      _checkoutData.email,
+      document.getElementById('door-checkout-num').textContent,
+      _checkoutData
+    ).catch(e => {
+      console.error('貸出録画の保存処理に失敗しました:', e);
+    });
+    _markCheckoutDoorCompleteSteps();
     hideLoading();
     window._pendingCheckoutLoanId = null;
     window._pendingCheckoutSessionId = null;
@@ -1700,9 +2507,6 @@ async function doCheckoutComplete() {
     goTo('checkout-warning', true);
   } catch (e) {
     console.error('貸出確定エラー:', e);
-    if (CameraModule.isRecording()) {
-      await CameraModule.stopAndDeleteRecording('checkout_error').catch(() => { });
-    }
     // 確定に失敗しても貸出予約(active_loans)は残っているためここでは画面を離れない。
     // トップへ戻ると該予約を解除する手段がなく、30分の掃除が走るまで
     // その端末が「貸出中」のまま占有されてしまう。同一画面で再試行できるようにする。
@@ -1718,38 +2522,107 @@ async function doCheckoutComplete() {
   }
 }
 
+async function _saveCheckoutRecording(name, email, deviceId, student = {}) {
+  window._checkoutRecordingSavePending = true;
+  const statuses = [
+    'checkout-recording-save-status',
+    'checkout-warning-recording-status',
+  ].map(id => document.getElementById(id)).filter(Boolean);
+  const updateStatus = (message, isError) => statuses.forEach(status => {
+    const text = status.querySelector('span');
+    if (text) text.textContent = message;
+    status.classList.toggle('is-error', isError);
+    status.style.display = 'flex';
+  });
+  updateStatus('本人確認録画を保存しています…', false);
+
+  try {
+    const saved = await CameraModule.stopAndSaveRecording({
+      reason: 'checkout_success',
+      kind: 'checkout',
+      name,
+      email,
+      deviceId,
+      grade: student.grade || '',
+      className: student.className || '',
+      attendanceNumber: student.attendanceNumber || '',
+    });
+    const message = saved === true ? '本人確認録画を保存しました'
+      : saved === false ? '本人確認録画を保存できませんでした。管理者にお知らせください。'
+        : '録画データがありません。管理者にお知らせください。';
+    updateStatus(message, saved !== true);
+    if (saved !== true) showFlash('top', 'error', message);
+    return saved;
+  } catch (e) {
+    console.error('貸出録画の保存に失敗しました:', e);
+    const message = '本人確認録画を保存できませんでした。管理者にお知らせください。';
+    updateStatus(message, true);
+    showFlash('top', 'error', message);
+    return false;
+  } finally {
+    window._checkoutRecordingSavePending = false;
+    if (isPageActive('checkout-warning')) startWarnAutoReturn();
+  }
+}
+
+function _markCheckoutDoorCompleteSteps() {
+  document.getElementById('checkout-door-badge').textContent = '貸出完了';
+  document.getElementById('checkout-door-desc').textContent = '貸出が完了しました';
+  _markStepDone(document.getElementById('checkout-door-step2-num'));
+  _markStepDone(document.getElementById('checkout-door-step3-num'));
+  document.getElementById('checkout-door-step2-title').textContent = '端末を取り出しました';
+  document.getElementById('checkout-door-step2-desc').textContent = '貸出端末を確認しました';
+  document.getElementById('checkout-door-step3-title').textContent = '扉を閉めました';
+  document.getElementById('checkout-door-step3-desc').innerHTML =
+    '扉の閉鎖を確認しました<br><span class="door-auto-hint">→ まもなくトップに戻ります</span>';
+  document.getElementById('checkout-door-close-tip').style.display = 'none';
+  ['checkout-door-wait', 'checkout-door-open-warning', 'checkout-manual-btn-area', 'checkout-door-help-hint']
+    .forEach(id => { document.getElementById(id).style.display = 'none'; });
+}
+
 async function loadReturnList() {
   const seq = _navSeq;
   const container = document.getElementById('return-loan-list');
   if (!container) return;
 
-  if (store.loans.length === 0) {
+  if (_getReturnableLoans(store.loans).length === 0) {
     showLoading('読み込み中...', '貸出情報を取得しています', 'sync', null);
     showLoanSkeleton(container, 4);
   } else {
     renderReturnList();
   }
 
+  let syncState = null;
   try {
-    await syncLoans();
+    syncState = await syncLoans();
   } catch (e) {
-    console.error('返却一覧の同期エラー:', e);
-  } finally {
-    if (seq === _navSeq) {
-      renderReturnList();
-      hideLoading();
-    }
+    console.error('返却一覧の同期に失敗しました:', e);
   }
+  if (seq !== _navSeq) return;
+
+  if (syncState && syncState.loansFresh) {
+    renderReturnList();
+  } else if (_getReturnableLoans(store.loans).length > 0) {
+    renderReturnList();
+    _showReturnListSyncWarning(container);
+  } else {
+    _renderReturnListUnavailable(container);
+  }
+  hideLoading();
 }
 
 function renderReturnList() {
   const container = document.getElementById('return-loan-list');
   if (!container) return;
-  const committedLoans = store.loans.filter(loan => !loan.isPrepared);
+  const committedLoans = _getReturnableLoans(store.loans);
+  const isEmpty = committedLoans.length === 0;
+  const hint = document.querySelector('#page-return-select .return-select-hint');
+  container.classList.toggle('is-empty', isEmpty);
+  if (hint) hint.hidden = isEmpty;
 
-  if (committedLoans.length === 0) {
+  if (isEmpty) {
     container.innerHTML = `
-      <div class="loan-empty loan-empty--rich">
+      <div class="loan-empty loan-empty--rich" role="status">
         <div class="loan-empty-icon">
           <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round">
@@ -1757,12 +2630,12 @@ function renderReturnList() {
             <path d="M8 21h8M12 17v4" />
           </svg>
         </div>
-        <div class="loan-empty-title">現在貸出中の端末はありません</div>
-        <div class="loan-empty-desc">端末を借りていない場合、返却の必要はありません</div>
-        <button type="button" class="loan-empty-action" onclick="goTo('top')">
+        <div class="loan-empty-title">返却する端末はありません</div>
+        <div class="loan-empty-desc">貸出中の端末がないため、返却の手続きは不要です</div>
+        <button type="button" class="loan-empty-action" data-csp-action="go-to-top">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
             stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 5l-7 7 7 7" /></svg>
-          トップに戻る
+          トップ画面へ戻る
         </button>
       </div>`;
     return;
@@ -1790,12 +2663,18 @@ function renderReturnList() {
     // 少しずつ表示開始を遅らせる（多すぎる場合に待たされないよう上限あり）。
     item.style.setProperty('--loan-item-delay', Math.min(i * 35, 280) + 'ms');
     item.onclick = () => selectLoanForReturn(l.id, item);
-    if (l.overdue) item.classList.add('is-overdue');
+    // 延滞フラグはキオスク画面には表示しない（他利用者のプライバシー保護）。
+    // 延滞管理は管理者画面でのみ行う。
+    const checkoutTime = _formatReturnCheckoutTime(l.checkoutTime);
     item.innerHTML = `
       <div class="loan-device-badge">${escHtml(l.deviceId)}</div>
       <div class="loan-info">
-        <div class="loan-name">${escHtml(l.name)}${l.overdue ? '<span class="loan-overdue-chip">延滞</span>' : ''}</div>
-        <div class="loan-meta">${escHtml(maskEmail(l.email))}　貸出：${fmtTime(l.checkoutTime)}</div>
+        <div class="loan-name">${escHtml(l.name || '貸出中')}</div>
+        <div class="loan-meta">
+          ${l.maskedEmail ? `<span class="loan-email">${escHtml(l.maskedEmail)}</span>` : ''}
+          ${checkoutTime ? `<span class="loan-checkout-time">貸出：${escHtml(checkoutTime)}</span>` : ''}
+          ${l.isPrepared ? '<span class="loan-prepare-warning">貸出記録の確定待ち（返却時に復旧します）</span>' : ''}
+        </div>
       </div>
       <svg class="loan-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none"
            stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
@@ -1805,6 +2684,33 @@ function renderReturnList() {
     container.appendChild(item);
   });
   _setupReturnListScrollHint(container);
+}
+
+function _renderReturnListUnavailable(container) {
+  container.classList.add('is-empty');
+  container.classList.remove('has-more-below');
+  const hint = document.querySelector('#page-return-select .return-select-hint');
+  if (hint) hint.hidden = true;
+  container.innerHTML = `
+    <div class="loan-empty loan-empty--rich" role="alert">
+      <div class="loan-empty-title">貸出情報を取得できませんでした</div>
+      <div class="loan-empty-desc">貸出中の人がいないとは確認できていません。接続を確認して、もう一度お試しください。</div>
+      <button type="button" class="loan-empty-action" data-csp-action="load-return-list">再試行</button>
+    </div>`;
+}
+
+function _showReturnListSyncWarning(container) {
+  const warning = document.createElement('div');
+  warning.className = 'loan-list-sync-warning';
+  warning.setAttribute('role', 'status');
+  warning.textContent = '最新の貸出情報を取得できませんでした。表示は前回の同期データです。';
+  container.prepend(warning);
+}
+
+function _formatReturnCheckoutTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 }
 
 // 一覧が画面に収まらないとき、下端を薄くフェードさせて「続きがある」ことを示す。
@@ -1824,6 +2730,169 @@ function _setupReturnListScrollHint(container) {
   setTimeout(update, 400); // 行のふわっと表示アニメーション後に再計算
 }
 
+let _returnAuth = { pattern: null, className: '', attendanceNumber: '', emailPart: '', step: 'student' };
+
+function renderReturnAuthForm() {
+  const grades = document.getElementById('rc-auth-grades');
+  const classes = document.getElementById('rc-auth-classes');
+  const state = _returnAuth;
+  const patterns = (_sysSettings.emailPatterns || []).map(normalizeEmailPattern);
+  if (grades) {
+    grades.innerHTML = patterns.map((pattern, index) => `
+      <button type="button" class="email-chip${state.pattern && state.pattern.label === pattern.label ? ' active' : ''}"
+        data-return-grade="${index}" aria-pressed="${!!state.pattern && state.pattern.label === pattern.label}">
+        ${escHtml(pattern.label)}
+      </button>
+    `).join('');
+  }
+  const classOptions = Array.isArray(_sysSettings.classOptions) && _sysSettings.classOptions.length
+    ? _sysSettings.classOptions.map(String)
+    : ['A', 'B', 'C', 'D', 'E', 'F'];
+  if (classes) {
+    classes.innerHTML = classOptions.map(value => `
+      <button type="button" class="class-chip${value === state.className ? ' active' : ''}"
+        data-return-class="${escHtml(value)}" aria-pressed="${value === state.className}">
+        ${escHtml(value)}
+      </button>
+    `).join('');
+  }
+  const keypad = document.getElementById('rc-auth-attendance-keypad');
+  if (keypad && !keypad.dataset.initialized) {
+    keypad.dataset.initialized = 'true';
+    const rows = [['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9'], ['clear', '0', 'backspace']];
+    keypad.innerHTML = rows.map(row => `
+      <div class="onkey-row${row.includes('clear') ? ' onkey-row--actions' : ''}">
+        ${row.map(key => `<button type="button" class="onkey-key${key === 'backspace' ? ' onkey-key--del' : ''}"
+          data-return-attendance-key="${key}" aria-label="${key === 'backspace' ? '1文字削除' : key === 'clear' ? 'クリア' : key}">
+          ${key === 'backspace' ? _delSvg() : key === 'clear' ? 'クリア' : key}</button>`).join('')}
+      </div>
+    `).join('');
+  }
+  const emailPad = document.getElementById('rc-auth-email-keypad');
+  if (emailPad) {
+    const alnum = state.pattern && state.pattern.inputType === 'alnum';
+    const rows = alnum
+      ? EMAIL_KEYPAD_ALNUM_ROWS
+      : [['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9'], ['clear', '0', 'backspace']];
+    emailPad.className = `onkey-pad ${alnum ? 'onkey-pad--alnum' : 'onkey-pad--numeric'}`;
+    emailPad.innerHTML = rows.map(row => `
+      <div class="onkey-row${row.includes('clear') ? ' onkey-row--actions' : ''}">
+        ${row.map(key => `<button type="button" class="onkey-key${key === 'backspace' ? ' onkey-key--del' : ''}"
+          data-return-email-key="${key}" aria-label="${key === 'backspace' ? '1文字削除' : key === 'clear' ? 'クリア' : key}">
+          ${key === 'backspace' ? _delSvg() : key === 'clear' ? '全消去' : key}</button>`).join('')}
+      </div>
+    `).join('') + (alnum ? `
+      <div class="onkey-row onkey-row--actions">
+        <button type="button" class="onkey-key onkey-key--wide onkey-key--del"
+          data-return-email-key="backspace" aria-label="1文字削除">${_delSvg()} 削除</button>
+      </div>` : '');
+  }
+  const attendance = document.getElementById('rc-auth-attendance');
+  if (attendance) attendance.value = state.attendanceNumber;
+  const emailPart = document.getElementById('rc-auth-email-part');
+  const emailPrefix = document.getElementById('rc-auth-email-prefix');
+  const emailSuffix = document.getElementById('rc-auth-email-suffix');
+  if (emailPart) {
+    emailPart.value = state.emailPart;
+    emailPart.maxLength = state.pattern ? state.pattern.length : 0;
+    emailPart.placeholder = state.pattern ? '○'.repeat(state.pattern.length) : '';
+    _updateEmailInputCompletion(emailPart, state.pattern ? state.pattern.length : 0);
+  }
+  const split = state.pattern ? _splitEmailTemplate(state.pattern.template) : { prefix: '', suffix: '' };
+  if (emailPrefix) emailPrefix.textContent = split.prefix;
+  if (emailSuffix) emailSuffix.textContent = split.suffix;
+  const studentStep = document.getElementById('rc-auth-student-step');
+  const emailStep = document.getElementById('rc-auth-email-step');
+  if (studentStep) studentStep.style.display = state.step === 'student' ? '' : 'none';
+  if (emailStep) emailStep.style.display = state.step === 'email' ? '' : 'none';
+  const dots = document.getElementById('rc-auth-step-dots');
+  if (dots) {
+    dots.innerHTML = ['student', 'email'].map(step =>
+      `<span class="step-dot ${state.step === step ? 'active' : (state.step === 'email' ? 'done' : '')}"></span>`
+    ).join('');
+  }
+}
+
+function _resetReturnAuthForm() {
+  _returnAuth = { pattern: null, className: '', attendanceNumber: '', emailPart: '', step: 'student' };
+  renderReturnAuthForm();
+}
+
+function returnAuthGoNext() {
+  if (!_returnAuth.pattern) {
+    showFlash('return-confirm', 'error', '学年を選択してください');
+    return;
+  }
+  if (!_returnAuth.className) {
+    showFlash('return-confirm', 'error', '学級を選択してください');
+    return;
+  }
+  if (!_normalizeAttendanceNumber(_returnAuth.attendanceNumber)) {
+    showFlash('return-confirm', 'error', '出席番号を1〜99の数字で入力してください');
+    return;
+  }
+  _returnAuth.attendanceNumber = _normalizeAttendanceNumber(_returnAuth.attendanceNumber);
+  _returnAuth.step = 'email';
+  renderReturnAuthForm();
+}
+
+function returnAuthGoBack() {
+  _returnAuth.step = 'student';
+  renderReturnAuthForm();
+}
+
+function _returnAuthEmail() {
+  if (!_returnAuth.pattern) return '';
+  return _returnAuth.pattern.template.replace('{{input}}', _returnAuth.emailPart);
+}
+
+function _loanHasReturnIdentity(loan) {
+  return !!(loan && loan.returnIdentityAvailable === true);
+}
+
+function _handleReturnAuthControls() {
+  document.getElementById('rc-auth-grades')?.addEventListener('click', event => {
+    const button = event.target.closest('[data-return-grade]');
+    if (!button) return;
+    const pattern = (_sysSettings.emailPatterns || []).map(normalizeEmailPattern)[Number(button.dataset.returnGrade)];
+    if (!pattern) return;
+    if (!_returnAuth.pattern || _emailPatternSignature(pattern) !== _emailPatternSignature(_returnAuth.pattern)) {
+      _returnAuth = { pattern, className: '', attendanceNumber: '', emailPart: '', step: 'student' };
+    } else {
+      _returnAuth.pattern = pattern;
+    }
+    renderReturnAuthForm();
+    vibrate(15);
+  });
+  document.getElementById('rc-auth-classes')?.addEventListener('click', event => {
+    const button = event.target.closest('[data-return-class]');
+    if (!button) return;
+    _returnAuth.className = button.dataset.returnClass;
+    renderReturnAuthForm();
+    vibrate(15);
+  });
+  document.getElementById('rc-auth-attendance-keypad')?.addEventListener('click', event => {
+    const button = event.target.closest('[data-return-attendance-key]');
+    if (!button) return;
+    const key = button.dataset.returnAttendanceKey;
+    if (key === 'clear') _returnAuth.attendanceNumber = '';
+    else if (key === 'backspace') _returnAuth.attendanceNumber = _returnAuth.attendanceNumber.slice(0, -1);
+    else if (_returnAuth.attendanceNumber.length < 2) _returnAuth.attendanceNumber += key;
+    renderReturnAuthForm();
+    vibrate(10);
+  });
+  document.getElementById('rc-auth-email-keypad')?.addEventListener('click', event => {
+    const button = event.target.closest('[data-return-email-key]');
+    if (!button || !_returnAuth.pattern) return;
+    const key = button.dataset.returnEmailKey;
+    if (key === 'clear') _returnAuth.emailPart = '';
+    else if (key === 'backspace') _returnAuth.emailPart = _returnAuth.emailPart.slice(0, -1);
+    else if (_returnAuth.emailPart.length < _returnAuth.pattern.length) _returnAuth.emailPart += key;
+    renderReturnAuthForm();
+    vibrate(10);
+  });
+}
+
 async function selectLoanForReturn(loanId, itemEl) {
   const loan = store.loans.find(l => l.id === loanId);
   if (!loan) return;
@@ -1840,13 +2909,30 @@ async function selectLoanForReturn(loanId, itemEl) {
 
   await fetchSettings();
   const returnVerifyRequired = isReturnVerificationRequiredForLoan(loan);
+  const hasStudentIdentity = _loanHasReturnIdentity(loan);
   const returnLayout = document.querySelector('#page-return-confirm .return-confirm-layout');
-  if (returnLayout) returnLayout.style.display = returnVerifyRequired ? '' : 'none';
+  const legacyDobAuth = returnVerifyRequired && !hasStudentIdentity;
+  if (returnLayout) {
+    returnLayout.style.display = legacyDobAuth ? '' : 'none';
+    returnLayout.classList.toggle('return-confirm-layout--legacy-dob', legacyDobAuth);
+  }
   const rcQuestion = document.querySelector('#page-return-confirm .confirm-question');
   if (rcQuestion) rcQuestion.style.display = returnVerifyRequired ? '' : 'none';
+  const identityEntry = document.getElementById('rc-identity-entry');
+  const skipConfirmButton = document.getElementById('return-skip-confirm-btn');
+  if (identityEntry) identityEntry.style.display = returnVerifyRequired && hasStudentIdentity ? '' : 'none';
+  if (skipConfirmButton) skipConfirmButton.style.display = returnVerifyRequired ? 'none' : '';
+  const authName = document.getElementById('rc-auth-name');
+  const authDevice = document.getElementById('rc-auth-device');
+  if (authName) authName.textContent = loan.name ? `${loan.name} さん` : '貸出者';
+  if (authDevice) authDevice.textContent = `端末 ${loan.deviceId}`;
+  const confirmButton = document.getElementById('return-confirm-btn');
+  if (confirmButton) confirmButton.id = 'return-confirm-btn';
+  const legacyConfirmButton = document.getElementById('return-legacy-confirm-btn');
+  if (legacyConfirmButton) legacyConfirmButton.id = 'return-legacy-confirm-btn';
+  _resetReturnAuthForm();
 
-  document.getElementById('rc-name').textContent = loan.name + ' さん';
-  document.getElementById('rc-email').textContent = maskEmail(loan.email);
+  document.getElementById('rc-name').textContent = '返却する端末';
   document.getElementById('rc-device').textContent = '貸出端末：' + loan.deviceId;
   resetDobPickerInput('rc-dob');
 
@@ -1857,17 +2943,24 @@ async function selectLoanForReturn(loanId, itemEl) {
 
   goTo('return-confirm');
   try {
-    await CameraModule.startRecording({
+    const recordingStarted = await CameraModule.startRecording({
       action: 'return_confirm',
       kind: 'return', // 録画の種別（返却）を明示する
-      name: loan.name,
-      email: loan.email,
+      name: loan.name || '', // 中断保存した録画を管理画面で特定できるようにする
+      email: loan.email || '',
+      grade: loan.grade || '',
+      className: loan.className || '',
+      attendanceNumber: loan.attendanceNumber || '',
       deviceId: loan.deviceId,
       loanId: loan.id,
       startedAt: new Date().toISOString(),
     }, 'return-confirm');
+    if (!recordingStarted) {
+      showFlash('return-confirm', 'error', '録画を開始できませんでした。手続きは続けられますが管理者にお知らせください。');
+    }
   } catch (e) {
     console.warn('返却録画開始失敗:', e);
+    showFlash('return-confirm', 'error', '録画を開始できませんでした。手続きは続けられますが管理者にお知らせください。');
   } finally {
     hideLoading();
   }
@@ -1884,30 +2977,49 @@ async function doReturnConfirm() {
   if (!loan) { vibrate(80); showFlash('return-confirm', 'error', '選択情報が失われました'); _processing = false; return; }
 
   const actualVerifyRequired = isReturnVerificationRequiredForLoan(loan);
+  const hasStudentIdentity = _loanHasReturnIdentity(loan);
+  const legacyAuth = actualVerifyRequired && !hasStudentIdentity;
 
-  if (actualVerifyRequired) {
+  if (legacyAuth) {
     if (!dob) { vibrate(80); showFlash('return-confirm', 'error', '生年月日を選択してください'); _processing = false; return; }
   }
+  if (actualVerifyRequired && hasStudentIdentity) {
+    if (!_returnAuth.pattern || !_returnAuth.className || !_normalizeAttendanceNumber(_returnAuth.attendanceNumber)) {
+      vibrate(80); showFlash('return-confirm', 'error', '学年・学級・出席番号を入力してください'); _processing = false; return;
+    }
+    if (_returnAuth.emailPart.length !== _returnAuth.pattern.length) {
+      vibrate(80); showFlash('return-confirm', 'error', `メールアドレスの入力が完了していません（${_returnAuth.pattern.length}文字）`); _processing = false; return;
+    }
+  }
 
-  const btn = document.getElementById('return-confirm-btn');
+  const buttonId = legacyAuth
+    ? 'return-legacy-confirm-btn'
+    : actualVerifyRequired ? 'return-confirm-btn' : 'return-skip-confirm-btn';
+  const btn = document.getElementById(buttonId);
   setBtnLoading(btn, '確認中...');
 
   if (actualVerifyRequired) {
-    showLoading('本人確認中...', '生年月日を照合しています', 'return', 40);
+    showLoading('本人確認中...', legacyAuth ? '生年月日を照合しています' : '貸出時の情報と照合しています', 'return', 40);
   } else {
     showLoading('処理中...', '返却準備をしています', 'return', 40);
   }
 
   try {
-    const r = await gasCall('returnVerify', {
-      loanId: loan.id,
-      dob: actualVerifyRequired ? dob : 'SKIP'
-    });
+    const verification = actualVerifyRequired && hasStudentIdentity
+      ? {
+          loanId: loan.id,
+          grade: _returnAuth.pattern.label,
+          className: _returnAuth.className,
+          attendanceNumber: _returnAuth.attendanceNumber,
+          email: _returnAuthEmail()
+        }
+      : { loanId: loan.id, dob: actualVerifyRequired ? dob : 'SKIP' };
+    const r = await gasCall('returnVerify', verification);
     if (r.success) {
       vibrate(30);
 
       flipDeviceNum(document.getElementById('door-return-num'), loan.deviceId);
-      document.getElementById('done-return-detail').textContent = `${loan.name}さん / 端末 ${loan.deviceId}`;
+      document.getElementById('done-return-detail').textContent = `端末 ${loan.deviceId}`;
       highlightDoorTile(loan.deviceId);
 
       loan.returnSessionId = CameraModule.sessionId();
@@ -1919,7 +3031,7 @@ async function doReturnConfirm() {
 
     } else {
       vibrate([80, 40, 80]);
-      showFlash('return-confirm', 'error', r.message || '生年月日が一致しません');
+      showFlash('return-confirm', 'error', r.message || '入力内容が貸出時の情報と一致しません');
     }
   } catch (e) {
     vibrate([80, 40, 80]);
@@ -2021,12 +3133,15 @@ function goToLogoutVerify() {
   goTo('logout-guide');
 }
 
-function startLogoutCameraCheck() {
+async function startLogoutCameraCheck() {
   if (_chkState[1]) {
     goTo('return-checklist');
     return;
   }
-  goTo('logout-verify');
+  // ページが表示されてから状態を戻すと、遷移中の一瞬だけ前回の成功表示が
+  // 見えてしまう。表示前に必ず未確認状態へリセットする。
+  _resetLogoutCameraPreview();
+  await goTo('logout-verify');
   _startLogoutCameraCheck();
 }
 
@@ -2085,6 +3200,48 @@ function _cleanupLogoutSession() {
   _stopLogoutWaitBar();
   if (_logoutManualTimer) { clearTimeout(_logoutManualTimer); _logoutManualTimer = null; }
   if (typeof LogoutCheck !== 'undefined' && typeof LogoutCheck.stop === 'function') LogoutCheck.stop();
+  _resetLogoutCameraPreview();
+}
+
+// 前回のログアウト確認で「確認できました！」（緑の成功表示）が付いたまま
+// ページを離れると、次にカメラ画面を開いた瞬間に成功表示が一瞬見えてしまう。
+// 離れるとき・入る直前に必ず未確認状態へ戻し、古い表示が残らないようにする。
+function _resetLogoutCameraPreview() {
+  const preview = document.getElementById('logout-cam-preview');
+  const video = document.getElementById('logout-cam-video');
+  const loadingEl = document.getElementById('logout-cam-loading');
+  const loadingTextEl = document.getElementById('logout-cam-loading-text');
+  const manualBtn = document.getElementById('logout-cam-manual-btn');
+  const waitWrap = document.getElementById('logout-cam-wait-bar-wrap');
+  const badgeText = document.getElementById('logout-cam-badge-text');
+  const progressBar = document.getElementById('logout-cam-progress-bar');
+
+  if (preview) preview.className = 'logout-cam-preview logout-cam-preview--full logout-cam-preview--pending';
+  if (video) video.style.display = 'none';
+  if (loadingEl) loadingEl.style.display = 'flex';
+  if (loadingTextEl) loadingTextEl.textContent = '画面認識モデルを読み込んでいます…';
+  if (manualBtn) manualBtn.style.display = 'none';
+  if (waitWrap) waitWrap.style.display = '';
+  if (badgeText) badgeText.textContent = '画面認識モデルを読み込んでいます…';
+  if (progressBar) progressBar.style.width = '0%';
+}
+
+function _setLogoutCameraPreviewError(message) {
+  const preview = document.getElementById('logout-cam-preview');
+  const video = document.getElementById('logout-cam-video');
+  const badgeText = document.getElementById('logout-cam-badge-text');
+  const waitWrap = document.getElementById('logout-cam-wait-bar-wrap');
+  const loadingEl = document.getElementById('logout-cam-loading');
+
+  if (preview) preview.className = 'logout-cam-preview logout-cam-preview--full logout-cam-preview--bad';
+  if (video) {
+    video.pause?.();
+    video.srcObject = null;
+    video.style.display = 'none';
+  }
+  if (badgeText) badgeText.textContent = message;
+  if (waitWrap) waitWrap.style.display = 'none';
+  if (loadingEl) loadingEl.style.display = 'none';
 }
 
 function _startLogoutCameraCheck() {
@@ -2097,67 +3254,24 @@ function _startLogoutCameraCheck() {
   // 以前のセッションで未解除の読み込み待ちポーリングを確実に解いてから始める
   if (_logoutPollTimer) { clearInterval(_logoutPollTimer); _logoutPollTimer = null; }
 
-  // モデル読み込みの状態に応じて、最初にローディング表示を出す。
-  // モデルは前画面（返却確認の取得時）でプリロード済みだが、初回起動直後や
-  // モデルサイズによってはまだ読み込み途中のことがある。その間は「モデル読み込み中」
-  // であることを明示し、固まったように見えるのを防ぐ。
-  // モデル読み込み中は待機バーや2分タイマーを開始せず、完了後に改めて開始する。
-  let loadState = (typeof LogoutCheck !== 'undefined' && typeof LogoutCheck.getLoadState === 'function')
-    ? LogoutCheck.getLoadState()
-    : 'ready';
-
-  // まだ読み込みが始まっていない場合は、ここで開始してローディング表示にする
-  if (loadState === 'idle' && typeof LogoutCheck !== 'undefined' && typeof LogoutCheck.preload === 'function') {
-    LogoutCheck.preload();
-    loadState = 'loading';
-  }
-
-  if (loadState === 'loading') {
+  // モデルの読み込み状態に応じた初期テキストを設定する。
+  // preload() が事前に呼ばれていれば 'ready' または 'loading'、
+  // まだ何も始まっていなければ 'idle' になる。
+  const loadState = (typeof LogoutCheck !== 'undefined') ? LogoutCheck.getLoadState() : 'error';
+  if (loadState === 'ready') {
+    if (badgeText) badgeText.textContent = 'カメラ映像を準備しています…';
+  } else if (loadState === 'error') {
+    if (badgeText) badgeText.textContent = '画面認識モデルを読み込めませんでした。しばらくお待ちください…';
+  } else {
+    // 'loading' または 'idle'（これから読み込み開始）
     if (badgeText) badgeText.textContent = '画面認識モデルを読み込んでいます…';
-    const loadingEl = document.getElementById('logout-cam-loading');
-    if (loadingEl) loadingEl.style.display = 'flex';
-    _logoutPollTimer = setInterval(() => {
-      // モデル読み込み中にページを離れていた場合はそのまま中断する。
-      // （ここで再開すると背景でカメラが起動し、誤って確認が確定したり、
-      //   他のカメラ利用（貸出・返却の録画など）と競合したりするため）。
-      if (!isPageActive('logout-verify')) {
-        clearInterval(_logoutPollTimer);
-        _logoutPollTimer = null;
-        if (loadingEl) loadingEl.style.display = 'none';
-        return;
-      }
-      const s = (typeof LogoutCheck.getLoadState === 'function') ? LogoutCheck.getLoadState() : 'ready';
-      if (s === 'ready') {
-        clearInterval(_logoutPollTimer);
-        _logoutPollTimer = null;
-        if (loadingEl) loadingEl.style.display = 'none';
-        _startLogoutCameraCheck();
-      } else if (s === 'error') {
-        clearInterval(_logoutPollTimer);
-        _logoutPollTimer = null;
-        if (loadingEl) loadingEl.style.display = 'none';
-        // モデル読み込みに失敗した場合は、2分経過後に表示される手動確認へ任せる
-        _startLogoutWaitBar();
-        if (_logoutManualTimer) { clearTimeout(_logoutManualTimer); _logoutManualTimer = null; }
-        _logoutManualTimer = setTimeout(() => {
-          if (_chkState[1]) return;
-          if (manualBtn) manualBtn.style.display = '';
-          if (badgeText) badgeText.textContent = '自動確認に時間がかかっています…';
-          if (preview) preview.className = 'logout-cam-preview logout-cam-preview--full logout-cam-preview--bad';
-          _stopLogoutWaitBar();
-          const waitWrap = document.getElementById('logout-cam-wait-bar-wrap');
-          if (waitWrap) waitWrap.style.display = 'none';
-        }, LOGOUT_MANUAL_FALLBACK_MS);
-        if (badgeText) badgeText.textContent = '画面認識モデルを読み込めませんでした。しばらくお待ちください…';
-        if (preview) preview.className = 'logout-cam-preview logout-cam-preview--full logout-cam-preview--bad';
-      }
-    }, 300);
-    return;
   }
-
-  if (badgeText) badgeText.textContent = 'カメラを準備しています…';
   const loadingEl = document.getElementById('logout-cam-loading');
-  if (loadingEl) loadingEl.style.display = 'none';
+  if (loadingEl) loadingEl.style.display = 'flex';
+
+  // 初回推論が終わるまでローディング表示を維持し、onPreviewReady で解除する。
+  const video = document.getElementById('logout-cam-video');
+  if (video) video.style.display = 'none';
 
   _startLogoutWaitBar();
 
@@ -2165,8 +3279,14 @@ function _startLogoutCameraCheck() {
   _logoutManualTimer = setTimeout(() => {
     if (_chkState[1]) return;
     if (manualBtn) manualBtn.style.display = '';
-    if (badgeText) badgeText.textContent = '自動確認に時間がかかっています…';
+    const modelState = typeof LogoutCheck !== 'undefined' ? LogoutCheck.getLoadState() : 'error';
+    if (badgeText) {
+      badgeText.textContent = modelState === 'loading' || modelState === 'idle'
+        ? '画面認識モデルの読み込みに時間がかかっています。手動で確認できます'
+        : '自動確認に時間がかかっています。手動で確認できます';
+    }
     if (preview) preview.className = 'logout-cam-preview logout-cam-preview--full logout-cam-preview--bad';
+    if (loadingEl) loadingEl.style.display = 'none';
     _stopLogoutWaitBar();
     const waitWrap = document.getElementById('logout-cam-wait-bar-wrap');
     if (waitWrap) waitWrap.style.display = 'none';
@@ -2180,9 +3300,47 @@ function _startLogoutCameraCheck() {
     return;
   }
 
+  // モデルの読み込み状況をローディングオーバーレイのテキストに反映するポーリング
+  // （モデルが 'loading' 中はここで進捗を伝え、完了後は onPreviewReady に引き継ぐ）
+  const loadingTextEl = document.getElementById('logout-cam-loading-text');
+  if (_logoutPollTimer) { clearInterval(_logoutPollTimer); _logoutPollTimer = null; }
+  if (loadState !== 'ready') {
+    _logoutPollTimer = setInterval(() => {
+      if (!isPageActive('logout-verify')) {
+        clearInterval(_logoutPollTimer); _logoutPollTimer = null; return;
+      }
+      const state = LogoutCheck.getLoadState();
+      if (state === 'loading') {
+        if (loadingTextEl) loadingTextEl.textContent = '画面認識モデルを読み込んでいます…';
+      } else if (state === 'error') {
+        if (loadingTextEl) loadingTextEl.textContent = '画面認識モデルを読み込めませんでした。しばらくお待ちください…';
+        clearInterval(_logoutPollTimer); _logoutPollTimer = null;
+      } else {
+        // 'ready' になった → ポーリング終了（表示切り替えは onPreviewReady で行う）
+        if (loadingTextEl) loadingTextEl.textContent = 'カメラ映像を準備しています…';
+        clearInterval(_logoutPollTimer); _logoutPollTimer = null;
+      }
+    }, 300);
+  } else {
+    // 既に読み込み済みならカメラ準備中テキストに
+    if (loadingTextEl) loadingTextEl.textContent = 'カメラ映像を準備しています…';
+  }
+
   LogoutCheck.start({
+    onPreviewReady: () => {
+      // モデル読み込み完了 ＋ カメラ映像準備完了のタイミングで両方まとめて表示する
+      if (_logoutPollTimer) { clearInterval(_logoutPollTimer); _logoutPollTimer = null; }
+      if (!isPageActive('logout-verify') || _chkState[1]) return;
+      const video = document.getElementById('logout-cam-video');
+      if (video) video.style.display = '';
+      const loadingEl = document.getElementById('logout-cam-loading');
+      if (loadingEl) loadingEl.style.display = 'none';
+      if (badgeText) badgeText.textContent = 'カメラ映像を確認しています…';
+    },
     onStatus: ({ label, confidence, logoutConfidence, isOk }) => {
       if (_chkState[1]) return;
+      const video = document.getElementById('logout-cam-video');
+      if (video) video.style.display = '';
       if (preview) preview.className = 'logout-cam-preview logout-cam-preview--full ' + (isOk ? 'logout-cam-preview--good' : 'logout-cam-preview--bad');
       if (badgeText) badgeText.textContent = _logoutStatusText(label, confidence, logoutConfidence);
     },
@@ -2190,11 +3348,39 @@ function _startLogoutCameraCheck() {
       _logoutCheckMethod = 'camera';
       _setLogoutConfirmed();
     },
-    onError: () => {
+    onError: (error) => {
       // カメラ自体に問題がある場合も、本人確認なしで即座に先へは進ませない。
       // 手動ボタンは _logoutManualTimer（2分）が経過してから表示される。
-      if (preview) preview.className = 'logout-cam-preview logout-cam-preview--full logout-cam-preview--bad';
-      if (badgeText) badgeText.textContent = 'カメラでの自動確認でエラーが発生しました…';
+      if (error && error.stage === 'model') {
+        // 自動認識は停止するが、準備済みのカメラ映像は表示したままにする。
+        // モデル障害とカメラ障害を見分けられるよう、手動確認の待機は継続する。
+        if (_logoutPollTimer) { clearInterval(_logoutPollTimer); _logoutPollTimer = null; }
+        if (loadingEl) loadingEl.style.display = 'none';
+        if (preview) preview.className = 'logout-cam-preview logout-cam-preview--full logout-cam-preview--bad';
+        if (badgeText) badgeText.textContent = '画面認識モデルを読み込めませんでした。手動確認が表示されるまでお待ちください。';
+        return;
+      }
+      if (error && error.stage === 'preview') {
+        _setLogoutCameraPreviewError(`カメラは許可されていますが、映像を再生できませんでした（${error.message}）。画面を再読み込みして再試行してください。`);
+        return;
+      }
+      let msg = 'カメラでの自動確認に失敗しました。';
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        msg = !window.isSecureContext
+          ? 'この接続はカメラを利用できる安全な接続ではありません。localhostまたはHTTPSで開いてください。'
+          : 'このブラウザではカメラ機能を利用できません。ブラウザを確認してください。';
+      } else if (error && ['NotAllowedError', 'PermissionDeniedError'].includes(error.name)) {
+        msg = 'カメラの利用が拒否されました。ブラウザとOSのカメラ権限を確認してください。';
+      } else if (error && error.name === 'NotFoundError') {
+        msg = 'カメラが見つかりません。カメラの接続を確認してください。';
+      } else if (error && ['NotReadableError', 'AbortError'].includes(error.name)) {
+        msg = 'カメラを開始できません。他のアプリが使用中でないか、カメラを再接続してください。';
+      } else if (error && error.name === 'VideoPreviewTimeoutError') {
+        msg = 'カメラは許可されていますが映像が届きません。他のアプリでカメラを使用していないか確認してください。';
+      } else if (error && error.message) {
+        msg = `カメラ映像を開始できませんでした（${error.message}）。`;
+      }
+      _setLogoutCameraPreviewError(msg);
     },
   });
 }
@@ -2428,41 +3614,36 @@ async function proceedToReturnDoor() {
     return;
   }
 
-  document.getElementById('door-return-user').textContent = `${loan.name} さんの端末`;
-
-  goTo('return-door');
-
-  showLoading('解錠中...', '', 'return');
-  const cmdResult = await sendArduinoCommand('open', loan.deviceId, loan.id);
-  hideLoading();
-
-  // チェックアウト側と同様、解錠コマンドが成功しなかった場合は扉が実際には
-  // 開いていないため、閉扉ポーリングには進まず即座に手動完了ボタンを出す。
-  // （以前は結果を確認せず無条件でポーリングへ進んでいたため、解錠に失敗した
-  //   場合でも「扉が閉まるのを待っています」の画面のままタイムアウト(2分)まで
-  //   何も起きないという不具合があった）
-  if (cmdResult && !cmdResult.ok) {
-    const waitEl = document.getElementById('return-door-wait');
-    const btnEl = document.getElementById('return-manual-btn-area');
-    const hintEl = document.getElementById('return-manual-hint');
-    if (hintEl && cmdResult.error) {
-      hintEl.textContent = `解錠できませんでした（${cmdResult.error}）。端末を実際に棚へ戻し、扉を閉めたことを確認した場合のみ、手動で記録してください。`;
-    }
-    if (waitEl) waitEl.style.display = 'none';
-    if (btnEl) btnEl.style.display = '';
-    startManualCompleteAutoReturn('return');
+  if (_sysSettings.testMode === true && loan.isTestScenarioLoan === true) {
+    _resetReturnDoorCompletionState();
+    await goTo('return-door');
+    await _finalizeReturn(loan);
     return;
   }
 
+  document.getElementById('door-return-user').textContent = '返却端末';
+  _resetReturnDoorCompletionState();
+
+  const doorPageActivation = goTo('return-door');
   _navLocked = true;
+  await doorPageActivation;
+
+  showLoading('解錠中...', '扉の応答を待っています');
+  // 貸出側と同様、commandPromise を最初から Promise として初期化する。
+  // 解錠応答前に扉閉じが検出されてもonClosed内の await が undefined を
+  // 解決してしまう競合を防ぐ。
+  let _resolveReturnCommandPromise;
+  let commandPromise = new Promise(resolve => { _resolveReturnCommandPromise = resolve; });
   startDoorPolling(
     async () => {
-      const s3 = document.getElementById('return-door-step3-num');
-      _markStepDone(s3);
+      const cmdResult = await commandPromise;
+      if (cmdResult && !cmdResult.ok && !cmdResult.uncertain) return;
       vibrate([20, 50, 20]);
       await _finalizeReturn(loan);
     },
-    () => {
+    async () => {
+      const cmdResult = await commandPromise;
+      if (cmdResult && !cmdResult.ok && !cmdResult.uncertain) return;
       console.warn('[DoorPoll] 扉閉じタイムアウト。手動ボタンを表示します。');
       const waitEl = document.getElementById('return-door-wait');
       const btnEl = document.getElementById('return-manual-btn-area');
@@ -2473,6 +3654,32 @@ async function proceedToReturnDoor() {
     loan.deviceId,
     () => _startDoorHelpEscalation(false)
   );
+  const _rawReturnCommandPromise = sendArduinoCommand('open', loan.deviceId, loan.id, { purpose: 'return' }).catch((e) => {
+    console.error('[Arduino] 解錠処理で予期しないエラー:', e);
+    return { ok: false, uncertain: e.uncertain === true, error: e.message || '解錠処理に失敗しました' };
+  });
+  _rawReturnCommandPromise.then(_resolveReturnCommandPromise);
+  commandPromise = _rawReturnCommandPromise;
+  const cmdResult = await commandPromise;
+  hideLoading('解錠中...');
+
+  // 確定失敗なら手動確認へ移る。応答不明の場合は実際に開閉した可能性があるため、
+  // センサー監視を続け、閉扉が確認できたときだけ返却を確定する。
+  if (cmdResult && !cmdResult.ok && !cmdResult.uncertain) {
+    hideLoading();
+    const waitEl = document.getElementById('return-door-wait');
+    const btnEl = document.getElementById('return-manual-btn-area');
+    const hintEl = document.getElementById('return-manual-hint');
+    if (hintEl && cmdResult.error) {
+      hintEl.textContent = `解錠できませんでした（${cmdResult.error}）。端末を実際に棚へ戻し、扉を閉めたことを確認した場合のみ、手動で記録してください。`;
+    }
+    if (waitEl) waitEl.style.display = 'none';
+    if (btnEl) btnEl.style.display = '';
+    stopDoorPolling();
+    _navLocked = false;
+    startManualCompleteAutoReturn('return');
+    return;
+  }
 }
 
 async function _finalizeReturn(loan) {
@@ -2493,38 +3700,123 @@ async function _finalizeReturn(loan) {
       vibrate([30, 60, 30]);
       await syncLoans();
       updateStatusBanner();
-      refreshDoorGrid().catch(() => { });
-      const doneNameEl = document.getElementById('return-done-name');
+      refreshDoorGrid().catch(error => console.error('[DoorGrid] 返却完了後の更新に失敗しました:', error));
+      const doneStatusEl = document.getElementById('return-done-status');
       const doneDeviceEl = document.getElementById('return-done-device');
       const doneTimeEl = document.getElementById('return-done-time');
-      if (doneNameEl) doneNameEl.textContent = `${loan.name} さん`;
+      const doneCardEl = document.getElementById('return-done-card');
+      const doneWrapperEl = document.getElementById('return-done-wrapper');
+      const overdueNoticeEl = document.getElementById('return-done-overdue-notice');
+      const personRestrictionEl = document.getElementById('return-done-person-restriction');
+      const personPeriodEl = document.getElementById('return-done-person-period');
+      const personUntilEl = document.getElementById('return-done-person-until');
+      const globalRestrictionEl = document.getElementById('return-done-global-restriction');
+      const globalPeriodEl = document.getElementById('return-done-global-period');
+      const globalUntilEl = document.getElementById('return-done-global-until');
+      if (doneStatusEl) doneStatusEl.textContent = r.isLate ? '延滞返却' : '返却完了';
+      if (doneCardEl) doneCardEl.classList.toggle('done-card--overdue', !!r.isLate);
+      if (doneWrapperEl) doneWrapperEl.classList.toggle('done-wrapper--overdue', !!r.isLate);
+      if (overdueNoticeEl) {
+        overdueNoticeEl.style.display = r.isLate ? '' : 'none';
+        if (r.isLate) {
+          const formatRestrictionDate = value => {
+            if (value === 'PERMANENT') return '無期限（管理者による解除まで）';
+            const date = new Date(value || '');
+            return Number.isNaN(date.getTime())
+              ? '管理者に確認してください'
+              : new Intl.DateTimeFormat('ja-JP', {
+                year: 'numeric', month: 'long', day: 'numeric',
+                hour: '2-digit', minute: '2-digit'
+              }).format(date);
+          };
+          const hasPersonRestriction = !!r.restrictedUntil;
+          if (personRestrictionEl) personRestrictionEl.style.display = hasPersonRestriction ? '' : 'none';
+          if (personPeriodEl) {
+            personPeriodEl.textContent = hasPersonRestriction
+              ? (r.restrictionPeriod || '設定期間')
+              : '貸出制限なし';
+          }
+          if (personUntilEl) {
+            personUntilEl.textContent = hasPersonRestriction
+              ? `再開予定：${formatRestrictionDate(r.restrictedUntil)}`
+              : '今回の返却による本人制限はありません';
+          }
+
+          const hasGlobalRestriction = !!r.globalSuspendedUntil;
+          if (globalRestrictionEl) globalRestrictionEl.style.display = hasGlobalRestriction ? '' : 'none';
+          if (globalPeriodEl) {
+            globalPeriodEl.textContent = Number.isInteger(r.globalSuspensionDays) && r.globalSuspensionDays > 0
+              ? `${r.globalSuspensionDays}日間`
+              : '設定期間';
+          }
+          if (globalUntilEl) {
+            globalUntilEl.textContent = `再開予定：${formatRestrictionDate(r.globalSuspendedUntil)}`;
+          }
+        }
+      }
       if (doneDeviceEl) doneDeviceEl.textContent = loan.deviceId;
       if (doneTimeEl) {
         const now = new Date();
         doneTimeEl.textContent = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
       }
-      if (loan.returnSessionId) {
-        await CameraModule.stopAndSaveRecording({
-          reason: 'return_success',
-          action: 'return_confirm',
-          kind: 'return', // 録画の種別（返却）を明示する
-          name: loan.name,
-          email: loan.email,
-          deviceId: loan.deviceId,
-          loanId: loan.id,
-          logoutCheckMethod: _logoutCheckMethod || 'unknown', // 'camera' | 'manual'
-        });
+      window._lastReturnedLoanId = loan.id;
+      const feedbackStatus = document.getElementById('return-feedback-status');
+      if (feedbackStatus) {
+        feedbackStatus.textContent = '';
+        feedbackStatus.classList.remove('is-error', 'is-complete');
       }
+      document.querySelectorAll('#return-feedback-options button').forEach(button => {
+        button.disabled = false;
+      });
+      let recordingSaved = null;
+      // 途中で中断保存済みの場合は録画中ではない。その場合は再保存せず、
+      // 「保存できませんでした」と誤表示もしない（映像は既に保存済み）。
+      const recordingActive = typeof CameraModule.isRecording === 'function' && CameraModule.isRecording();
+      if (loan.returnSessionId && recordingActive) {
+        try {
+          recordingSaved = await CameraModule.stopAndSaveRecording({
+            reason: 'return_success',
+            action: 'return_confirm',
+            kind: 'return', // 録画の種別（返却）を明示する
+            name: loan.name || '',
+            email: loan.email || '',
+            grade: (_returnAuth.pattern && _returnAuth.pattern.label) || loan.grade || '',
+            className: _returnAuth.className || loan.className || '',
+            attendanceNumber: _returnAuth.attendanceNumber || loan.attendanceNumber || '',
+            deviceId: loan.deviceId,
+            loanId: loan.id,
+            logoutCheckMethod: _logoutCheckMethod || 'unknown', // 'camera' | 'manual'
+          });
+        } catch (e) {
+          console.error('返却録画の保存に失敗しました:', e);
+          recordingSaved = false;
+        }
+      }
+      if (loan.returnSessionId && (recordingActive || recordingSaved === false)) {
+        _showReturnRecordingSaveStatus(recordingSaved);
+      }
+      _markReturnDoorCompleteSteps();
       window._selectedLoan = null;
+      await new Promise(resolve => setTimeout(resolve, 1000));
       goTo('return-done', true);
     } else {
-      showFlash('return-door', 'error', r.message || 'エラーが発生しました。ネットワーク復帰後に再試行されます。');
+      _reportReturnIncident('finalize_failed', {
+        loanId: loan.id,
+        deviceId: loan.deviceId || '',
+        message: String(r.message || '').slice(0, 300)
+      });
+      showFlash('return-select', 'error', `返却は未完了です（${r.message || 'エラーが発生しました'}）。ネットワーク復帰後に自動再試行します。`);
       _enqueuePendingReturn({ ...loan, isDamaged: _damageReported });
       window._selectedLoan = null;
       goTo('return-select', true);
     }
   } catch (e) {
-    showFlash('return-door', 'error', '通信エラーが発生しました。ネットワーク復帰後に自動的に再試行します。');
+    _reportReturnIncident('finalize_error', {
+      loanId: loan.id,
+      deviceId: loan.deviceId || '',
+      message: String((e && e.message) || e).slice(0, 300)
+    });
+    showFlash('return-select', 'error', '返却は未完了です。通信エラーが発生しました。ネットワーク復帰後に自動再試行します。');
     _enqueuePendingReturn({ ...loan, isDamaged: _damageReported });
     window._selectedLoan = null;
     goTo('return-select', true);
@@ -2532,6 +3824,122 @@ async function _finalizeReturn(loan) {
     _processing = false;
     hideLoading();
   }
+}
+
+let _returnRatingRedirectTimer = null;
+
+function returnRatingDoneToTop() {
+  if (_returnRatingRedirectTimer) {
+    clearTimeout(_returnRatingRedirectTimer);
+    _returnRatingRedirectTimer = null;
+  }
+  cancelAutoReturn();
+  goTo('top');
+}
+
+async function submitReturnRating(rating) {
+  const loanId = window._lastReturnedLoanId;
+  const status = document.getElementById('return-feedback-status');
+  const buttons = document.querySelectorAll('#return-feedback-options button');
+  if (!loanId || ![1, 2, 3].includes(rating)) {
+    if (status) {
+      status.textContent = '評価を保存できません。トップに戻ってください。';
+      status.classList.add('is-error');
+    }
+    return;
+  }
+
+  cancelAutoReturn();
+  buttons.forEach(button => { button.disabled = true; });
+  if (status) {
+    status.textContent = '送信中...';
+    status.classList.remove('is-error', 'is-complete');
+  }
+
+  try {
+    const result = await gasCall('saveUsageRating', { loanId, rating });
+    if (!result || !result.success) {
+      throw new Error(result && result.message ? result.message : '評価を保存できませんでした');
+    }
+    if (status) {
+      status.textContent = '回答ありがとうございます！';
+      status.classList.add('is-complete');
+    }
+    const label = document.getElementById('auto-return-label');
+    if (label) label.textContent = 'まもなくトップへ戻ります';
+    if (_returnRatingRedirectTimer) clearTimeout(_returnRatingRedirectTimer);
+    _returnRatingRedirectTimer = setTimeout(() => {
+      _returnRatingRedirectTimer = null;
+      goTo('top');
+    }, 2000);
+  } catch (e) {
+    buttons.forEach(button => { button.disabled = false; });
+    if (status) {
+      status.textContent = `保存できませんでした。もう一度お試しください（${e.message}）`;
+      status.classList.add('is-error');
+    }
+    console.error('返却時の評価保存に失敗しました:', e);
+  }
+}
+
+function _resetReturnDoorCompletionState() {
+  document.getElementById('return-door-badge').textContent = '扉が開きます';
+  document.getElementById('return-door-desc').textContent = 'Chromebookを番号の扉に入れてください';
+  document.getElementById('return-door-illust').classList.remove('pulse-ok');
+  document.getElementById('return-door-step2-num').className = 'step-num active';
+  document.getElementById('return-door-step2-num').textContent = '2';
+  document.getElementById('return-door-step2-title').textContent = '扉が開いています';
+  document.getElementById('return-door-step2-desc').textContent = 'Chromebookをケースに入れて扉に置いてください';
+  document.getElementById('return-door-place-tip').style.display = '';
+  document.getElementById('return-door-step3-num').className = 'step-num pending';
+  document.getElementById('return-door-step3-num').textContent = '3';
+  document.getElementById('return-door-step3-title').textContent = '扉を閉める';
+  document.getElementById('return-door-step3-desc').innerHTML =
+    '閉めると自動で返却完了になります<br><span class="door-auto-hint">→ 扉閉じを検知して記録します</span>';
+  document.getElementById('return-door-close-tip').style.display = '';
+  const status = document.getElementById('return-recording-save-status');
+  status.querySelector('span').textContent = '本人確認録画を保存しました';
+  status.classList.remove('is-error');
+  status.style.display = 'none';
+  const doneStatus = document.getElementById('return-done-recording-status');
+  if (doneStatus) {
+    doneStatus.querySelector('span').textContent = '本人確認録画を保存しました';
+    doneStatus.classList.remove('is-error');
+    doneStatus.style.display = 'none';
+  }
+}
+
+function _markReturnDoorCompleteSteps() {
+  document.getElementById('return-door-badge').textContent = '返却完了';
+  document.getElementById('return-door-desc').textContent = '返却が完了しました';
+  document.getElementById('return-door-illust').classList.add('pulse-ok');
+  _markStepDone(document.getElementById('return-door-step2-num'));
+  _markStepDone(document.getElementById('return-door-step3-num'));
+  document.getElementById('return-door-step2-title').textContent = '端末を戻しました';
+  document.getElementById('return-door-step2-desc').textContent = '返却端末を確認しました';
+  document.getElementById('return-door-step3-title').textContent = '扉を閉めました';
+  document.getElementById('return-door-step3-desc').innerHTML =
+    '扉の閉鎖を確認しました<br><span class="door-auto-hint">→ まもなく完了画面に進みます</span>';
+  document.getElementById('return-door-place-tip').style.display = 'none';
+  document.getElementById('return-door-close-tip').style.display = 'none';
+  ['return-door-wait', 'return-door-open-warning', 'return-manual-btn-area', 'return-door-help-hint']
+    .forEach(id => { document.getElementById(id).style.display = 'none'; });
+}
+
+function _showReturnRecordingSaveStatus(saved) {
+  const message = saved === true
+    ? '本人確認録画を保存しました'
+    : saved === false
+      ? '本人確認録画を保存できませんでした。管理者にお知らせください。'
+      : '本人確認録画データを確認できませんでした。管理者にお知らせください。';
+  ['return-recording-save-status', 'return-done-recording-status'].forEach(id => {
+    const status = document.getElementById(id);
+    if (!status) return;
+    const text = status.querySelector('span');
+    if (text) text.textContent = message;
+    status.classList.toggle('is-error', saved !== true);
+    status.style.display = 'flex';
+  });
 }
 
 async function doReturnComplete() {
@@ -2566,10 +3974,10 @@ async function doReturnComplete() {
 }
 
 // 「手動で完了する」画面（扉が閉まったことを検知できない場合）で、生徒が
-// その場ですぐに離れたい場合の代替導線。画面をトップへ戻すだけ。
+// その場ですぐに離れたい場合の代替導線。
 // 貸出側: 確定前の貸出予約(active_loans)がそのまま残り、30分の掃除で自動解放される。
 // 返却側: returnComplete を呼んでいないため貸出記録も残り「貸出中」のままなので、
-//        管理者が強制返却などで事後的に解消する必要がある。
+//        画面を閉じる前に未完了であることを明確に知らせる。
 function deferDoorCompletion() {
   if (isPageActive('checkout-door') && window._pendingCheckoutLoanId && window._pendingCheckoutSessionId) {
     const loanId = window._pendingCheckoutLoanId;
@@ -2579,6 +3987,17 @@ function deferDoorCompletion() {
     gasCall('checkoutCancel', { loanId, sessionId }).catch(e => {
       console.error('貸出予約を解除できませんでした:', e);
     });
+  }
+  if (isPageActive('return-door')) {
+    const loan = window._selectedLoan;
+    _reportReturnIncident('left_before_completion', {
+      loanId: loan ? loan.id : '',
+      deviceId: loan ? loan.deviceId : ''
+    });
+    showCustomAlert('返却は未完了です',
+      '返却記録は保存されていません。端末を棚へ戻したうえで、もう一度「返却完了」を押してください。')
+      .then(() => goTo('top', true));
+    return;
   }
   goTo('top', true);
 }
@@ -2604,15 +4023,14 @@ async function backFromCheckout() {
   try {
     const name = _getCheckoutFullName();
     const part = document.getElementById('co-email-part')?.value?.trim() || '';
-    const dob = getDobValue('co-dob');
-    if (name || part || dob) {
+    if (name || part) {
       const ok = await showCustomConfirm('確認', '入力中のデータが消えます。トップに戻りますか？');
       if (!ok) {
         _backInProgress = false;
         return;
       }
     }
-    if (CameraModule.isRecording()) await CameraModule.stopAndDeleteRecording('cancel');
+    await _discardRecordingWithLoading();
     goTo('top');
   } finally {
     _backInProgress = false;
@@ -2623,24 +4041,22 @@ async function backFromReturnConfirm() {
   if (_backInProgress) return;
   _backInProgress = true;
   try {
-    if (CameraModule.isRecording()) await CameraModule.stopAndDeleteRecording('cancel');
+    await _discardRecordingWithLoading();
     goTo('return-select');
   } finally {
     _backInProgress = false;
   }
 }
 
-async function refreshStatus() {
-  const icon = document.getElementById('status-refresh-btn');
-  if (icon) icon.classList.add('spinning');
-  showLoading('情報を更新中...');
+// 途中でやめた録画の破棄が長引く場合だけローディングを表示し、
+// すぐ終わるときの一瞬のダイアログで画面遷移がちらつくのを防ぐ。
+async function _discardRecordingWithLoading() {
+  if (!CameraModule.isRecording()) return;
+  showLoading('録画を破棄しています…', 'しばらくお待ちください');
   try {
-    await syncLoans();
-    updateStatusBanner();
-    if (typeof _updateActionCards === 'function') _updateActionCards();
+    await CameraModule.stopAndDeleteRecording('cancel');
   } finally {
     hideLoading();
-    if (icon) setTimeout(() => icon.classList.remove('spinning'), 600);
   }
 }
 
@@ -2654,7 +4070,7 @@ async function updateTopPageInBackground() {
     if (seq !== _navSeq) return;
     updateStatusBanner();
     if (typeof _updateActionCards === 'function') _updateActionCards();
-    refreshDoorGrid().catch(() => { });
+    refreshDoorGrid().catch(error => console.error('[DoorGrid] ナビゲーション後の更新に失敗しました:', error));
   } catch (e) {
     console.warn('[BackgroundSync] 失敗:', e);
   }
@@ -2947,6 +4363,7 @@ function _clearDoorHelpEscalation() {
 function _initDoorGrid() {
   const grid = document.getElementById('door-status-grid');
   if (!grid) return;
+  initAdminTrigger();
   // ローディング表示に戻すため、次回の _renderDoorGrid は
   // 差分更新ではなく初回描画からやり直す。
   delete grid.dataset.doorGridInit;
@@ -2973,6 +4390,10 @@ window.addEventListener('contextmenu', e => e.preventDefault());
 function updateEmailHint() {
   const hintEl = document.getElementById('co-email-hint');
   if (!hintEl) return;
+  if (_sysSettings.checkoutFields === 'email_dob_manual') {
+    hintEl.textContent = 'メールアドレスを直接入力してください';
+    return;
+  }
   if (!_selectedEmailPattern) {
     hintEl.textContent = '';
     return;
@@ -2990,76 +4411,14 @@ selectEmailPattern = function (index, fromUserTap) {
   // 学年選択ステップから次のステップへの遷移は「次へ」ボタンだけが行う。
   // 選択チップをタップしただけでは画面が進まないように、ここから
   // checkoutGoNext() は自動では呼ばない。
-  if (fromUserTap) _gradePickedByUser = true;
+  const nextPattern = (_sysSettings.emailPatterns || [])[index];
+  const changed = _emailPatternSignature(_selectedEmailPattern) !== _emailPatternSignature(nextPattern);
+  if (fromUserTap) {
+    _gradePickedByUser = true;
+    if (changed) _resetStudentInfo();
+  }
 
   _origSelectEmailPattern(index, fromUserTap);
   updateEmailHint();
 };
 
-/* === チュートリアル（初回のみ） === */
-const TUTORIAL_SHOWN_KEY = 'tutorial_shown';
-
-function showTutorialIfFirstTime() {
-  if (localStorage.getItem(TUTORIAL_SHOWN_KEY)) return;
-  showTutorial();
-}
-
-function showTutorial() {
-  const existing = document.getElementById('tutorial-overlay');
-  if (existing) existing.remove();
-
-  const overlay = document.createElement('div');
-  overlay.id = 'tutorial-overlay';
-  overlay.className = 'tutorial-overlay';
-  overlay.innerHTML = `
-    <div class="tutorial-backdrop"></div>
-    <div class="tutorial-card">
-      <div class="tutorial-title">端末貸出管理システムへようこそ</div>
-      <div class="tutorial-steps">
-        <div class="tutorial-step">
-          <div class="tutorial-step-num">1</div>
-          <div class="tutorial-step-body">
-            <div class="tutorial-step-title">端末を借りる</div>
-            <div class="tutorial-step-desc">トップ画面の「貸出」をタップして、学年と学籍番号を入力</div>
-          </div>
-        </div>
-        <div class="tutorial-step">
-          <div class="tutorial-step-num">2</div>
-          <div class="tutorial-step-body">
-            <div class="tutorial-step-title">ドアが開きます</div>
-            <div class="tutorial-step-desc">自分の番号のドアが開いたら、Chromebookを取り出してください</div>
-          </div>
-        </div>
-        <div class="tutorial-step">
-          <div class="tutorial-step-num">3</div>
-          <div class="tutorial-step-body">
-            <div class="tutorial-step-title">返却する</div>
-            <div class="tutorial-step-desc">返却時に「返却」をタップして、Chromebookをドアに戻してください</div>
-          </div>
-        </div>
-      </div>
-      <button class="tutorial-close" onclick="closeTutorial()">はじめる</button>
-    </div>
-  `;
-
-  document.body.appendChild(overlay);
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => overlay.classList.add('show'));
-  });
-
-  overlay.querySelector('.tutorial-backdrop').addEventListener('click', closeTutorial);
-}
-
-function closeTutorial() {
-  localStorage.setItem(TUTORIAL_SHOWN_KEY, '1');
-  const overlay = document.getElementById('tutorial-overlay');
-  if (overlay) {
-    overlay.classList.remove('show');
-    setTimeout(() => overlay.remove(), 400);
-  }
-}
-
-/* === 起動時のチュートリアル表示 === */
-window.addEventListener('load', () => {
-  // チュートリアルダイアログは不要なため非表示
-});

@@ -7,6 +7,16 @@ PROJECT_DIR="$(pwd)"
 # --- 共通UIライブラリ（配色・記号・スピナー） ---
 source "${PROJECT_DIR}/scripts/ui-lib.sh"
 
+if command -v systemctl >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then
+  DISPLAY_ENV_VARS=()
+  for _display_env_var in DISPLAY XAUTHORITY XDG_SESSION_TYPE; do
+    [ -n "${!_display_env_var:-}" ] && DISPLAY_ENV_VARS+=("$_display_env_var")
+  done
+  if ! systemctl --user import-environment "${DISPLAY_ENV_VARS[@]}" >/dev/null 2>&1; then
+    warn "X11表示セッションをsystemdユーザー環境へ登録できませんでした。夜間DPMS消灯は利用できない場合があります"
+  fi
+fi
+
 # --- 引数解析（起動モードの指定） ---
 NOBROWSER=0
 FOREGROUND=0
@@ -135,20 +145,55 @@ cleanup_lock() {
 }
 
 # 既存サーバーのPIDを取得（PIDファイル or プロセス検索）
+# 複数の Node プロセスが同居する環境では、server.js の部分一致だけでは
+# 別プロセスを誤って拾ってしまう。コマンドラインを確認して、このプロジェクト
+# の server.js かつ --port で指定された本体だけを対象にする。
+match_server_pid() {
+  local pid="${1:-}"
+  [ -n "$pid" ] || return 1
+
+  local cmd=""
+  if [ -r "/proc/${pid}/cmdline" ]; then
+    cmd=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)
+  else
+    cmd=$(ps -o args= -p "$pid" 2>/dev/null || true)
+  fi
+  [ -n "$cmd" ] || return 1
+
+  echo "$cmd" | grep -Eq "(^|[[:space:]])node([[:space:]]+.*)?server\\.js([[:space:]]+.*)?--port[[:space:]]+${PORT}([[:space:]]|$)" || return 1
+  case "$cmd" in
+    *"${PROJECT_DIR}/server.js"*|*"server.js"*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 get_server_pid() {
   # 1. PIDファイルから確認
   if [ -f "$PID_FILE" ]; then
     local pid
     pid=$(cat "$PID_FILE" 2>/dev/null)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && match_server_pid "$pid"; then
       echo "$pid"
       return 0
     fi
     # PIDファイルが古い場合は削除
     rm -f "$PID_FILE"
   fi
+
   # 2. プロセス検索でフォールバック
-  pgrep -f "node .*server\.js.*--port ${PORT}" 2>/dev/null | head -1
+  local pid
+  for pid in $(pgrep -f -- "node .*server\.js" 2>/dev/null || true); do
+    if match_server_pid "$pid"; then
+      echo "$pid"
+      return 0
+    fi
+  done
+
+  return 1
 }
 
 # サーバーが起動中か確認
@@ -167,11 +212,28 @@ if [ ! -f "${PROJECT_DIR}/server.js" ]; then
 fi
 
 # --- 設定読み込み ---
-if [ -f "config.env" ]; then
-  set -a
-  source "config.env"
-  set +a
-fi
+normalize_config_env() {
+  local config_file="$1"
+  if [ -f "$config_file" ]; then
+    if grep -q $'\r' "$config_file" 2>/dev/null; then
+      perl -0pi -e 's/\r\n/\n/g; s/\r/\n/g' "$config_file" 2>/dev/null || sed -i 's/\r$//' "$config_file"
+    fi
+    set -a
+    source "$config_file"
+    set +a
+    return 0
+  fi
+
+  if [ -f "${PROJECT_DIR}/config.env.example" ]; then
+    cp "${PROJECT_DIR}/config.env.example" "$config_file"
+    chmod 600 "$config_file"
+    set -a
+    source "$config_file"
+    set +a
+    warn "config.env が無かったため config.env.example から作成しました。内容を確認してください。"
+  fi
+}
+normalize_config_env "${PROJECT_DIR}/config.env"
 
 export TZ="${TZ:-Asia/Tokyo}"
 PORT="${PORT:-3000}"
@@ -237,6 +299,10 @@ if [ "$FOREGROUND" -eq 1 ]; then
   if [ -n "$SERIAL_PORT" ]; then
     DEV_ARGS+=(--serial "$SERIAL_PORT")
   fi
+  if ! node "${PROJECT_DIR}/scripts/startup-check.js"; then
+    error "起動前チェックに失敗したため、サーバーは起動しません。"
+    exit 1
+  fi
   exec node server.js "${DEV_ARGS[@]}"
 fi
 
@@ -284,9 +350,8 @@ if [ "$USE_SYSTEMD" -eq 1 ]; then
   fi
 
   success "サーバー起動完了 (ポート ${PORT}, systemd管理)"
-  _EFFECTIVE_PW="${ADMIN_PW:-735657}"
   echo ""
-  info "管理者パスワード: ${C_CYAN}${_EFFECTIVE_PW}${C_RESET}"
+  info "管理者パスワードはセキュリティ上表示しません"
 
 else
 # 既に起動しているか確認（curl + PIDファイルの両方で判定）
@@ -343,6 +408,11 @@ else
   ARGS=(--port "$PORT")
   if [ -n "$SERIAL_PORT" ]; then
     ARGS+=(--serial "$SERIAL_PORT")
+  fi
+  if ! node "${PROJECT_DIR}/scripts/startup-check.js"; then
+    error "起動前チェックに失敗したため、サーバーは起動しません。"
+    rm -f "$LOCK_FILE"
+    exit 1
   fi
   # ADMIN_PW はコマンドライン引数では渡さない。
   # config.env を source した時点で環境変数としてエクスポート済みであり
@@ -402,10 +472,8 @@ fi
 _PID=$(get_server_pid)
 success "サーバー起動完了 (ポート ${PORT}, PID ${_PID:-不明})"
 
-# 使用中のパスワードを表示
-_EFFECTIVE_PW="${ADMIN_PW:-735657}"
 echo ""
-info "管理者パスワード: ${C_CYAN}${_EFFECTIVE_PW}${C_RESET}"
+info "管理者パスワードはセキュリティ上表示しません"
 
 fi
 # ↑ USE_SYSTEMD の分岐ここまで（以降はどちらの方式でも共通処理）
@@ -424,21 +492,15 @@ open_browser() {
   command -v "$bin" >/dev/null 2>&1 || return 1
   case "$bin" in
     xdg-open)
-      # xdg-openはURL以外の引数（--kiosk等）を受け付けない仕様のため、
-      # 素のURLだけを渡す。キオスク（全画面ロックダウン）表示にはならないが、
-      # 対応ブラウザが1つも見つからなかった場合の最終手段として使う。
+      # xdg-openはURL以外の引数を受け付けないため、素のURLだけを渡す。
       nohup "$bin" "$URL" >/dev/null 2>&1 &
       ;;
     firefox)
-      # FirefoxはChrome系と違い、キオスクオプションが -kiosk（ハイフン1つ）。
-      nohup "$bin" -kiosk "$URL" >/dev/null 2>&1 &
+      nohup "$bin" "$URL" >/dev/null 2>&1 &
       ;;
     *)
-      # google-chrome/chromium系。lib-kiosk-browser-args.sh の共通フラグを使い、
-      # kiosk-autostart.sh（ログイン自動起動）で開いたときと同じ
-      # 全画面・ロックダウン状態にする（手動起動だけ通常ウィンドウのまま、
-      # という食い違いを防ぐため）。
-      nohup "$bin" "${KIOSK_CHROME_ARGS[@]}" --app="$URL" >/dev/null 2>&1 &
+      # Chromium系は自動起動と同じく、キオスクモードでメイン画面へ配置する。
+      kiosk_launch_browser_on_main "$bin" "$URL" "DeviceLendingKiosk" >/dev/null 2>&1
       ;;
   esac
   disown
@@ -452,43 +514,41 @@ if [ "$NOBROWSER" -eq 1 ]; then
   echo -e "  ${C_CYAN}${URL}${C_RESET}"
 else
 LAUNCHED=0
-# --kiosk等の自動起動セッションで既にウィンドウが開いている場合は
+# 起動時の整理はキオスクを開く前に行う。app-guard は明示したデスクトップ
+# アプリだけを対象にし、キオスク・ブラウザ・ターミナル・未知のウィンドウは残す。
+APP_GUARD_ONCE=1 bash "${PROJECT_DIR}/scripts/app-guard.sh" 0 >/dev/null 2>&1 || true
+
+# 自動起動セッションで既にウィンドウが開いている場合は
 # 二重起動になるため、既に同URLのウィンドウが存在するかを簡易チェックする。
 #
-# 注意: pgrep -f は「コマンドライン文字列の部分一致」なので、
-#   "app=${URL}" （例: app=http://localhost:3000/）は
-#   --app=http://localhost:3000/board.html （拡張ディスプレイ側の
-#   サブモニター表示。board-watch.sh が別途起動する別ウィンドウ）にも
-#   部分一致してしまっていた。これにより「拡張ディスプレイの画面しか
-#   開いていないのに、キオスク（生徒側）画面は既に開いていると誤表示
-#   され、肝心の貸出・返却キオスク画面が開かれない」という不具合が
-#   起きていた。ここでは本来のキオスク（index.html）ウィンドウの
-#   プロセスだけを拾い、board.html（サブモニター専用ページ）を明示的に
-#   除外することで正しく検出する。
-_EXISTING_KIOSK_PID="$(pgrep -f -- "app=${URL}" 2>/dev/null | while read -r _p; do
-  _cmdline="$(tr '\0' ' ' < "/proc/${_p}/cmdline" 2>/dev/null)"
-  case "$_cmdline" in
-    *board.html*) continue ;;
-    *"app=${URL}"*) echo "$_p"; break ;;
-  esac
-done)"
+# 注意: 旧実装は "app=${URL}" だけを見ていたが、実際には
+#   chromium --kiosk http://localhost:3000/ のようにURL引数として渡される。
+#   そのため、URLそのものを見て判定し、board.html（拡張ディスプレイ側の
+#   サブモニター）を明示的に除外して、キオスク画面の既存状態を正しく確認する。
+_EXISTING_KIOSK_PID="$(
+  for _browser in chromium chromium-browser google-chrome google-chrome-stable firefox; do
+    for _p in $(pgrep -x -- "$_browser" 2>/dev/null || true); do
+      [ -n "$_p" ] || continue
+      [ -r "/proc/${_p}/cmdline" ] || continue
+      _cmdline="$(tr '\0' ' ' < "/proc/${_p}/cmdline" 2>/dev/null || true)"
+      case "$_cmdline" in
+        *board.html*) continue ;;
+      esac
+      if printf '%s' "$_cmdline" | grep -Fq -- "${URL}"; then
+        echo "$_p"
+        break 2
+      fi
+    done
+  done
+)"
 if [ -n "$_EXISTING_KIOSK_PID" ]; then
   success "キオスク画面は既に開いています"
   LAUNCHED=1
 else
-  # 実ブラウザ本体を優先して試す。xdg-openは--kiosk等のオプションを
-  # 渡せずキオスク（全画面ロック）表示にならないため、他が1つも
-  # 見つからなかった場合の最終手段としてのみ使う。
-  # キオスク起動オプションの読み込みに失敗したら、その場で警告する。
-  # ここで黙って裸の --kiosk にフォールバックすると、
-  # --overscroll-history-navigation=0（画面端スワイプでの「戻る」抑止）が
-  # 失われ、触摸だけで前のページへ戻れてしまう。対策が外れた状態で
-  # 起動してしまうため、フォールバックはしない。
+  # 画面端スワイプで履歴ナビが起きないようにする共通オプションを読み込む。
   if ! source "${PROJECT_DIR}/scripts/lib-kiosk-browser-args.sh"; then
-    warn "scripts/lib-kiosk-browser-args.sh の読み込みに失敗しました"
-    warn "画面端スワイプでの「戻る」抑止（--overscroll-history-navigation=0）が"
-    warn "付かないまま起動します。画面の隅をスワイプすると前のページへ戻れます。"
-    KIOSK_CHROME_ARGS=(--kiosk)
+    warn "scripts/lib-kiosk-browser-args.sh の読み込みに失敗しました。ブラウザ既定のオプションで起動します"
+    KIOSK_CHROME_ARGS=()
   else
     # 念のため、同じ抑止をプロファイル(Preferences)側にも書き込む。
     kiosk_prepare_overscroll_pref "${HOME}/.config/chromium" 2>/dev/null || true
@@ -500,13 +560,7 @@ else
   for bin in chromium chromium-browser firefox google-chrome google-chrome-stable xdg-open; do
     if open_browser "$bin"; then
       LAUNCHED=1
-      if [ "$bin" = "xdg-open" ]; then
-        warn "Chromium/Firefox/Chromeが見つからなかったため、既定のブラウザで通常表示（全画面ロックなし）で開きました"
-      elif [ "$bin" = "google-chrome" ] || [ "$bin" = "google-chrome-stable" ]; then
-        warn "Chromiumが見つからなかったためGoogle Chromeでキオスク表示しました。URL制限ポリシーはChromium専用のためこの起動には適用されません。'sudo apt install chromium' の導入を推奨します"
-      else
-        success "ブラウザをキオスク（全画面）モードで開きました"
-      fi
+      success "ブラウザをキオスクモードで開きました"
       break
     fi
   done

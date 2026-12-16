@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=端末貸出管理システム（サブモニター表示の自動検出）
-Comment=HDMI等で拡張ディスプレイを検出したら貸出状況ボードを自動表示します
-Exec=__DIR__/scripts/board-watch.sh
+Name=端末貸出管理システム（サブモニター表示制御）
+Comment=管理画面の設定に応じてサブモニター表示を制御します
+Exec=/bin/bash "__DIR__/scripts/board-watch.sh"
 Icon=__ICON__
 Terminal=false
 X-GNOME-Autostart-enabled=true

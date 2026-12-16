@@ -16,7 +16,7 @@ const DOOR_UNLOCK_DURATION_MS = 1000;
 // このリストのアクションは必ず POST で送る必要がある
 const GAS_WRITE_ACTIONS = new Set([
   'checkoutPrepare', 'checkoutCancel', 'checkoutCommit', 'checkout', 'checkoutAuto',
-  'returnVerify', 'returnComplete',
+  'returnVerify', 'returnComplete', 'saveUsageRating',
   'addBlacklist', 'removeBlacklist', 'clearData', 'updateSettings',
   'forceReturnLoan', 'editHistoryEntry', 'deleteHistoryEntry',
   'updateUser', 'deleteUser', 'addFailure', 'resolveFailure'

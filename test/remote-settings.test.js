@@ -12,7 +12,8 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-process.env.LOCAL_DB_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rs-')), 'test.db');
+const TEST_DB_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-'));
+process.env.LOCAL_DB_PATH = path.join(TEST_DB_DIR, 'test.db');
 const db = require('../local-db/db');
 const LDB = require('../local-db/lending');
 const RS = require('../local-db/remote_settings');
@@ -21,7 +22,13 @@ const { createRemoteSettingsApi } = require('../local-db/remote_settings_api');
 
 const TOKEN = 'a'.repeat(32);
 const quiet = { info() {}, warn() {}, error() {}, log() {} };
-const NOW = Date.parse('2026-10-05T00:00:00.000Z');
+const NOW = Date.now();
+const DEFAULT_BL_THRESHOLD = LDB.DEFAULT_SETTINGS.blThreshold;
+
+test.after(() => {
+  db.close();
+  fs.rmSync(TEST_DB_DIR, { recursive: true, force: true });
+});
 
 // 既存テストは「承認待ち」の挙動を確認するため、自動適用は空にして始める。
 function reset({ keepAuto = false } = {}) {
@@ -57,6 +64,66 @@ function deps() {
   };
 }
 
+test('運用設定の初期値が指定された既定値になっている', () => {
+  const settings = LDB.DEFAULT_SETTINGS;
+  assert.equal(settings.returnDeadlineHour, 17);
+  assert.equal(settings.returnDeadlineMinute, 0);
+  assert.equal(settings.gracePeriodMinutes, 0);
+  assert.equal(settings.blThreshold, 1);
+  assert.equal(settings.blDuration, 1);
+  assert.equal(settings.overdueGlobalSuspensionEnabled, true);
+  assert.equal(settings.overdueGlobalSuspensionDays, 7);
+  assert.equal(settings.checkoutFields, 'all');
+  assert.equal(settings.recordingRetentionDays, 21);
+  assert.equal(settings.idleTimeoutMinutes, 2);
+  assert.equal(settings.logoutCameraCheckEnabled, true);
+  assert.equal(settings.notifyEmailEnabled, false);
+  assert.equal(settings.teacherReportEnabled, false);
+  assert.deepEqual(settings.teacherReportTimes, ['07:30', '17:00']);
+  assert.equal(settings.notifyUserOnCheckout, true);
+  assert.equal(settings.notifyUserOnReturn, false);
+  assert.equal(Object.hasOwn(settings, 'boardEnabled'), false);
+  assert.equal(settings.boardShowTodayActivity, false);
+  assert.equal(settings.boardShowStudentDetails, false);
+  assert.equal(settings.boardShowEventTimes, true);
+});
+
+test('廃止された貸出状況ボード設定は更新時に保存せず、旧データからも除外する', () => {
+  reset();
+  const updated = LDB.updateSettings({
+    passcode: 'authenticated',
+    data: JSON.stringify({ boardEnabled: false }),
+    updatedBy: 'test'
+  });
+  assert.equal(updated.success, true);
+  assert.equal(Object.hasOwn(LDB.getSettings().settings, 'boardEnabled'), false);
+  const saved = JSON.parse(db.prepare('SELECT data_json FROM settings WHERE id = 1').get().data_json);
+  assert.equal(Object.hasOwn(saved, 'boardEnabled'), false);
+
+  db.prepare('INSERT OR REPLACE INTO settings (id, data_json, updated_at, updated_by) VALUES (1, ?, ?, ?)')
+    .run(JSON.stringify({ boardEnabled: false }), new Date().toISOString(), 'legacy');
+  assert.equal(Object.hasOwn(LDB.getSettings().settings, 'boardEnabled'), false);
+});
+
+test('無操作タイムアウト時間は設定値を1〜60分に正規化する', () => {
+  const current = LDB.getSettings().settings;
+  const tooShort = LDB.updateSettings({
+    passcode: 'authenticated',
+    data: JSON.stringify({ ...current, idleTimeoutMinutes: 0 }),
+    updatedBy: 'test'
+  });
+  assert.equal(tooShort.success, true);
+  assert.equal(tooShort.settings.idleTimeoutMinutes, 1);
+
+  const tooLong = LDB.updateSettings({
+    passcode: 'authenticated',
+    data: JSON.stringify({ ...tooShort.settings, idleTimeoutMinutes: 120 }),
+    updatedBy: 'test'
+  });
+  assert.equal(tooLong.success, true);
+  assert.equal(tooLong.settings.idleTimeoutMinutes, 60);
+});
+
 // ---------------------------------------------------------------- 値の正規化
 test('正規化: bool/int/enum/timeList の受理と拒否', () => {
   const S = RS.REMOTE_SCHEMA;
@@ -74,9 +141,16 @@ test('正規化: bool/int/enum/timeList の受理と拒否', () => {
   assert.equal(RS.normalizeValue(S.lendingSuspendedUntil, '2026-02-30').ok, false);
   assert.deepEqual(RS.normalizeValue(S.blReoffense, '無期限にする'), { ok: true, value: 'permanent' });
   assert.equal(RS.normalizeValue(S.blReoffense, 'forever').ok, false);
+  assert.deepEqual(RS.normalizeValue(S.checkoutFields, 'email_dob_manual'),
+    { ok: true, value: 'email_dob_manual' });
   assert.deepEqual(RS.normalizeValue(S.teacherReportTimes, '16:30, 8:30 16:30'), { ok: true, value: '08:30,16:30' });
   assert.equal(RS.normalizeValue(S.teacherReportTimes, '25:00').ok, false);
   assert.equal(RS.normalizeValue(S.teacherReportTimes, '1,2,3').ok, false);
+  assert.deepEqual(RS.normalizeValue(S.classOptions, '1, 2, A'), { ok: true, value: '1,2,A' });
+  assert.equal(RS.normalizeValue(S.classOptions, 'A,a').ok, false);
+  assert.equal(RS.normalizeValue(S.classOptions, ', ,').ok, false);
+  assert.equal(RS.normalizeValue(S.overdueGlobalSuspensionDays, '366').ok, false);
+  assert.deepEqual(RS.normalizeValue(S.overdueGlobalSuspensionDays, '365'), { ok: true, value: 365 });
   assert.deepEqual(RS.normalizeValue(S.notifyEmailAddress, 'a@example.jp, b@example.jp'),
     { ok: true, value: 'a@example.jp,b@example.jp' });
   assert.deepEqual(RS.normalizeValue(S.notifyEmailAddress, 'CLEAR'), { ok: true, value: '' });
@@ -99,6 +173,10 @@ test('全運用設定を許可し、認証情報やGAS接続設定は対象外�
     assert.equal(Object.prototype.hasOwnProperty.call(RS.REMOTE_SCHEMA, k), true, k);
     assert.equal(RS.REMOTE_SCHEMA[k].autoApplyAllowed, false, k);
   }
+  for (const k of ['overdueGlobalSuspensionEnabled', 'overdueGlobalSuspensionDays', 'classOptions']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(RS.REMOTE_SCHEMA, k), true, k);
+    assert.equal(RS.REMOTE_SCHEMA[k].autoApplyAllowed, false, k);
+  }
   // 許可項目はすべて既定の運用設定に実在する
   for (const k of Object.keys(RS.REMOTE_SCHEMA)) {
     assert.ok(Object.prototype.hasOwnProperty.call(LDB.DEFAULT_SETTINGS, k), `${k} が DEFAULT_SETTINGS に無い`);
@@ -116,6 +194,35 @@ test('取り込み: 正しい署名の依頼は承認待ちになり、設定は
   // 再受信は重複として無視
   assert.equal(RS.ingestRequest(raw, { token: TOKEN, now: NOW }).result, 'duplicate');
   assert.equal(RS.pendingCount(), 1);
+});
+
+test('取り込み: ローカル設定が不正なら依頼を保存せず、読み込みエラーを伝える', () => {
+  reset();
+  db.prepare('INSERT INTO settings (id, data_json) VALUES (1, ?)').run('[]');
+
+  assert.throws(
+    () => RS.ingestRequest(makeRaw({ maintenanceMode: true }), { token: TOKEN, now: NOW }),
+    /JSONオブジェクトではありません/
+  );
+  assert.equal(RS.pendingCount(), 0);
+  reset();
+});
+
+test('保存済み依頼のJSON破損・不正な型は空の差分にせず明示的に失敗する', () => {
+  reset();
+  const raw = makeRaw({ maintenanceMode: true });
+  assert.equal(RS.ingestRequest(raw, { token: TOKEN, now: NOW }).result, 'stored');
+
+  db.prepare('UPDATE remote_settings_requests SET changes_json = ? WHERE id = ?').run('{broken', raw.id);
+  assert.throws(() => RS.listPending(), /変更内容を読み込めません/);
+
+  db.prepare('UPDATE remote_settings_requests SET changes_json = ? WHERE id = ?').run('[]', raw.id);
+  assert.throws(() => RS.listPending(), /変更内容の形式が不正です/);
+
+  db.prepare('UPDATE remote_settings_requests SET changes_json = ? WHERE id = ?')
+    .run(JSON.stringify({ unknownSetting: true }), raw.id);
+  assert.throws(() => RS.listPending(), /変更内容の形式が不正です/);
+  reset();
 });
 
 test('取り込み: 署名不一致・改ざん・別トークンは破棄(invalid)される', () => {
@@ -184,6 +291,29 @@ test('承認: メール形式・通知先・扉の解錠時間を手動承認で
   assert.deepEqual(settings.doorUnlockDurations, changes.doorUnlockDurations);
 });
 
+test('承認: 延滞時の全体停止と学級候補を安全に反映する', () => {
+  reset();
+  const changes = {
+    overdueGlobalSuspensionEnabled: false,
+    overdueGlobalSuspensionDays: 14,
+    classOptions: '1,2,A'
+  };
+  const raw = makeRaw(changes);
+  assert.equal(RS.ingestRequest(raw, { token: TOKEN, now: NOW }).result, 'stored');
+  assert.equal(RS.pendingCount(), 1, '新しい運用項目は自動適用せず、承認待ちにする');
+
+  const result = RS.decide(raw.id, {
+    acceptKeys: Object.keys(changes),
+    decidedBy: 'tester'
+  }, deps(), NOW);
+  assert.equal(result.status, 'applied');
+  const settings = LDB.getSettings().settings;
+  assert.equal(settings.overdueGlobalSuspensionEnabled, false);
+  assert.equal(settings.overdueGlobalSuspensionDays, 14);
+  assert.deepEqual(settings.classOptions, ['1', '2', 'A']);
+  assert.equal(settings.overdueLendingSuspendedUntil, '');
+});
+
 test('取り込み: 期限切れ・不正ID', () => {
   reset();
   const old = makeRaw({ maintenanceMode: true }, { expiresAt: new Date(NOW - 1000).toISOString() });
@@ -217,7 +347,7 @@ test('差分: 現在値と依頼値を項目ごとに比較し、変更なしも
   assert.equal(byKey.returnDeadlineHour.changed, false);
   assert.equal(byKey.gracePeriodMinutes.changed, true);
   assert.equal(byKey.gracePeriodMinutes.proposed, cur.gracePeriodMinutes + 5);
-  assert.equal(byKey.teacherReportTimes.current, '08:30,16:30');
+  assert.equal(byKey.teacherReportTimes.current, '07:30,17:00');
   assert.equal(byKey.teacherReportTimes.proposed, '09:00');
 });
 
@@ -324,6 +454,46 @@ test('報告: 受信確認→結果の順にGASへ報告され、報告済みは
   assert.equal(reports[0].state, 'applied');
   assert.deepEqual(reports[0].appliedKeys, ['maintenanceMode']);
   RS.markReported(reports);
+  assert.equal(RS.collectReports().length, 0);
+});
+
+test('報告: 承認が通信中に行われたら強制実行をキューし、新しい状態を続けて報告する', async () => {
+  reset();
+  const raw = makeRaw({ maintenanceMode: true });
+  RS.ingestRequest(raw, { token: TOKEN, now: NOW });
+
+  let releaseFirstPost;
+  let notifyFirstPost;
+  const firstPostStarted = new Promise(resolve => { notifyFirstPost = resolve; });
+  const firstPostGate = new Promise(resolve => { releaseFirstPost = resolve; });
+  const bodies = [];
+  const job = createRemoteSettingsJob({
+    gasUrl: 'https://example.invalid',
+    token: TOKEN,
+    logger: quiet,
+    post: async (_url, body) => {
+      bodies.push(body);
+      if (bodies.length === 1) {
+        notifyFirstPost();
+        await firstPostGate;
+      }
+      return { success: true, requests: [], cancelIds: [] };
+    }
+  });
+
+  const firstRun = job.runOnce({ force: true });
+  await firstPostStarted;
+  const decision = RS.decide(raw.id, { acceptKeys: ['maintenanceMode'] }, deps(), NOW);
+  assert.equal(decision.status, 'applied');
+  const forcedRun = job.runOnce({ force: true });
+  releaseFirstPost();
+  await firstRun;
+  const followup = await forcedRun;
+
+  assert.equal(followup.success, true);
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[0].results.map(r => r.state), ['received']);
+  assert.deepEqual(bodies[1].results.map(r => r.state), ['applied']);
   assert.equal(RS.collectReports().length, 0);
 });
 
@@ -436,9 +606,10 @@ test('API: 一覧(差分つき)→一部承認→履歴、設定の更新と監�
   const list = await api.handle('GET', '/api/remote-settings', '');
   assert.equal(list.status, 200);
   assert.equal(list.body.pending.length, 1);
+  assert.equal(list.body.schema.find(s => s.key === 'notifyEmailAddress').autoApplyAllowed, false);
   assert.equal(list.body.pending[0].note, '放課後に変更お願いします');
   const row = list.body.pending[0].rows.find(r => r.key === 'blThreshold');
-  assert.equal(row.current, 3);
+  assert.equal(row.current, DEFAULT_BL_THRESHOLD);
   assert.equal(row.proposed, 5);
   assert.equal((await api.handle('GET', '/api/remote-settings/summary', '')).body.pending, 1);
 
@@ -516,7 +687,7 @@ test('自動適用: 混在した依頼は自動対象だけ即時適用し、残
   const ok = RS.decide(raw.id, { acceptKeys: ['gracePeriodMinutes'], decidedBy: 'tester' }, d, NOW);
   assert.equal(ok.status, 'partial');
   assert.deepEqual(ok.appliedKeys.sort(), ['gracePeriodMinutes', 'maintenanceMode']);
-  assert.equal(LDB.getSettings().settings.blThreshold, 3);
+  assert.equal(LDB.getSettings().settings.blThreshold, DEFAULT_BL_THRESHOLD);
 });
 
 test('自動適用: 残りをすべて承認すれば applied、すべて却下しても自動分があれば partial', () => {
@@ -533,7 +704,7 @@ test('自動適用: 残りをすべて承認すれば applied、すべて却下�
   const rej = RS.decide(b.id, { acceptKeys: [] }, d, NOW);
   assert.equal(rej.status, 'partial');
   assert.deepEqual(rej.appliedKeys, ['lendingSuspended']);
-  assert.equal(LDB.getSettings().settings.blThreshold, 3);
+  assert.equal(LDB.getSettings().settings.blThreshold, DEFAULT_BL_THRESHOLD);
 });
 
 test('自動適用: autoDeps が無ければ（自動適用の対象でも）承認待ちになる', () => {
@@ -548,7 +719,7 @@ test('自動適用: 署名不正・許可外・期限切れ・範囲外は自動
   reset({ keepAuto: true });
   const d = deps();
   RS.ingestRequest(makeRaw({ maintenanceMode: true }, { signToken: 'z'.repeat(32) }), { token: TOKEN, now: NOW, autoDeps: d });
-  RS.ingestRequest(makeRaw({ maintenanceMode: true, notifyEmailAddress: 'x@y.z' }), { token: TOKEN, now: NOW, autoDeps: d });
+  RS.ingestRequest(makeRaw({ maintenanceMode: true, adminPassword: '123456' }), { token: TOKEN, now: NOW, autoDeps: d });
   RS.ingestRequest(makeRaw({ maintenanceMode: true }, { expiresAt: new Date(NOW - 1000).toISOString() }), { token: TOKEN, now: NOW, autoDeps: d });
   RS.ingestRequest(makeRaw({ maintenanceMode: true, returnDeadlineHour: 99 }), { token: TOKEN, now: NOW, autoDeps: d });
   assert.equal(d.calls.length, 0);
@@ -604,7 +775,7 @@ test('ジョブ: 自動適用の対象は即時反映・監査ログ・事前バ
   const r = await job.runOnce({ force: true });
   assert.equal(r.success, true);
   assert.equal(LDB.getSettings().settings.maintenanceMode, true, '自動適用');
-  assert.equal(LDB.getSettings().settings.blThreshold, 3, '承認が必要な項目は未適用');
+  assert.equal(LDB.getSettings().settings.blThreshold, DEFAULT_BL_THRESHOLD, '承認が必要な項目は未適用');
   assert.equal(snapshots, 1);
   assert.equal(audits.length, 1);
   assert.equal(audits[0][0], 'remote_settings_auto_apply');
@@ -623,11 +794,15 @@ function loadGas(extra = {}) {
   const sandbox = {
     console: quiet,
     Utilities: {
-      computeHmacSha256Signature: (msg, key) => Array.from(crypto.createHmac('sha256', key).update(msg, 'utf8').digest()).map(b => (b > 127 ? b - 256 : b)),
+      computeHmacSha256Signature: (msg, key, charset) => {
+        assert.equal(charset, 'UTF-8', 'GASは署名文字列をUTF-8でエンコードする');
+        return Array.from(crypto.createHmac('sha256', key).update(msg, 'utf8').digest()).map(b => (b > 127 ? b - 256 : b));
+      },
+      Charset: { UTF_8: 'UTF-8' },
       formatDate: (d, tz, fmt) => (fmt === 'yyyyMMddHHmmss' ? d.toISOString().replace(/[-:T]/g, '').slice(0, 14) : fmt === 'yyyy-MM-dd' ? d.toISOString().slice(0, 10) : d.toISOString().slice(0, 16).replace('T', ' ')),
       getUuid: () => crypto.randomUUID(),
       computeDigest: (alg, text) => Array.from(crypto.createHash('sha256').update(String(text), 'utf8').digest()).map(b => (b > 127 ? b - 256 : b)),
-      DigestAlgorithm: { SHA_256: 'SHA_256' }, Charset: { UTF_8: 'UTF_8' },
+      DigestAlgorithm: { SHA_256: 'SHA_256' },
       sleep: () => {}
     },
     PropertiesService: { getScriptProperties: () => ({
@@ -637,11 +812,18 @@ function loadGas(extra = {}) {
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
     Session: { getScriptTimeZone: () => 'Etc/GMT' },
     ScriptApp: { getService: () => ({ getUrl: () => 'https://script.google.com/macros/s/FAKE/exec' }) },
+    SpreadsheetApp: { WrapStrategy: { WRAP: 'WRAP', CLIP: 'CLIP' } },
+    _fitSheetColumns() {},
     _currentSyncToken: () => TOKEN,
     _timingSafeStringEqual: (a, b) => String(a) === String(b),
     ...extra
   };
   vm.createContext(sandbox);
+  for (const name of ['_rsValidDateOnly', '_rsSuspensionValidation', '_remoteSettingsSyncInner']) {
+    const dependency = new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`).exec(GAS_SRC);
+    assert.ok(dependency, `${name} が Code.gs に見つかりません`);
+    vm.runInContext(dependency[0], sandbox);
+  }
   // 副作用の無い定義だけを評価するため、必要な部分(リモート設定ブロック)を取り出す
   const start = GAS_SRC.indexOf('const SHEET_RS_INPUT');
   assert.ok(start > 0, 'リモート設定ブロックが Code.gs に見つかりません');
@@ -683,6 +865,9 @@ test('GAS: 正規化規則は教室PC側と同じ結果になる', () => {
     ['returnDeadlineHour', [15, '15', 24, -1, 1.5, '', 'abc', true]],
     ['blReoffense', ['double', '無期限にする', 'zzz']],
     ['teacherReportTimes', ['8:30,16:30', '16:30 08:30', '25:00', '', '1:1,2:2,3:3,4:4,5:5,6:6,7:7']],
+    ['classOptions', ['1, 2, A', 'A,a', '', 'this-is-too-long-option']],
+    ['overdueGlobalSuspensionEnabled', ['オン', 'オフ', 'unknown']],
+    ['overdueGlobalSuspensionDays', ['1', '365', '0', '366']],
     ['notifyEmailAddress', ['a@example.jp,b@example.jp', 'CLEAR', 'bad address']],
     ['doorUnlockDurations', [[1000, ...Array(11).fill(1000)], '1000,1200,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000', [99, ...Array(11).fill(1000)]]],
     ['emailPatterns', [[{ label: '1年生', template: 'school_{{input}}@example.jp', length: 4, inputType: 'digits' }],
@@ -710,9 +895,9 @@ test('GAS: 入力シートから変更を取り出す(未入力は無視、同�
     ['notifyEmailAddress', '', '', '', 'a@b.c', '']
   ];
   const r = JSON.parse(JSON.stringify(gas._rsCollectChanges(rows, current)));
-  assert.deepEqual(r.changes, { maintenanceMode: true });
+  assert.deepEqual(r.changes, { maintenanceMode: true, notifyEmailAddress: 'a@b.c' });
   assert.deepEqual(r.unchanged.sort(), ['定期レポートの送信時刻', '返却期限（時）'].sort());
-  assert.equal(r.errors.length, 2);
+  assert.equal(r.errors.length, 1);
 });
 
 test('GAS: 依頼の登録 → 取得 → 結果報告 → 教室PCへの取り込みまで一続きで動く', () => {
@@ -725,9 +910,11 @@ test('GAS: 依頼の登録 → 取得 → 結果報告 → 教室PCへの取り�
     getRange: (row, col, nRows = 1, nCols = 1) => ({
       getValues: () => { const out = []; for (let i = 0; i < nRows; i++) { const r = grid[row - 1 + i] || []; out.push(Array.from({ length: nCols }, (_, c) => (r[col - 1 + c] === undefined ? '' : r[col - 1 + c]))); } return out; },
       setValue: v => { grid[row - 1] = grid[row - 1] || []; grid[row - 1][col - 1] = v; },
+      setValues: values => values.forEach((valuesRow, i) => { grid[row - 1 + i] = grid[row - 1 + i] || []; valuesRow.forEach((v, j) => { grid[row - 1 + i][col - 1 + j] = v; }); }),
+      clearContent: () => { for (let i = 0; i < nRows; i++) for (let j = 0; j < nCols; j++) { if (grid[row - 1 + i]) grid[row - 1 + i][col - 1 + j] = ''; } },
       setNumberFormat() { return this; }, setFontWeight() { return this; }, setBackground() { return this; }, setFontColor() { return this; }
     }),
-    setFrozenRows() {}, setColumnWidth() {}, hideColumns() {}, setTabColor() {}
+    setFrozenRows() {}, setColumnWidth() {}, autoResizeColumns() {}, hideColumns() {}, setTabColor() {}
   };
   grid.push(['header']);
   const gas = loadGas({
@@ -764,9 +951,11 @@ test('GAS: 未処理の依頼が上限に達したら新規依頼を拒否する
     getLastRow: () => grid.length, appendRow: r => grid.push(r.slice()),
     getRange: (row, col, nRows = 1, nCols = 1) => ({
       getValues: () => { const out = []; for (let i = 0; i < nRows; i++) { const r = grid[row - 1 + i] || []; out.push(Array.from({ length: nCols }, (_, c) => (r[col - 1 + c] === undefined ? '' : r[col - 1 + c]))); } return out; },
+      setValues: values => values.forEach((valuesRow, i) => { grid[row - 1 + i] = grid[row - 1 + i] || []; valuesRow.forEach((v, j) => { grid[row - 1 + i][col - 1 + j] = v; }); }),
+      clearContent: () => { for (let i = 0; i < nRows; i++) for (let j = 0; j < nCols; j++) { if (grid[row - 1 + i]) grid[row - 1 + i][col - 1 + j] = ''; } },
       setValue() {}, setNumberFormat() { return this; }, setFontWeight() { return this; }, setBackground() { return this; }, setFontColor() { return this; }
     }),
-    setFrozenRows() {}, setColumnWidth() {}, hideColumns() {}, setTabColor() {}
+    setFrozenRows() {}, setColumnWidth() {}, autoResizeColumns() {}, hideColumns() {}, setTabColor() {}
   };
   const gas = loadGas({
     getSpreadsheet: () => ({ getSheetByName: () => sheet, insertSheet: () => sheet }),
@@ -784,9 +973,18 @@ test('配線: 管理画面のタブ・スクリプト・サーバーのルート
   const root = path.join(__dirname, '..');
   const html = fs.readFileSync(path.join(root, 'admin.html'), 'utf8');
   const adminJs = fs.readFileSync(path.join(root, 'js', 'admin.js'), 'utf8');
+  const cspBindings = fs.readFileSync(path.join(root, 'js', 'csp-bindings.js'), 'utf8');
   const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
   assert.match(html, /id="view-remote"/);
   assert.match(html, /js\/admin-remote-settings\.js/);
+  assert.match(html, /css\/admin-remote-settings\.css/);
+  const refreshBinding = /id="rs-refresh-btn" data-csp-click-id="([^"]+)"[^>]*>(?:<span\b[^>]*><\/span>)?画面を更新/.exec(html);
+  const pollBinding = /id="rs-poll-btn" data-csp-click-id="([^"]+)">GASを確認/.exec(html);
+  assert.ok(refreshBinding, '更新ボタンは外部CSPハンドラーに接続されている');
+  assert.ok(pollBinding, 'GAS確認ボタンは外部CSPハンドラーに接続されている');
+  assert.match(cspBindings, new RegExp(`id: "${refreshBinding[1]}", event: "click", handler: function\\(event\\) \\{ loadRemoteSettingsView\\(\\) \\}`));
+  assert.match(cspBindings, new RegExp(`id: "${pollBinding[1]}", event: "click", handler: function\\(event\\) \\{ rsPollNow\\(\\) \\}`));
+  assert.match(html, /class="banner cloud-sync-banner"/);
   assert.match(adminJs, /remote: \(\) => loadRemoteSettingsView\(\)/);
   const routeAt = server.indexOf("url.pathname === '/api/remote-settings'");
   assert.ok(routeAt > 0, 'サーバーに /api/remote-settings のルートが無い');
@@ -800,13 +998,21 @@ test('配線: 管理画面のタブ・スクリプト・サーバーのルート
 function fakeSheet() {
   const grid = [['header']];
   const sheet = {
-    getLastRow: () => grid.length, appendRow: r => grid.push(r.slice()),
+    getLastRow: () => {
+      for (let i = grid.length - 1; i >= 0; i--) {
+        if (grid[i] && grid[i].some(value => value !== '' && value !== null && value !== undefined)) return i + 1;
+      }
+      return 0;
+    },
+    appendRow: r => grid.push(r.slice()),
     getRange: (row, col, nRows = 1, nCols = 1) => ({
       getValues: () => { const out = []; for (let i = 0; i < nRows; i++) { const r = grid[row - 1 + i] || []; out.push(Array.from({ length: nCols }, (_, c) => (r[col - 1 + c] === undefined ? '' : r[col - 1 + c]))); } return out; },
       setValue: v => { grid[row - 1] = grid[row - 1] || []; grid[row - 1][col - 1] = v; },
+      setValues: values => values.forEach((valuesRow, i) => { grid[row - 1 + i] = grid[row - 1 + i] || []; valuesRow.forEach((v, j) => { grid[row - 1 + i][col - 1 + j] = v; }); }),
+      clearContent: () => { for (let i = 0; i < nRows; i++) for (let j = 0; j < nCols; j++) { if (grid[row - 1 + i]) grid[row - 1 + i][col - 1 + j] = ''; } },
       setNumberFormat() { return this; }, setFontWeight() { return this; }, setBackground() { return this; }, setFontColor() { return this; }
     }),
-    setFrozenRows() {}, setColumnWidth() {}, hideColumns() {}, setTabColor() {}
+    setFrozenRows() {}, setColumnWidth() {}, autoResizeColumns() {}, hideColumns() {}, setTabColor() {}
   };
   return { grid, sheet };
 }
@@ -818,6 +1024,7 @@ function operatorGas(settings = { maintenanceMode: false, returnDeadlineHour: 16
     getRemoteSettings: () => ({ success: true, settings, updatedAt: '2026-10-05T00:00:00.000Z' })
   });
   gas.__grid = grid;
+  gas.__sheet = sheet;
   return gas;
 }
 
@@ -844,6 +1051,54 @@ test('GAS操作キー: 発行→認証→失効。ハッシュだけが保存さ
   const c3 = J(gas.issueRemoteOperatorKey('佐藤先生', true));
   assert.equal(gas._rsVerifyOperator(c2.key), null);
   assert.equal(gas._rsVerifyOperator(c3.key), '佐藤先生');
+  assert.equal(gas.resetRemoteOperatorKeys(), 1);
+  assert.equal(gas.__store.has('RS_OPERATOR_KEYS'), false, '一括削除でプロパティ自体を削除');
+  assert.equal(gas._rsVerifyOperator(c3.key), null, '一括削除したキーは使えない');
+});
+
+test('GASキー管理APIは安全なメタデータだけを返し、個別・一括失効を行える', () => {
+  const gas = operatorGas();
+  const first = J(gas.issueRemoteOperatorKey('山田先生', true));
+  const second = J(gas.issueRemoteOperatorKey('佐藤先生', true));
+
+  const listed = J(gas.listRemoteOperatorKeysApi());
+  assert.equal(listed.success, true);
+  assert.deepEqual(listed.keys.map(key => key.label), ['山田先生', '佐藤先生']);
+  assert.ok(listed.keys.every(key => Object.keys(key).sort().join(',') === 'createdAt,label'));
+  assert.equal(JSON.stringify(listed).includes(first.key), false);
+  assert.equal(JSON.stringify(listed).includes(gas.__store.get('RS_OPERATOR_KEYS').match(/"hash":"([^"]+)"/)[1]), false);
+
+  assert.deepEqual(J(gas.revokeRemoteOperatorKeyApi({ label: '山田先生' })), { success: true, revoked: 1 });
+  assert.equal(gas._rsVerifyOperator(first.key), null);
+  assert.equal(gas._rsVerifyOperator(second.key), '佐藤先生');
+  assert.deepEqual(J(gas.revokeAllRemoteOperatorKeysApi()), { success: true, revoked: 1 });
+  assert.equal(gas._rsVerifyOperator(second.key), null);
+  assert.deepEqual(J(gas.listRemoteOperatorKeysApi()), { success: true, keys: [] });
+  assert.equal(J(gas.revokeRemoteOperatorKeyApi({ label: '' })).success, false);
+});
+
+test('GAS依頼シート: 手動削除で残った空行と非表示データを詰めてから新しい依頼を追加する', () => {
+  const gas = operatorGas();
+  const first = gas._rsCreateRequest({ maintenanceMode: true }, '削除対象', 'test', TOKEN);
+  const second = gas._rsCreateRequest({ maintenanceMode: false }, '残す依頼', 'test', TOKEN);
+  assert.equal(first.success, true);
+  assert.equal(second.success, true);
+
+  // 表示列を手動で消しても、隠れているJSONと状態が残る状況を再現。
+  gas.__grid[1].splice(0, 10, ...Array(10).fill(''));
+  assert.equal(gas.__grid[1][10] !== '', true);
+
+  const third = gas._rsCreateRequest({ maintenanceMode: true }, '新しい依頼', 'test', TOKEN);
+  assert.equal(third.success, true, third.message);
+  assert.equal(gas.__grid[1][0], second.id, '残っている依頼を空行より上へ詰める');
+  assert.equal(gas.__grid[2][0], third.id, '新しい依頼を直後の行へ追加する');
+  assert.equal(JSON.parse(gas.__grid[1][10]).id, second.id, '依頼データと状態の列も一緒に移動する');
+  assert.equal(gas.__sheet.getLastRow(), 3, '空行が残らない');
+  assert.deepEqual(gas._rsReadRequests(gas.__sheet).map(request => request.v[0]), [second.id, third.id]);
+  assert.equal(gas.resetRemoteOperatorKeys(), 0, 'キーがない場合は0件');
+  assert.match(GAS_SRC, /\.addItem\('すべての操作キーを削除', 'clearAllRemoteOperatorKeysFromMenu'\)/);
+  assert.match(GAS_SRC, /function resetRemoteOperatorKeys\(\)/);
+  assert.match(GAS_SRC, /ui\.ButtonSet\.YES_NO[\s\S]*?resetRemoteOperatorKeys\(\)/);
 });
 
 test('GAS submit: キー認証、検証、署名付き依頼が教室PCで受理され、依頼者名が付く', () => {
@@ -852,7 +1107,9 @@ test('GAS submit: キー認証、検証、署名付き依頼が教室PCで受理
   const { key } = J(gas.issueRemoteOperatorKey('山田先生', true));
   assert.equal(J(gas.remoteSettingsSubmit({ key: 'rsk_' + 'a'.repeat(64), changes: { maintenanceMode: true } })).code, 'auth');
   assert.equal(J(gas.remoteSettingsSubmit({ key, changes: {} })).success, false);
-  assert.match(J(gas.remoteSettingsSubmit({ key, changes: { notifyEmailAddress: 'a@b.c' } })).message, /許可されていない/);
+  const emailRequest = J(gas.remoteSettingsSubmit({ key, changes: { notifyEmailAddress: 'a@b.c' } }));
+  assert.equal(emailRequest.success, true, '通知先メールは許可項目として依頼できる');
+  assert.equal(J(gas.remoteSettingsCancel({ key, id: emailRequest.id })).cancelled, 1);
   assert.match(J(gas.remoteSettingsSubmit({ key, changes: { returnDeadlineHour: 99 } })).message, /範囲/);
   const indefinite = J(gas.remoteSettingsSubmit({ key, changes: { lendingSuspended: true } }));
   assert.equal(indefinite.success, true, indefinite.message);
@@ -902,7 +1159,7 @@ test('GAS cancel: 未処理の依頼を取り消せる（個別・一括）', ()
   const gas = operatorGas();
   const { key } = J(gas.issueRemoteOperatorKey('山田先生', true));
   const a = J(gas.remoteSettingsSubmit({ key, changes: { lendingSuspended: true, lendingSuspendedUntil: '2026-12-31' } }));
-  const b = J(gas.remoteSettingsSubmit({ key, changes: { boardEnabled: false } }));
+  const b = J(gas.remoteSettingsSubmit({ key, changes: { boardShowBlacklist: true } }));
   assert.equal(J(gas.remoteSettingsCancel({ key: 'bad' })).code, 'auth');
   assert.equal(J(gas.remoteSettingsCancel({ key, id: a.id })).cancelled, 1);
   const pulled = J(gas.remoteSettingsSync({ results: [] }));
@@ -938,20 +1195,30 @@ test('USB用HTML: 外部読み込みなし・通信先はGASのみ・データ�
   const csp = /http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(html);
   assert.ok(csp, 'CSPが設定されていない');
   assert.match(csp[1], /default-src 'none'/);
-  assert.match(csp[1], /connect-src https:\/\/script\.google\.com https:\/\/script\.googleusercontent\.com(;|$)/);
+  assert.match(csp[1], /script-src 'unsafe-inline' https:\/\/script\.google\.com https:\/\/script\.googleusercontent\.com(?:;|$)/);
   assert.doesNotMatch(csp[1], /\*|http:/);
   // 外部のスクリプト・スタイル・画像・フォントを読み込まない
-  assert.doesNotMatch(html, /<script[^>]+src=|<link[^>]+href=|<img[^>]+src="http|@import|url\(http/i);
-  const script = /<script>([\s\S]*)<\/script>/.exec(html)[1];
-  // 受け取ったデータをHTMLとして解釈させる書き方をしない
-  assert.doesNotMatch(script, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function/);
+  assert.doesNotMatch(html, /<script[^>]+src=|<link[^>]+href=["']https?:|<img[^>]+src="http|@import|url\(http/i);
+  const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g));
+  const script = scripts[scripts.length - 1][1];
+  // GASからの応答・エラーメッセージをHTMLとして挿入しない。
+  assert.match(script, /row\.appendChild\(h\('span', \{ text: message \}\)\)/);
+  assert.doesNotMatch(script, /(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\s*=\s*[^;\n]*\b(?:data|res|response|message|label|note|error)\b/);
+  assert.match(script, /function iconSvg\(name, cls\)/);
+  assert.match(script, /setBannerIcon\('(warn|block|check)'\)/);
   // キーを端末に残さない
-  assert.doesNotMatch(script, /localStorage|sessionStorage|indexedDB|document\.cookie/);
+  assert.doesNotMatch(script, /sessionStorage|indexedDB|document\.cookie/);
+  assert.deepEqual(
+    Array.from(script.matchAll(/localStorage\.(?:getItem|setItem)\(['"]([^'"]+)/g), match => match[1]),
+    ['admin-theme']
+  );
   // URLを検証してからキーを送る
   assert.match(script, /GAS_RE\.test\(url\)/);
   assert.ok(script.includes('script\\.google\\.com\\/macros\\/s\\/'));
-  // プリフライトを避けるため text/plain で送る
-  assert.match(script, /text\/plain;charset=utf-8/);
+  // file:// からの通信はCORSを使わないJSONPで行い、Refererを送らない
+  assert.match(script, /window\[cbName\] = function \(json\)/);
+  assert.match(script, /script\.referrerPolicy = 'no-referrer'/);
+  assert.match(script, /script\.src = conn\.url/);
   // 構文エラーがない
   assert.doesNotThrow(() => new Function(script));
 });

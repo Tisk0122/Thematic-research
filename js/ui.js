@@ -1,7 +1,82 @@
 'use strict';
 
 let _navSeq = 0;
-let _sysSettings = { checkoutFields: 'email_dob', returnVerify: true, idleTimeoutEnabled: true, returnDeadlineHour: 16, returnDeadlineMinute: 0, logoutCameraCheckEnabled: true, lendingSuspended: false, lendingSuspendedUntil: '' };
+let _pendingPageTransition = null;
+let _testModeScenario = { scenario: 'none', pageId: '' };
+const _testScenarioStatusOverlays = {
+  'daily-checkout-closed': 'daily-checkout-closed',
+  maintenance: 'maintenance-overlay',
+  'lending-suspended': 'lending-suspended-overlay',
+  'arduino-disconnected': 'arduino-down-overlay'
+};
+let _sysSettings = {
+  checkoutFields: 'all',
+  classOptions: ['A', 'B', 'C', 'D', 'E', 'F'],
+  returnVerify: true,
+  idleTimeoutEnabled: true,
+  idleTimeoutMinutes: 2,
+  ecoModeEnabled: true,
+  ecoModeIdleMinutes: 2,
+  ecoModeScreenOffEnabled: true,
+  ecoModeNightStart: '20:00',
+  ecoModeNightEnd: '05:00',
+  ecoModeScreenOffMinutes: 5,
+  blThreshold: 1,
+  blDuration: 1,
+  blReoffense: 'double',
+  returnDeadlineHour: 17,
+  returnDeadlineMinute: 0,
+  gracePeriodMinutes: 0,
+  overdueGlobalSuspensionEnabled: true,
+  overdueGlobalSuspensionDays: 7,
+  logoutCameraCheckEnabled: true,
+  lendingSuspended: false,
+  lendingSuspendedUntil: '',
+  overdueLendingSuspendedUntil: ''
+};
+
+let _adminTapQueue = Promise.resolve();
+let _adminTriggerLockedUntil = 0;
+
+async function _sendAdminTap(deviceId) {
+  if (Date.now() < _adminTriggerLockedUntil) return;
+  try {
+    const res = await fetch('/api/admin-trigger', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tap: deviceId })
+    });
+    const data = await res.json();
+    if (res.status === 429 || data.state === 'locked') {
+      _adminTriggerLockedUntil = Date.now() + Number(data.lockMs || 60000);
+      return;
+    }
+    if (data.state === 'match') showAdminPasswordDialog();
+  } catch (error) {
+    dlog('[AdminTrigger] タップ報告に失敗しました', error);
+  }
+}
+
+function reportAdminTap(deviceId) {
+  if (Date.now() < _adminTriggerLockedUntil) return;
+  _adminTapQueue = _adminTapQueue.then(() => _sendAdminTap(deviceId));
+}
+
+function initAdminTrigger() {
+  if (window.__adminTriggerBound) return;
+  const grid = document.getElementById('door-status-grid');
+  if (!grid) return;
+  grid.addEventListener('click', event => {
+    const tile = event.target.closest('[data-device-id]');
+    if (!tile) return;
+    reportAdminTap(tile.dataset.deviceId);
+  });
+  window.__adminTriggerBound = true;
+}
+
+function showAdminPasswordDialog() {
+  location.href = 'admin.html';
+}
 
 function dlog(...args) {
   if (_sysSettings.enableDebugLogs === true) console.log(...args);
@@ -22,7 +97,6 @@ const _connState = {
   serverUpdated: null,  // Date
   gasUpdated: null,
 };
-let _connCheckInterval = null;
 
 const CACHE_KEYS = {
   loans: 'cache_loans',
@@ -42,9 +116,6 @@ function _loadCache(key) {
   } catch (_) { return null; }
 }
 
-let _arduinoStateKnown = false;
-let _arduinoAlertHideTimer = null;
-
 function _setConnState(service, ok) {
   if (service === 'server') {
     _connState.server = ok;
@@ -53,48 +124,8 @@ function _setConnState(service, ok) {
     _connState.gas = ok;
     if (ok) _connState.gasUpdated = new Date();
   } else if (service === 'arduino') {
-    const prevKnownValue = _arduinoStateKnown ? _connState.arduino : null;
     _connState.arduino = !!ok;
-    _arduinoStateKnown = true;
-    _updateArduinoAlertBar(!!ok, prevKnownValue);
-  }
-}
-
-// Arduino（施錠装置）の接続・切断・再接続を、画面上部のバナーで
-// はっきりと知らせる。切断中は赤で常時表示し続け、再接続した瞬間だけ
-// 緑のバナーを数秒間表示して自動的に消える。
-// prevKnownValue が null の場合（起動直後でまだ一度も状態を把握していない場合）は、
-// 「再接続した」という演出は行わず、単に現在の状態をそのまま反映するだけにする
-// （起動直後に毎回「再接続しました」が出てしまうのを防ぐため）。
-function _updateArduinoAlertBar(connected, prevKnownValue) {
-  _updateArduinoDownScreen(connected);
-
-  const bar = document.getElementById('arduino-alert-bar');
-  if (!bar) return;
-  const titleEl = document.getElementById('arduino-alert-bar-title');
-  const descEl = document.getElementById('arduino-alert-bar-desc');
-
-  if (_arduinoAlertHideTimer) { clearTimeout(_arduinoAlertHideTimer); _arduinoAlertHideTimer = null; }
-
-  if (!connected) {
-    bar.classList.remove('is-reconnected');
-    bar.classList.add('is-visible');
-    document.body.classList.add('has-arduino-alert');
-    if (titleEl) titleEl.textContent = 'Arduino（施錠装置）が切断されています';
-    if (descEl) descEl.textContent = '扉の自動解錠ができないため、貸出（端末の受け取り）を停止しています。係の先生にお知らせください。';
-  } else if (prevKnownValue === false) {
-    // 切断 → 再接続 の変化を検知した場合のみ、成功バナーを一時的に表示する
-    bar.classList.add('is-visible', 'is-reconnected');
-    document.body.classList.add('has-arduino-alert');
-    if (titleEl) titleEl.textContent = 'Arduino（施錠装置）が再接続されました';
-    if (descEl) descEl.textContent = '扉の自動解錠が復旧しました。貸出を再開できます。';
-    _arduinoAlertHideTimer = setTimeout(() => {
-      bar.classList.remove('is-visible');
-      document.body.classList.remove('has-arduino-alert');
-    }, 5000);
-  } else {
-    bar.classList.remove('is-visible', 'is-reconnected');
-    document.body.classList.remove('has-arduino-alert');
+    _updateArduinoDownScreen(!!ok);
   }
 }
 
@@ -102,33 +133,143 @@ function _updateArduinoAlertBar(connected, prevKnownValue) {
 // 「システム停止画面」を表示する。解錠指示そのものが物理的に届かない
 // 以上、貸出・返却の一部だけを止めても中途半端な状態を招くだけなので、
 // 操作そのものを全面的に止め、原因（Arduino切断）をはっきり伝える。
-// 進行中の待機系オーバーレイ（チュートリアル・無操作タイムアウト）は
-// 表示していても意味が無いため、この画面を出す際に一緒に閉じる。
+// 進行中の無操作タイムアウト表示は意味が無いため、この画面を出す際に閉じる。
 function _updateArduinoDownScreen(connected) {
   const overlay = document.getElementById('arduino-down-overlay');
   if (!overlay) return;
 
-  if (!connected) {
-    overlay.style.display = 'flex';
+  // テストモードでは実際のArduino切断中でも動作確認を続けられるようにする
+  // （「arduino-disconnected」シナリオの再現表示は従来どおり行う）。
+  if ((!connected && _sysSettings.testMode !== true) || _testModeScenario.scenario === 'arduino-disconnected') {
+    _setSystemStatusOverlay('arduino-down-overlay', true);
     document.body.classList.add('has-arduino-down-overlay');
 
-    const tutorial = document.getElementById('tutorial-overlay');
-    if (tutorial) tutorial.remove();
     if (typeof hideIdleCountdown === 'function') hideIdleCountdown();
   } else {
-    overlay.style.display = 'none';
+    _setSystemStatusOverlay('arduino-down-overlay', false);
     document.body.classList.remove('has-arduino-down-overlay');
   }
+}
+
+function _setSystemStatusOverlay(id, active) {
+  const overlay = document.getElementById(id);
+  if (!overlay) return;
+  overlay.dataset.realStatusActive = active ? 'true' : 'false';
+  const simulated = typeof _sysSettings !== 'undefined' && _sysSettings.testMode === true
+    && typeof _testScenarioStatusOverlays !== 'undefined'
+    && typeof _testModeScenario !== 'undefined'
+    && _testScenarioStatusOverlays[_testModeScenario.scenario] === id;
+  overlay.dataset.statusActive = active || simulated ? 'true' : 'false';
+  _syncSystemStatusBackground();
+}
+
+function _setTestScenarioPagesInert(inert) {
+  document.querySelectorAll('.page').forEach(page => {
+    if (inert) {
+      if (!Object.prototype.hasOwnProperty.call(page.dataset, 'testScenarioInert')) {
+        page.dataset.testScenarioInert = String(page.inert);
+      }
+      page.inert = true;
+    } else if (Object.prototype.hasOwnProperty.call(page.dataset, 'testScenarioInert')) {
+      page.inert = page.dataset.testScenarioInert === 'true';
+      delete page.dataset.testScenarioInert;
+    }
+  });
+}
+
+function setTestModeScenario(value) {
+  const allowedScenarios = new Set([
+    'none', 'eco-mode', 'overdue', 'daily-checkout-closed', 'maintenance',
+    'lending-suspended', 'arduino-disconnected', 'page-preview'
+  ]);
+  const pageIds = new Set([
+    'top', 'checkout', 'checkout-confirm', 'checkout-door', 'checkout-warning',
+    'restriction-notice', 'return-select', 'return-confirm', 'return-checklist',
+    'logout-guide', 'logout-verify', 'damage-report', 'damage-teacher',
+    'damage-no-teacher', 'return-door', 'return-done'
+  ]);
+  let next = value && allowedScenarios.has(value.scenario)
+    ? { scenario: value.scenario, pageId: typeof value.pageId === 'string' ? value.pageId : '' }
+    : { scenario: 'none', pageId: '' };
+  if (_sysSettings.testMode !== true ||
+      (next.scenario === 'page-preview' && !pageIds.has(next.pageId))) {
+    next = { scenario: 'none', pageId: '' };
+  }
+
+  const previous = _testModeScenario;
+  _testModeScenario = next;
+  // 背面を操作不能にするのは「画面プレビュー」だけ。エコモードなどの実演シナリオは
+  // 表示を確認したあとタップで通常操作（貸出・返却）に戻れる必要がある。
+  _setTestScenarioPagesInert(next.scenario === 'page-preview');
+  ['arduino-down-overlay', 'maintenance-overlay', 'lending-suspended-overlay', 'daily-checkout-closed']
+    .forEach(id => {
+      const overlay = document.getElementById(id);
+      if (!overlay) return;
+      const realActive = overlay.dataset.realStatusActive === 'true';
+      const simulated = _sysSettings.testMode === true
+        && _testScenarioStatusOverlays[next.scenario] === id;
+      overlay.dataset.statusActive = realActive || simulated ? 'true' : 'false';
+    });
+  _syncSystemStatusBackground();
+
+  const arduinoOverlayActive = document.getElementById('arduino-down-overlay')?.dataset.statusActive === 'true';
+  document.body.classList.toggle('has-arduino-down-overlay', arduinoOverlayActive);
+  if (window.EcoMode && next.scenario !== 'eco-mode') window.EcoMode.clearTestPreview();
+
+  if (next.scenario === 'page-preview') {
+    goTo(next.pageId, true);
+  } else if (previous.scenario === 'page-preview') {
+    goTo('top', true);
+  } else if (next.scenario === 'eco-mode' && previous.scenario !== 'eco-mode') {
+    goTo('top', true).then(() => {
+      if (window.EcoMode) window.EcoMode.previewForTest();
+    });
+  } else if (next.scenario === 'eco-mode' && window.EcoMode) {
+    window.EcoMode.previewForTest();
+  }
+}
+
+function _syncSystemStatusBackground() {
+  const priority = ['arduino-down-overlay', 'maintenance-overlay', 'lending-suspended-overlay', 'daily-checkout-closed'];
+  const activeId = priority.find(id => {
+    const overlay = document.getElementById(id);
+    return overlay && overlay.dataset.statusActive === 'true';
+  });
+  for (const id of priority) {
+    const overlay = document.getElementById(id);
+    if (overlay) overlay.style.display = id === activeId ? 'flex' : 'none';
+  }
+  const isVisible = !!activeId;
+  document.body.classList.toggle('has-system-status-overlay', isVisible);
 }
 
 function _isAnyConnected() {
   return _connState.server || _connState.gas;
 }
 function _isFullyConnected() {
-  return _connState.server && _connState.gas;
+  return _connState.server && (_sysSettings.testMode === true || _connState.gas);
 }
 
-const IDLE_TIMEOUT_SEC = 90; // 合計タイムアウト
+function _cancelPendingPageTransition() {
+  const pending = _pendingPageTransition;
+  if (!pending) return [];
+  clearTimeout(pending.timeout);
+  clearTimeout(pending.leaveTimeout);
+  pending.page.removeEventListener('transitionend', pending.onEnd);
+  // キャンセル時は退場中ページの is-leaving を即時クリア
+  if (pending.leavingPage) {
+    pending.leavingPage.classList.remove('is-leaving');
+  }
+  _pendingPageTransition = null;
+  return pending.waiters;
+}
+
+function _finishPageTransition(pending) {
+  if (_pendingPageTransition !== pending) return;
+  _cancelPendingPageTransition();
+  pending.waiters.forEach(resolve => resolve());
+}
+
 const IDLE_COUNTDOWN_SEC = 15; // カウントダウン表示時間
 let _idleTimer = null;
 let _idleCountdownInterval = null;
@@ -154,6 +295,7 @@ function goTo(name, _force) {
   _navSeq++;
   hideLoading();
   cancelAutoReturn();
+  cancelRestrictionNoticeAutoReturn();
   cancelManualCompleteAutoReturn(); // ページ遷移時は「手動完了待ち」の自動復帰タイマーも解除
   stopDoorPolling(); // ページ遷移時は扉ポーリングを停止
   stopIdleTimer();   // 遷移時は一度タイマーを止める
@@ -177,22 +319,101 @@ function goTo(name, _force) {
     closeLogoutExampleModal();
   }
 
-  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   const page = document.getElementById('page-' + name);
   if (!page) { console.error('Page not found: page-' + name); return; }
-  page.classList.add('active');
-  // 実際の縦スクロールコンテナは .page-inner（overflow-y:auto）。
-  // .scroll-area は overflow:hidden でスクロールしないため、これだけを
-  // リセットしても画面遷移時にスクロール位置が残っていた。
-  const scrollArea = document.querySelector('.scroll-area');
-  if (scrollArea) scrollArea.scrollTop = 0;
-  const pageInner = document.querySelector('.page.active .page-inner')
-    || document.querySelector('.page-inner');
-  if (pageInner) pageInner.scrollTop = 0;
 
-  if (typeof applySettingsToUI === 'function') {
-    applySettingsToUI();
+  const previousTransitionWaiters = _cancelPendingPageTransition();
+  const currentPage = document.querySelector('.page.active');
+  // CSS .page transition と合わせる（layout.css の transition 値と同期すること）
+  const ENTER_MS = 220;
+  const LEAVE_MS = 150;
+  let resolveActivation;
+  const activationPromise = new Promise(resolve => {
+    resolveActivation = resolve;
+  });
+  const transitionWaiters = [...previousTransitionWaiters, resolveActivation];
+
+  const _activate = () => {
+    // active を全ページから外してから入場ページに付与する。
+    // is-leaving のクリアはここでは行わない。leavingPage に付与した直後に
+    // _activate() が呼ばれるため、ここで querySelectorAll('.page.is-leaving') を
+    // 除去すると「付けたばかりの is-leaving を即削除」してしまい、
+    // 退場フェードアウトが一切動かなくなる（同一イベントループ内で add→remove
+    // するとブラウザは最終状態にジャンプするため）。
+    // 前回の遷移で残った is-leaving は _cancelPendingPageTransition() で
+    // 既にクリア済みなので、ここでの追加クリアは不要。
+    document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+    page.classList.add('active');
+    // 実際の縦スクロールコンテナは .page-inner（overflow-y:auto）。
+    // .scroll-area は overflow:hidden でスクロールしないため、これだけを
+    // リセットしても画面遷移時にスクロール位置が残っていた。
+    const scrollArea = document.querySelector('.scroll-area');
+    if (scrollArea) scrollArea.scrollTop = 0;
+    const pageInner = page.querySelector('.page-inner');
+    if (pageInner) pageInner.scrollTop = 0;
+  };
+
+  // 同じページへの遷移は即時処理。通常時はCSSで前後の画面を同時にクロスフェードする。
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!currentPage || currentPage === page || reduced) {
+    _activate();
+    transitionWaiters.forEach(resolve => resolve());
+  } else {
+    const leavingPage = currentPage;
+    const pending = {
+      page,
+      leavingPage,
+      waiters: transitionWaiters,
+      timeout: null,
+      leaveTimeout: null,
+      onEnd: null
+    };
+    pending.onEnd = event => {
+      if (event.target === page && event.propertyName === 'opacity') {
+        _finishPageTransition(pending);
+      }
+    };
+    _pendingPageTransition = pending;
+
+    // 1. 退場ページに is-leaving を付けてフェードアウト開始
+    leavingPage.classList.add('is-leaving');
+
+    // 2. rAF で退場開始を1フレーム先行させ、入場を次フレームで開始する。
+    //    同フレームで is-leaving 付与と _activate() を行うと、ブラウザが
+    //    退場初動を描画できず最終状態にジャンプして残像・ガクつきが発生する。
+    //    2重 rAF で paint を挟み、退場フェードの初動を確実に描画してから入場。
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (_pendingPageTransition !== pending) return;
+        // 2. 入場ページをアクティブ化（退場フェードとクロスフェード）
+        _activate();
+        page.addEventListener('transitionend', pending.onEnd);
+      });
+    });
+
+    // 3. 退場ページのクリーンアップ（退場アニメーション完了後）
+    pending.leaveTimeout = setTimeout(() => {
+      leavingPage.classList.remove('is-leaving');
+    }, LEAVE_MS + 40);
+
+    // 4. フォールバックタイムアウト（transitionend が発火しない場合）
+    pending.timeout = setTimeout(() => {
+      _finishPageTransition(pending);
+    }, ENTER_MS + 80);
   }
+
+  // applySettingsToUI() はページ遷移トランジション完了後に実行する。
+  // 遷移開始直後に同期実行すると renderEmailPatterns() / renderClassOptions() の
+  // innerHTML 書き換えや updateCheckoutSteps() の強制リフロー（void offsetWidth）が
+  // CSSトランジション（220ms）と同一フレームで競合し、メインスレッド・GPUを奪い合って
+  // アニメーションがカクつく原因になる。
+  // activationPromise は transitionend またはフォールバックタイムアウトで解決されるため、
+  // その後に実行すればトランジションの描画を妨げない。
+  activationPromise.then(() => {
+    if (typeof applySettingsToUI === 'function') {
+      applySettingsToUI();
+    }
+  });
 
   if (name === 'top') {
     if (typeof resetCheckoutForm === 'function') {
@@ -219,6 +440,75 @@ function goTo(name, _force) {
   if (name === 'return-select') loadReturnList();
   if (name === 'return-done') startAutoReturn();
   if (name === 'checkout-warning') startWarnAutoReturn();
+  if (name === 'restriction-notice') startRestrictionNoticeAutoReturn();
+
+  return activationPromise;
+}
+
+const RESTRICTION_NOTICE_AUTO_SEC = 20;
+let _restrictionNoticeTimer = null;
+let _restrictionNoticeTick = null;
+
+function cancelRestrictionNoticeAutoReturn() {
+  if (_restrictionNoticeTimer) {
+    clearTimeout(_restrictionNoticeTimer);
+    _restrictionNoticeTimer = null;
+  }
+  if (_restrictionNoticeTick) {
+    clearInterval(_restrictionNoticeTick);
+    _restrictionNoticeTick = null;
+  }
+  const bar = document.getElementById('restriction-notice-progress');
+  if (bar) {
+    bar.style.transition = 'none';
+    bar.style.transform = 'scaleX(1)';
+  }
+}
+
+function startRestrictionNoticeAutoReturn() {
+  cancelRestrictionNoticeAutoReturn();
+  const bar = document.getElementById('restriction-notice-progress');
+  const label = document.getElementById('restriction-notice-timer-label');
+  if (!bar || !label) return;
+
+  const durationMs = RESTRICTION_NOTICE_AUTO_SEC * 1000;
+  const deadline = Date.now() + durationMs;
+  const updateCountdown = () => {
+    const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    label.textContent = `${remaining}秒後にトップ画面へ戻ります`;
+    if (remaining === 0 && _restrictionNoticeTick) {
+      clearInterval(_restrictionNoticeTick);
+      _restrictionNoticeTick = null;
+    }
+  };
+
+  bar.style.transition = 'none';
+  bar.style.transform = 'scaleX(1)';
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      bar.style.transition = `transform ${durationMs}ms linear`;
+      bar.style.transform = 'scaleX(0)';
+    });
+  });
+  updateCountdown();
+  _restrictionNoticeTick = setInterval(updateCountdown, 250);
+  _restrictionNoticeTimer = setTimeout(() => {
+    _restrictionNoticeTimer = null;
+    goTo('top', true);
+  }, durationMs);
+}
+
+const LOADING_SHOW_DELAY_MS = 300;
+let _loadingShowTimer = null;
+
+function _startLoadingSafetyTimer(overlay) {
+  if (window._loadingSafetyTimer) clearTimeout(window._loadingSafetyTimer);
+  window._loadingSafetyTimer = setTimeout(() => {
+    if (overlay.classList.contains('show')) {
+      hideLoading();
+      showFlash('top', 'error', 'ローディングがタイムアウトしました。もう一度お試しください');
+    }
+  }, 30000);
 }
 
 function showLoading(label, sub, type = 'default', progress = null) {
@@ -247,18 +537,27 @@ function showLoading(label, sub, type = 'default', progress = null) {
   }
 
   document.body.style.pointerEvents = 'none';
-  overlay.classList.add('show');
 
-  if (window._loadingSafetyTimer) clearTimeout(window._loadingSafetyTimer);
-  window._loadingSafetyTimer = setTimeout(() => {
-    if (overlay.classList.contains('show')) {
-      hideLoading();
-      showFlash('top', 'error', 'ローディングがタイムアウトしました。もう一度お試しください');
-    }
-  }, 30000);
+  if (overlay.classList.contains('show')) {
+    _startLoadingSafetyTimer(overlay);
+    return;
+  }
+  if (_loadingShowTimer) return;
+
+  _loadingShowTimer = setTimeout(() => {
+    _loadingShowTimer = null;
+    overlay.classList.add('show');
+    _startLoadingSafetyTimer(overlay);
+  }, LOADING_SHOW_DELAY_MS);
 }
 
-function hideLoading() {
+function hideLoading(expectedLabel) {
+  const labelEl = document.getElementById('loading-label');
+  if (expectedLabel && labelEl && labelEl.textContent !== expectedLabel) return;
+  if (_loadingShowTimer) {
+    clearTimeout(_loadingShowTimer);
+    _loadingShowTimer = null;
+  }
   if (window._loadingSafetyTimer) { clearTimeout(window._loadingSafetyTimer); window._loadingSafetyTimer = null; }
   const overlay = document.getElementById('loading-overlay');
   if (overlay) overlay.classList.remove('show');
@@ -283,10 +582,12 @@ function startClock() {
   if (!el) return;
   const update = () => {
     const now = new Date();
-    el.textContent =
-      String(now.getHours()).padStart(2, '0') + ':' +
-      String(now.getMinutes()).padStart(2, '0') + ':' +
-      String(now.getSeconds()).padStart(2, '0');
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    const hh = String(now.getHours()).padStart(2, '0');
+    const min = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    el.textContent = mm + '/' + dd + '  ' + hh + ':' + min + ':' + ss;
   };
   update();
   window._clockInterval = setInterval(update, 1_000);
@@ -408,6 +709,11 @@ function startWarnAutoReturn() {
   const label = document.getElementById('warn-timer-label');
   if (!bar || !label) return;
 
+  if (window._checkoutRecordingSavePending === true) {
+    label.textContent = '本人確認録画の保存を確認しています…';
+    return;
+  }
+
   _warnPaused          = false;
   _warnRemaining       = WARN_AUTO_SEC;
   _warnBarRemainingMs  = WARN_AUTO_SEC * 1000;
@@ -527,6 +833,25 @@ function _getAvailableDeviceCount() {
   return Math.max(0, total - inUse - failed);
 }
 
+function _getDailyCheckoutCutoffMessage(now = new Date()) {
+  if (_sysSettings.testMode === true) return '';
+  const hour = Number.isFinite(_sysSettings.returnDeadlineHour) ? _sysSettings.returnDeadlineHour : 17;
+  const minute = Number.isFinite(_sysSettings.returnDeadlineMinute) ? _sysSettings.returnDeadlineMinute : 0;
+  const deadlineMinutes = Math.min(23, Math.max(0, hour)) * 60 + Math.min(59, Math.max(0, minute));
+  if (now.getHours() * 60 + now.getMinutes() < deadlineMinutes) return '';
+  return '本日の貸出受付時間は終了しました。';
+}
+
+function _updateDailyCheckoutNotice(now = new Date()) {
+  const notice = document.getElementById('daily-checkout-closed');
+  if (!notice) return;
+  const cutoffReached = _sysSettings.testMode !== true && !!_getDailyCheckoutCutoffMessage(now);
+  const loansFresh = typeof store !== 'undefined' && Number.isFinite(store.loansFreshAt)
+    && store.loansFreshAt > 0 && Date.now() - store.loansFreshAt <= 45000;
+  const allReturned = loansFresh && Array.isArray(store.loans) && store.loans.length === 0;
+  _setSystemStatusOverlay('daily-checkout-closed', cutoffReached && allReturned);
+}
+
 function updateStatusBanner() {
   const banner = document.getElementById('status-banner');
   const dotEl = document.getElementById('status-dot');
@@ -534,7 +859,6 @@ function updateStatusBanner() {
   if (!banner || !textEl) return;
 
   const online = navigator.onLine !== false;
-  const fullyConnected = _isFullyConnected();
   const anyConnected = _isAnyConnected();
 
   const total = (typeof ALL_DEVICES !== 'undefined') ? ALL_DEVICES.length : 12;
@@ -543,6 +867,10 @@ function updateStatusBanner() {
   const avail = total - inUse - failed;
   const now = new Date();
   const timeStr = _fmtTime(now);
+  const loansFresh = typeof store !== 'undefined' && Number.isFinite(store.loansFreshAt)
+    && store.loansFreshAt > 0 && Date.now() - store.loansFreshAt <= 45000;
+  const cutoffReached = !!_getDailyCheckoutCutoffMessage(now);
+  const dailyClosed = loansFresh && inUse === 0 && cutoffReached;
 
   if (!online) {
     if (dotEl) { dotEl.style.background = 'var(--gray-400)'; dotEl.style.animation = 'none'; }
@@ -564,6 +892,14 @@ function updateStatusBanner() {
       ? `<strong>${avail} 台</strong>（キャッシュ: ${cacheTime} 時点）`
       : '<strong>サーバーに接続できません</strong>';
     textEl.innerHTML = `${availText}<span class="status-sync-time" style="color:var(--orange)">未接続</span>`;
+  } else if (dailyClosed) {
+    if (dotEl) { dotEl.style.background = 'var(--green)'; dotEl.style.animation = 'none'; }
+    const failText = failed > 0 ? ` / 故障 ${failed}` : '';
+    textEl.innerHTML = `<strong>本日の貸出・返却は終了しました</strong><span class="status-sync-time">貸出中 0${failText} / ${total} 台・${escHtml(timeStr)} 更新</span>`;
+  } else if (cutoffReached) {
+    if (dotEl) { dotEl.style.background = 'var(--green)'; dotEl.style.animation = 'none'; }
+    const failText = failed > 0 ? ` / 故障 ${failed}` : '';
+    textEl.innerHTML = `<strong>本日の貸出受付は終了しました</strong><span class="status-sync-time">貸出中 ${inUse}${failText} / ${total} 台・返却は通常どおり利用できます・${escHtml(timeStr)} 更新</span>`;
   } else if (avail <= 0) {
     if (dotEl) { dotEl.style.background = 'var(--red)'; dotEl.style.animation = 'none'; }
     const failText = failed > 0 ? ` / 故障 ${failed}` : '';
@@ -575,6 +911,7 @@ function updateStatusBanner() {
   }
   // 台数が変わったら貸出ボタンの有効/無効（空き0台）も同期する
   if (typeof _updateActionCards === 'function') _updateActionCards();
+  _updateDailyCheckoutNotice(now);
 }
 
 function _updateActionCards() {
@@ -582,39 +919,52 @@ function _updateActionCards() {
   const serverOk = _connState.server;
   const gasOk = _connState.gas;
   const arduinoOk = _connState.arduino !== false; // 未確定(true)の間は塞き止めない
-  const canOperate = online && serverOk && gasOk;
+  const testMode = _sysSettings.testMode === true;
+  const canOperate = (online || testMode) && serverOk && (testMode || gasOk);
 
   const maint = !!_sysSettings.maintenanceMode;
   const susp = typeof _isLendingSuspensionActive === 'function'
     ? _isLendingSuspensionActive()
     : !!_sysSettings.lendingSuspended;
+  const cutoffMessage = _sysSettings.testMode === true ? '' : _getDailyCheckoutCutoffMessage();
+  const cutoffClosed = !!cutoffMessage;
 
   const checkoutCard = document.getElementById('action-checkout');
   const returnCard = document.getElementById('action-return');
   const checkoutBadge = document.getElementById('suspended-badge');
   const returnBadge = document.getElementById('return-suspended-badge');
 
-  // 貸出（チェックアウト）は、扉の電磁ロックをArduino経由で解錠できることが
-  // 前提の操作のため、Arduinoが切断されている間は新規の貸出を開始できない
-  // ようにする。返却は物理的な解錠が失敗しても手動完了フローで運用継続
-  // できる設計のため、ここでは対象外とする。
+  // Arduino切断時は全画面の停止ダイアログを出すため、背面の返却操作も
+  // 無効状態にして、画面表示と支援技術に伝わる操作可否を一致させる。
+  // 個別の解錠失敗時に使う手動完了フローはArduino接続中に引き続き利用できる。
   // 空き0台のときも貸出は始められない（入力・録画に進んでから失敗するのを防ぐ）。
-  const noStock = canOperate && !susp && !maint && arduinoOk && _getAvailableDeviceCount() <= 0;
-  const checkoutDisabled = !canOperate || susp || maint || !arduinoOk || noStock;
-  const returnDisabled = !canOperate || maint;
+  // テストモードは「貸出休止中」「メンテナンス中」「本日の受付終了」「Arduino切断」
+  // といった運用状態でも動作確認できる必要があるため、これらでは操作を塞がない。
+  const effectiveMaint = testMode ? false : maint;
+  const effectiveSusp = testMode ? false : susp;
+  const effectiveCutoff = testMode ? false : cutoffClosed;
+  const effectiveArduinoOk = testMode ? true : arduinoOk;
+
+  const noStock = canOperate && !effectiveSusp && !effectiveMaint && !effectiveCutoff
+    && effectiveArduinoOk && _getAvailableDeviceCount() <= 0;
+  const checkoutDisabled = !canOperate || effectiveSusp || effectiveMaint || effectiveCutoff
+    || !effectiveArduinoOk || noStock;
+  const returnDisabled = !canOperate || effectiveMaint || !effectiveArduinoOk;
 
   if (checkoutCard) {
     checkoutCard.classList.toggle('disabled', checkoutDisabled);
-    _setActionCardBadge(checkoutBadge, canOperate, maint, susp, '貸出休止中', !arduinoOk, noStock);
+    checkoutCard.disabled = checkoutDisabled;
+    _setActionCardBadge(checkoutBadge, canOperate, effectiveMaint, effectiveSusp, '貸出休止中', !effectiveArduinoOk, noStock, effectiveCutoff);
   }
 
   if (returnCard) {
     returnCard.classList.toggle('disabled', returnDisabled);
-    _setActionCardBadge(returnBadge, canOperate, maint, false, '返却休止中', false, false);
+    returnCard.disabled = returnDisabled;
+    _setActionCardBadge(returnBadge, canOperate, effectiveMaint, false, '返却休止中', false, false);
   }
 }
 
-function _setActionCardBadge(badgeEl, canOperate, maint, susp, suspendedLabel, arduinoDisconnected, noStock) {
+function _setActionCardBadge(badgeEl, canOperate, maint, susp, suspendedLabel, arduinoDisconnected, noStock, cutoffClosed = false) {
   if (!badgeEl) return;
   if (!canOperate) {
     badgeEl.textContent = '接続できません';
@@ -624,6 +974,9 @@ function _setActionCardBadge(badgeEl, canOperate, maint, susp, suspendedLabel, a
     badgeEl.style.display = 'block';
   } else if (susp) {
     badgeEl.textContent = suspendedLabel;
+    badgeEl.style.display = 'block';
+  } else if (cutoffClosed) {
+    badgeEl.textContent = '本日の貸出終了';
     badgeEl.style.display = 'block';
   } else if (arduinoDisconnected) {
     badgeEl.textContent = '現在ご利用できません（施錠装置の接続待ち）';
@@ -637,7 +990,7 @@ function _setActionCardBadge(badgeEl, canOperate, maint, susp, suspendedLabel, a
 }
 
 
-async function sendArduinoCommand(action, deviceId, loanId, retry = 0) {
+async function sendArduinoCommand(action, deviceId, loanId, { purpose = 'checkout', retry = 0 } = {}) {
   if (action !== 'open') return { ok: false, arduinoConnected: false };
   const t0 = Date.now();
 
@@ -655,7 +1008,7 @@ async function sendArduinoCommand(action, deviceId, loanId, retry = 0) {
   try {
     await localCall('/arduino/authorize', {
       method: 'POST',
-      body: JSON.stringify({ loanId, deviceId }),
+      body: JSON.stringify({ loanId, deviceId, purpose }),
     });
   } catch (authErr) {
     console.warn(`[Arduino] 解錠許可取得失敗: ${authErr.message}`);
@@ -670,10 +1023,26 @@ async function sendArduinoCommand(action, deviceId, loanId, retry = 0) {
   }
 
   try {
-    await localCall('/arduino/open', {
+    const openResult = await localCall('/arduino/open', {
       method: 'POST',
       body: JSON.stringify({ deviceId }),
     });
+    if (openResult && openResult.uncertain === true) {
+      const reason = openResult.error || 'Arduinoから解錠応答が届きませんでした';
+      if (textEl) textEl.textContent = '解錠の応答を確認できません。扉の開閉を確認しています...';
+      return {
+        ok: false,
+        arduinoConnected: openResult.connected !== false,
+        uncertain: true,
+        error: reason
+      };
+    }
+    if (openResult && openResult.ok === false) {
+      const error = new Error(openResult.error || '解錠に失敗しました');
+      error.body = openResult;
+      error.status = 502;
+      throw error;
+    }
     dlog(`[Arduino] 解錠成功: ${deviceId} (${Date.now() - t0}ms)`);
     if (textEl) textEl.textContent = '解錠されました。扉を開けてください';
     return { ok: true, arduinoConnected: true };
@@ -686,18 +1055,21 @@ async function sendArduinoCommand(action, deviceId, loanId, retry = 0) {
       ? e.body.connected
       : typeof e.status === 'number'; // ステータス付き応答＝サーバーには到達できている
     const reason = (e.body && e.body.error) || e.message;
+    const uncertain = e.uncertain === true || (e.body && e.body.uncertain === true);
     console.warn(`[Arduino] 解錠失敗: ${reason} (接続: ${connected})`);
     if (connected && retry === 0 && /err|拒否|使用中|busy/i.test(reason)) {
       if (textEl) textEl.textContent = 'ロックの復帰を待って再試行しています...';
       await new Promise(resolve => setTimeout(resolve, 1200));
-      return sendArduinoCommand(action, deviceId, loanId, retry + 1);
+      return sendArduinoCommand(action, deviceId, loanId, { purpose, retry: retry + 1 });
     }
     if (textEl) {
-      textEl.textContent = connected
-        ? '解錠に失敗しました。もう一度お試しください'
-        : '接続できませんでした。手動で操作してください';
+      textEl.textContent = uncertain
+        ? '解錠の応答を確認できません。扉の開閉を確認しています...'
+        : connected
+          ? '解錠に失敗しました。もう一度お試しください'
+          : '接続できませんでした。手動で操作してください';
     }
-    return { ok: false, arduinoConnected: connected, error: reason };
+    return { ok: false, arduinoConnected: connected, uncertain, error: reason };
   }
 }
 
@@ -721,6 +1093,19 @@ function startDoorPolling(onClosed, onTimeout, deviceId = null, onNotOpened = nu
   const _myGen = ++_doorPollGeneration;
   const _isStale = () => _settled || _myGen !== _doorPollGeneration;
   const REQUIRED_CLOSED_MS = 2000; // 2.0秒間継続（確実な検知のため）
+  let lastFreshStatusAt = 0;
+  let unlockLoadingDismissed = false;
+
+  function resetCloseConfirmation() {
+    closedStartTime = null;
+    const activePage = document.querySelector('.page.active')?.id || '';
+    const progId = activePage.includes('checkout') ? 'checkout-door-progress' : 'return-door-progress';
+    const progEl = document.getElementById(progId);
+    if (progEl) {
+      progEl.classList.add('indeterminate');
+      progEl.style.width = '0%';
+    }
+  }
 
   // onClosed/onTimeout はこのサイクルで一度だけ実行する。
   // SSE と200msポーリングが並行して動作するため、両方が閉扉を観測すると
@@ -733,47 +1118,59 @@ function startDoorPolling(onClosed, onTimeout, deviceId = null, onNotOpened = nu
     stopDoorPolling();
   }
 
-  if (!!window.EventSource) {
-    _doorEventSource = new EventSource(`${ARDUINO_SERVER}/arduino/stream`);
-    _doorEventSource.onmessage = (e) => {
+  let reconnectScheduled = false;
+  function scheduleSseReconnect() {
+    if (_isStale() || reconnectScheduled) return;
+    reconnectScheduled = true;
+    setTimeout(() => {
+      reconnectScheduled = false;
+      connectSse();
+    }, 3000);
+  }
+
+  function connectSse() {
+    if (_isStale() || !window.EventSource) return;
+    let eventSource;
+    try {
+      eventSource = new EventSource(`${ARDUINO_SERVER}/arduino/stream`);
+    } catch (error) {
+      _doorEventSource = null;
+      console.warn('SSEの接続を開始できません。ポーリングを継続して再接続します:', error);
+      scheduleSseReconnect();
+      return;
+    }
+
+    _doorEventSource = eventSource;
+    eventSource.onmessage = e => {
+      if (_isStale()) return;
       try {
         const data = JSON.parse(e.data);
-        if (data.type === 'door_change') {
-          if (!deviceId || data.deviceId === deviceId) {
-            dlog(`[SSE] Door change detected: ${data.deviceId} -> ${data.state}`);
-            processDoorState(data.state === 'closed');
-          }
+        if (data.type === 'door_change'
+            && (data.state === 'open' || data.state === 'closed')
+            && (!deviceId || data.deviceId === deviceId)) {
+          dlog(`[SSE] Door change detected: ${data.deviceId} -> ${data.state}`);
+          processDoorState(data.state === 'closed');
         }
-      } catch (err) { console.error('SSE Error:', err); }
+      } catch (error) {
+        console.error('SSE Error:', error);
+      }
     };
-    _doorEventSource.onerror = () => {
-      _doorEventSource.close();
-      _doorEventSource = null;
+    eventSource.onerror = () => {
+      eventSource.close();
+      if (_doorEventSource === eventSource) _doorEventSource = null;
       if (_isStale()) return;
       console.warn('SSE connection lost. Reconnecting in 3s...');
-      setTimeout(() => {
-        if (_isStale()) return;
-        try {
-          _doorEventSource = new EventSource(`${ARDUINO_SERVER}/arduino/stream`);
-          _doorEventSource.onmessage = (e2) => {
-            try {
-              const d = JSON.parse(e2.data);
-              if (d.type === 'door_change' && (!deviceId || d.deviceId === deviceId)) {
-                dlog(`[SSE] Door change detected: ${d.deviceId} -> ${d.state}`);
-                processDoorState(d.state === 'closed');
-              }
-            } catch (err2) { console.error('SSE Error:', err2); }
-          };
-        } catch (_) { }
-      }, 3000);
+      scheduleSseReconnect();
     };
   }
+
+  if (window.EventSource) connectSse();
 
   if (onNotOpened) {
     _doorNotOpenedTimer = setTimeout(() => {
       if (!hasOpened) {
         const active = document.querySelector('.page.active')?.id || '';
-        if (active === 'checkout-door' || active === 'return-door') {
+        if (active === 'page-checkout-door' || active === 'page-return-door') {
           console.warn('[DoorPoll] 15秒間扉が開かれませんでした');
           onNotOpened();
         } else {
@@ -795,9 +1192,22 @@ function startDoorPolling(onClosed, onTimeout, deviceId = null, onNotOpened = nu
     return document.getElementById(warnId);
   }
 
-  function processDoorState(isCurrentlyClosed) {
+  function processDoorState(isCurrentlyClosed, openedAtMs) {
     if (_isStale()) return false;
     const activePage = document.querySelector('.page.active')?.id || '';
+    const isDoorPage = activePage === 'page-checkout-door' || activePage === 'page-return-door';
+    if (!isDoorPage) {
+      closedStartTime = null;
+      hasOpened = false;
+      return false;
+    }
+    // 扉状態は最大1秒キャッシュのため、開けてすぐ閉めた場合に「開」を
+    // 取り逃すことがある。その場合に閉扉を「まだ開けていない」と誤判定して
+    // 返却が記録されないまま終わるのを防ぐため、サーバーが記録した
+    // 「最後に開いた時刻」も根拠にする。
+    if (!hasOpened && Number.isFinite(openedAtMs) && openedAtMs >= _doorWaitStartTime - 1000) {
+      hasOpened = true;
+    }
     const isCheckout = activePage.includes('checkout');
     const progId = isCheckout ? 'checkout-door-progress' : 'return-door-progress';
     const textId = isCheckout ? 'checkout-door-wait-text' : 'return-door-wait-text';
@@ -806,10 +1216,20 @@ function startDoorPolling(onClosed, onTimeout, deviceId = null, onNotOpened = nu
     const warnEl = getDoorWarningEl();
     const illustEl = document.getElementById(isCheckout ? 'checkout-door-illust' : 'return-door-illust');
 
+    if (isCurrentlyClosed === null) {
+      resetCloseConfirmation();
+      if (textEl) textEl.textContent = '扉の状態を確認できません。接続を確認しています...';
+      return false;
+    }
+
     if (!isCurrentlyClosed) {
       const justOpened = !hasOpened;
       hasOpened = true;
       closedStartTime = null;
+      if (!unlockLoadingDismissed) {
+        unlockLoadingDismissed = true;
+        hideLoading('解錠中...');
+      }
       if (progEl) {
         progEl.classList.remove('indeterminate');
         progEl.style.width = '0%';
@@ -852,11 +1272,15 @@ function startDoorPolling(onClosed, onTimeout, deviceId = null, onNotOpened = nu
         const elapsed = now - closedStartTime;
         const pct = Math.min(100, (elapsed / REQUIRED_CLOSED_MS) * 100);
         if (progEl) progEl.style.width = pct + '%';
-        if (textEl) textEl.textContent = '扉が閉じられました。確認中...';
+        if (textEl) textEl.textContent = '扉が閉まりました。安全を確認しています...';
 
         if (elapsed >= REQUIRED_CLOSED_MS) {
           _finish();
           if (progEl) progEl.style.width = '100%';
+          showLoading(
+            isCheckout ? '貸出を記録しています...' : '返却を記録しています...',
+            '扉が閉じたことを確認しました'
+          );
           if (illustEl) {
             illustEl.classList.remove('is-open');
             illustEl.classList.add('pulse-ok');
@@ -864,7 +1288,13 @@ function startDoorPolling(onClosed, onTimeout, deviceId = null, onNotOpened = nu
             if (isCheckout) illustEl.classList.remove('show-device');
             else illustEl.classList.add('show-device');
           }
-          onClosed();
+          if (typeof onClosed === 'function') {
+            Promise.resolve()
+              .then(() => onClosed())
+              .catch((err) => {
+                console.error('[DoorPoll] close callback failed:', err);
+              });
+          }
           return true; // 終了
         }
       }
@@ -881,36 +1311,56 @@ function startDoorPolling(onClosed, onTimeout, deviceId = null, onNotOpened = nu
     try {
       let isCurrentlyClosed = false;
       let connected = true;
+      let openedAtMs = NaN;
       if (deviceId) {
-        const data = await localCall('/arduino/status/all');
+        const now = Date.now();
+        const refreshStatus = now - lastFreshStatusAt >= 1000;
+        if (refreshStatus) lastFreshStatusAt = now;
+        const data = await localCall(`/arduino/status/all${refreshStatus ? '?refresh=1' : ''}`);
         connected = !!data.connected;
         if (data.connected) {
           const doorState = data.doors && data.doors[deviceId];
-          isCurrentlyClosed = (doorState === 'closed');
+          isCurrentlyClosed = doorState === 'closed' ? true : doorState === 'open' ? false : null;
+          if (data.openedAt && data.openedAt[deviceId]) {
+            openedAtMs = Number(data.openedAt[deviceId]);
+          }
         }
       } else {
         const data = await localCall('/arduino/status');
         connected = !!data.connected;
         if (data.connected) {
-          isCurrentlyClosed = !!data.closed;
+          isCurrentlyClosed = data.raw === 'closed' ? true : data.raw === 'open' ? false : null;
         }
       }
 
       _pollFailCount = 0;
 
+      const activePage = document.querySelector('.page.active')?.id || '';
+      const isDoorPage = activePage === 'page-checkout-door' || activePage === 'page-return-door';
+      if (!isDoorPage) {
+        if (!_isStale()) {
+          closedStartTime = null;
+          hasOpened = false;
+          _finish();
+        }
+        return;
+      }
+
       if (!connected) {
+        resetCloseConfirmation();
         const textEl = document.getElementById(
-          (document.querySelector('.page.active')?.id || '').includes('checkout')
+          activePage.includes('checkout')
             ? 'checkout-door-wait-text' : 'return-door-wait-text'
         );
         if (textEl) textEl.textContent = 'ロック機器と通信できません。接続を確認しています...';
-      } else if (processDoorState(isCurrentlyClosed)) {
+      } else if (processDoorState(isCurrentlyClosed, openedAtMs)) {
         return;
       }
 
     } catch (e) {
       dlog('[DoorPoll] 通信エラー（継続）:', e.message);
-      closedStartTime = null;
+      // センサー確認できない時間があれば、連続閉扉を証明できないため確認をやり直す。
+      resetCloseConfirmation();
       _pollFailCount++;
 
       if (_pollFailCount >= POLL_FAIL_WARN_THRESHOLD) {
@@ -925,7 +1375,7 @@ function startDoorPolling(onClosed, onTimeout, deviceId = null, onNotOpened = nu
     _doorPollTimer = setTimeout(poll, DOOR_POLL_INTERVAL_MS);
   }
 
-  poll();
+  _doorPollTimer = setTimeout(poll, DOOR_POLL_INTERVAL_MS);
 }
 
 function stopDoorPolling() {
@@ -959,16 +1409,21 @@ let _customDialogPending = null; // Promise | null（表示待ち/表示中を�
 
 function _enqueueDialog(startDialog) {
   const prev = _customDialogPending;
-  const run = (prev ? prev.catch(() => { }) : Promise.resolve())
+  const run = (prev ? prev.catch(error => {
+    console.error('[Dialog] 直前のダイアログ処理に失敗しました:', error);
+  }) : Promise.resolve())
     .then(() => startDialog())
-    .catch(() => { /* startDialog 内で完結するため発生しない想定 */ });
-  _customDialogPending = run.finally(() => {
-    if (_customDialogPending === run) _customDialogPending = null;
+    .catch(error => {
+      console.error('[Dialog] 表示処理に失敗しました:', error);
+    });
+  const pending = run.finally(() => {
+    if (_customDialogPending === pending) _customDialogPending = null;
   });
+  _customDialogPending = pending;
   return run;
 }
 
-function showCustomAlert(title, message) {
+function showCustomAlert(title, message, options = {}) {
   return _enqueueDialog(() => new Promise((resolve) => {
     const overlay = document.getElementById('custom-dialog');
     if (!overlay) { resolve(); return; }
@@ -984,14 +1439,21 @@ function showCustomAlert(title, message) {
     canBtn.style.display = 'none';
     overlay.style.display = 'flex';
 
+    let timer = null;
+    let closed = false;
     const handler = () => {
+      if (closed) return;
+      closed = true;
       okBtn.removeEventListener('click', handler);
+      if (timer !== null) clearTimeout(timer);
       canBtn.style.display = '';
       overlay.style.display = 'none';
       btnArea.classList.remove('alert');
       resolve();
     };
     okBtn.addEventListener('click', handler);
+    const autoCloseMs = Number(options && options.autoCloseMs);
+    if (Number.isFinite(autoCloseMs) && autoCloseMs > 0) timer = setTimeout(handler, autoCloseMs);
   }));
 }
 
@@ -1053,7 +1515,7 @@ function _shakeElement(el) {
 // 「3」という数字を、チェックマークへふわっとモーフィングさせる。
 // 以前は className を 'step-num done' にして textContent を「完了」という
 // 文字列に変えるだけだったが、他の完了表現（done-icon等）と揃え、
-// ポップ＋チェックマーク描画のアニメーションにする。
+// チェックマークの描画アニメーションで完了を視覚的に伝える。
 function _markStepDone(el) {
   if (!el) return;
   el.className = 'step-num done is-morphing';
@@ -1196,6 +1658,13 @@ function appendDobDigit(idPrefix, ch) {
   state.digits += ch;
   _dobRefreshDisplay(idPrefix);
   vibrate(8);
+  // 8桁入力完了時、貸出ボタンを視覚的にフォーカスして操作を促す
+  if (state.digits.length === 8) {
+    const checkoutBtn = document.getElementById('checkout-btn');
+    if (checkoutBtn) {
+      setTimeout(() => checkoutBtn.focus(), 100);
+    }
+  }
 }
 
 function deleteDobDigit(idPrefix) {
@@ -1283,349 +1752,18 @@ function getDobValue(idPrefix) {
 
 
 
-// 管理者画面への隠しトリガー：トップ画面の端末一覧(「扉の開閉状態」グリッド、
-// door-status-grid)のタイルを決まった順番でタップする方式。
-// (以前はアイコンの長押し→四隅タップと変遷したが、既存の画面要素を使う
-//  ことで見た目を一切変えずに済み、生徒には「ただの状態表示」にしか見えない)
-//
-// 【並び順・判定について】
-// 順序そのものは server.js の ADMIN_DEVICE_SEQUENCE にしかない。配信される
-// ソースに順序を書き残すと読まれてしまうため、このファイルでは「どのタイルを
-// 押したか」をサーバーへ送るだけにする。進行状態もサーバーが保持し、成功の
-// 正当性もサーバーが判定するため、このファイル側では管理画面を開けない。
-//
-// サーバー側の一時ロック状態(POST /api/admin-trigger の応答で更新)。
-// 値は解除時刻のタイムスタンプ(ms)。それより前はタイルタップを無視する。
-let _adminTriggerLockedUntil = 0;
-
-// タップ報告の直列キュー。進行状態はサーバー側で持つため、応答を待たずに
-// 並んで送ると順序が入れ替わってしまう。前の1件が完了してから次を送る。
-let _adminTapQueue = Promise.resolve();
-
-function reportAdminTap(deviceId) {
-  if (Date.now() < _adminTriggerLockedUntil) return;
-  _adminTapQueue = _adminTapQueue.then(() => _sendAdminTap(deviceId)).catch(() => { });
-}
-
-// サーバーへタイル1つ分のタップを送る。
-//   state:'match' → 順序が揃ったとサーバーが認めた。初めて管理画面を開く。
-//   locked:true   → サーバーが一時ロック中。一定時間タップを無視する。
-// 通信に失敗した場合は何もしない(フェイルクローズ)。管理画面のログイン自体も
-// サーバーを要するため実害はなく、代わりにサーバーが止まっている間は
-// 順序を当てても管理画面へ到達できないことになる。
-function _sendAdminTap(deviceId) {
-  return fetch(`${ARDUINO_SERVER}/api/admin-trigger`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tap: deviceId })
-  }).then(async (res) => {
-    let data = null;
-    try { data = await res.json(); } catch (_) { /* JSONでない応答は無視 */ }
-    if (data && data.locked) {
-      const waitMs = Number(data.retryAfterMs);
-      _adminTriggerLockedUntil = Date.now() + (waitMs > 0 ? waitMs : 0);
-      return;
-    }
-    if (data && data.state === 'match') {
-      vibrate([40, 30, 40]);
-      showAdminPasswordDialog();
-    }
-  }).catch(() => { /* 通信失敗時は何もしない */ });
-}
-
-function initAdminTrigger() {
-  const grid = document.getElementById('door-status-grid');
-  if (!grid) return;
-
-  // door-status-grid の中身は状態更新のたびに innerHTML ごと再描画されるため、
-  // 個々のタイルに直接リスナーを付けず、変わらない親要素に委譲する。
-  // 進行判定も順序もサーバー側にあるため、押したタイルを送るだけになる。
-  grid.addEventListener('click', (e) => {
-    const tile = e.target.closest('.door-tile');
-    if (!tile) return;
-    const deviceId = tile.dataset.deviceId;
-    if (!deviceId) return;
-    reportAdminTap(deviceId);
-  });
-}
-
-async function showAdminPasswordDialog() {
-  const existing = document.getElementById('admin-pw-dialog');
-  if (existing) existing.remove();
-
-  let targetLen = 6;
-  try {
-    const res = await fetch(`${ARDUINO_SERVER}/settings/meta`).then(r => r.json());
-    if (res && res.adminPasswordLength) targetLen = res.adminPasswordLength;
-  } catch (e) { }
-
-  let _entered = '';
-
-  const overlay = document.createElement('div');
-  overlay.id = 'admin-pw-dialog';
-  overlay.innerHTML = `
-    <div class="apw-backdrop"></div>
-    <div class="apw-card" role="dialog" aria-modal="true" aria-label="管理者認証">
-      <div class="apw-title">管理者認証</div>
-      <div class="apw-sub" id="apw-sub">パスワードを入力してください（${targetLen}桁）</div>
-      <div class="apw-dots" id="apw-dots">
-        ${Array.from({ length: targetLen }, (_, i) => `<span class="apw-dot" data-i="${i}"></span>`).join('')}
-      </div>
-      <div class="apw-error" id="apw-error"></div>
-      <div class="apw-keypad">
-        <button class="apw-key" data-val="1">1</button>
-        <button class="apw-key" data-val="2">2</button>
-        <button class="apw-key" data-val="3">3</button>
-        <button class="apw-key" data-val="4">4</button>
-        <button class="apw-key" data-val="5">5</button>
-        <button class="apw-key" data-val="6">6</button>
-        <button class="apw-key" data-val="7">7</button>
-        <button class="apw-key" data-val="8">8</button>
-        <button class="apw-key" data-val="9">9</button>
-        <button class="apw-key apw-key-cancel" id="apw-cancel">取消</button>
-        <button class="apw-key" data-val="0">0</button>
-        <button class="apw-key apw-key-del" id="apw-del">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-               stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/>
-            <line x1="18" y1="9" x2="12" y2="15"/><line x1="12" y1="9" x2="18" y2="15"/>
-          </svg>
-        </button>
-      </div>
-    </div>
-  `;
-
-  if (!document.getElementById('apw-style')) {
-    const s = document.createElement('style');
-    s.id = 'apw-style';
-    s.textContent = `
-      #admin-pw-dialog {
-        /* システム停止画面(Arduino切断)やメンテナンス画面の上からでも
-           管理者認証には必ずたどり着けるよう、あらゆるオーバーレイより
-           手前に表示する。 */
-        position: fixed; inset: 0; z-index: 999999;
-        display: flex; align-items: center; justify-content: center;
-      }
-      .apw-backdrop {
-        position: absolute; inset: 0;
-        background: rgba(15,23,42,0.55);
-        backdrop-filter: blur(6px);
-        -webkit-backdrop-filter: blur(6px);
-      }
-      .apw-card {
-        position: relative; z-index: 1;
-        background: #fff;
-        border-radius: 28px;
-        padding: 28px 24px 24px;
-        width: min(320px, calc(100vw - 40px));
-        box-shadow: 0 24px 64px rgba(0,0,0,0.22), 0 4px 12px rgba(0,0,0,0.08);
-        display: flex; flex-direction: column; align-items: center; gap: 14px;
-        animation: apw-in 220ms cubic-bezier(0.2,0,0,1) both;
-      }
-      @keyframes apw-in {
-        from { opacity: 0; transform: scale(0.92) translateY(12px); }
-        to   { opacity: 1; transform: scale(1) translateY(0); }
-      }
-      .apw-title {
-        font-size: 18px; font-weight: 800;
-        color: var(--gray-900); letter-spacing: -0.02em;
-        align-self: flex-start;
-      }
-      .apw-sub {
-        font-size: 13px; color: var(--gray-500);
-        margin-top: -8px; align-self: flex-start;
-      }
-      .apw-dots {
-        display: flex; gap: 8px; margin: 4px 0 0;
-      }
-      .apw-dot {
-        width: 12px; height: 12px; border-radius: 50%;
-        border: 2px solid var(--gray-300);
-        background: transparent;
-        transition: background 150ms, border-color 150ms, transform 120ms;
-      }
-      .apw-dot.filled {
-        background: var(--blue);
-        border-color: var(--blue);
-        transform: scale(1.15);
-      }
-      .apw-dot.error {
-        background: var(--red);
-        border-color: var(--red);
-      }
-      .apw-dots.shake {
-        animation: apw-shake 320ms ease;
-      }
-      @keyframes apw-shake {
-        0%,100%{ transform: translateX(0); }
-        20%    { transform: translateX(-8px); }
-        40%    { transform: translateX(8px); }
-        60%    { transform: translateX(-5px); }
-        80%    { transform: translateX(5px); }
-      }
-      .apw-error {
-        font-size: 12px; font-weight: 600;
-        color: var(--red); min-height: 14px;
-        align-self: flex-start;
-        margin-top: -6px;
-      }
-      .apw-keypad {
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        gap: 10px;
-        width: 100%;
-      }
-      .apw-key {
-        height: 64px;
-        border: 1.5px solid var(--gray-200);
-        border-radius: 16px;
-        background: var(--surface);
-        font-size: 22px; font-weight: 700;
-        font-family: inherit; color: var(--gray-900);
-        cursor: pointer;
-        display: flex; align-items: center; justify-content: center;
-        box-shadow: 0 1px 3px rgba(0,0,0,0.06);
-        transition: transform 100ms, background 100ms, opacity 100ms;
-        -webkit-tap-highlight-color: transparent;
-        user-select: none;
-      }
-      .apw-key:active {
-        transform: scale(0.93);
-        background: var(--gray-100);
-      }
-      .apw-key-cancel {
-        font-size: 13px; font-weight: 700;
-        color: var(--gray-500);
-        border-color: var(--gray-200);
-      }
-      .apw-key-del {
-        color: var(--gray-600);
-      }
-    `;
-    document.head.appendChild(s);
-  }
-
-  document.body.appendChild(overlay);
-
-  const dotsEl = document.getElementById('apw-dots');
-  const errorEl = document.getElementById('apw-error');
-  const allDots = dotsEl.querySelectorAll('.apw-dot');
-  const minLen = 6;
-  const maxLen = 12;
-
-  function renderDots() {
-    allDots.forEach((d, i) => {
-      d.classList.toggle('filled', i < _entered.length);
-      d.classList.remove('error');
-    });
-  }
-
-  function shakeError() {
-    allDots.forEach(d => d.classList.add('error'));
-    dotsEl.classList.remove('shake');
-    void dotsEl.offsetWidth;
-    dotsEl.classList.add('shake');
-    dotsEl.addEventListener('animationend', () => {
-      dotsEl.classList.remove('shake');
-    }, { once: true });
-    vibrate([30, 20, 30]);
-  }
-
-  async function attempt() {
-    try {
-      dotsEl.style.opacity = '0.4';
-      const res = await fetch(`${ARDUINO_SERVER}/admin/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: _entered })
-      });
-      const d = await res.json();
-      if (d.ok) {
-        // バグ修正: 以前は localStorage に保存していたため、キオスク端末で
-        // 管理者が一度この手動解錠ダイアログでログインすると、ブラウザを
-        // 閉じても・別の生徒が使っても消えない管理者トークンが残り続け、
-        // セッション有効期限(30分)が切れるまでの間、任意の端末を貸出/返却
-        // 状態と無関係に解錠できてしまう状態になっていた。
-        // このトークンは同じタブ内で完結する用途（手動解錠ダイアログ経由の
-        // /arduino/open 呼び出し、および直後の admin.html 遷移）にしか
-        // 使わないため、タブを閉じれば自動的に消える sessionStorage に統一する。
-        try { sessionStorage.setItem('admin_token', d.token); } catch (e) { }
-        // admin.html（管理者画面）は起動時に sessionStorage の 'admin_session_token'
-        // を見て、有効なセッションがあればログイン画面をスキップする仕組みを持っている。
-        // キオスク画面でのログインもここに同じトークンを保存しておくことで、
-        // admin.html 遷移後にパスワードを再入力させられる問題を解消する。
-        try { sessionStorage.setItem('admin_session_token', d.token); } catch (e) { }
-        overlay.remove();
-        // location.href だとブラウザ履歴に admin.html のエントリが積まれてしまい、
-        // その後キオスク画面（index.html）に戻ってから生徒が横スワイプで「進む」
-        // 操作をした際に、管理者画面へ到達できてしまう経路になる。
-        // location.replace() は現在の履歴エントリを admin.html で置き換えるだけで
-        // 新しいエントリを追加しないため、キオスク画面へ「進む」で戻れる先が
-        // 履歴上に存在しなくなる。
-        window.location.replace('admin.html');
-      } else {
-        dotsEl.style.opacity = '';
-        errorEl.textContent = d.error || 'パスワードが違います';
-        shakeError();
-        setTimeout(() => {
-          _entered = '';
-          errorEl.textContent = '';
-          renderDots();
-        }, 700);
-      }
-    } catch (e) {
-      dotsEl.style.opacity = '';
-      errorEl.textContent = '通信エラーが発生しました';
-      shakeError();
-      setTimeout(() => {
-        _entered = '';
-        errorEl.textContent = '';
-        renderDots();
-      }, 1500);
-    }
-  }
-
-  overlay.querySelector('.apw-keypad').addEventListener('click', e => {
-    const key = e.target.closest('.apw-key');
-    if (!key) return;
-
-    const val = key.dataset.val;
-    if (val !== undefined) {
-      if (_entered.length < targetLen) {
-        _entered += val;
-        renderDots();
-        vibrate(8);
-        if (_entered.length === targetLen) {
-          attempt();
-        }
-      }
-    }
-  });
-
-  document.getElementById('apw-del').addEventListener('click', () => {
-    _entered = _entered.slice(0, -1);
-    errorEl.textContent = '';
-    renderDots();
-    vibrate(8);
-  });
-
-  document.getElementById('apw-cancel').addEventListener('click', () => {
-    overlay.remove();
-  });
-
-  overlay.querySelector('.apw-backdrop').addEventListener('click', () => {
-    overlay.remove();
-  });
-
-  renderDots();
-}
-
-
-const NO_IDLE_TIMEOUT_PAGES = ['top', 'logout-guide', 'logout-verify', 'return-done', 'checkout-warning', 'checkout-door', 'return-door'];
+// 返却フロー（本人確認〜扉）は、生徒が画面を操作せずに端末を掲げたり棚へ戻したり
+// する時間が長い。ここで無操作タイムアウトが働くと、返却が記録されないまま
+// トップへ戻ってしまうため、返却フロー全体を対象外にする。
+const NO_IDLE_TIMEOUT_PAGES = [
+  'top', 'logout-guide', 'logout-verify', 'return-done',
+  'checkout-warning', 'checkout-door', 'return-door',
+  'return-confirm', 'return-checklist', 'damage-report', 'damage-teacher', 'damage-no-teacher'
+];
 
 // このシステムは index.html（生徒用キオスク画面）と admin.html（管理者画面）の
 // 両方から js/ui.js を読み込んでいる。以下で定義する「利用者向け無操作タイマー」
-// （IDLE_TIMEOUT_SEC 経過でトップ画面へ強制的に戻す機能）は、生徒がキオスクを
+// （設定した時間の経過後にトップ画面へ戻す機能）は、生徒がキオスクを
 // 操作放棄した場合のためのものであり、管理者が設定画面やデータ一覧を確認して
 // いる間に誤発火してはならない。
 // admin.html には index.html にある #page-top 等のページ要素が存在しないため、
@@ -1650,10 +1788,15 @@ function startIdleTimer() {
 
   if (NO_IDLE_TIMEOUT_PAGES.some(p => isPageActive(p))) return;
 
+  const timeoutMinutes = Number.isFinite(_sysSettings.idleTimeoutMinutes)
+    ? Math.min(60, Math.max(1, _sysSettings.idleTimeoutMinutes))
+    : 2;
+  const timeoutMs = timeoutMinutes * 60 * 1000;
+  const countdownMs = Math.min(IDLE_COUNTDOWN_SEC * 1000, timeoutMs);
   _idleStartTime = Date.now();
   _idleTimer = setTimeout(() => {
-    showIdleCountdown();
-  }, (IDLE_TIMEOUT_SEC - IDLE_COUNTDOWN_SEC) * 1000);
+    showIdleCountdown(countdownMs / 1000);
+  }, timeoutMs - countdownMs);
 }
 
 function stopIdleTimer() {
@@ -1674,8 +1817,8 @@ function isPageActive(name) {
   return el && el.classList.contains('active');
 }
 
-function showIdleCountdown() {
-  let remaining = IDLE_COUNTDOWN_SEC;
+function showIdleCountdown(countdownSeconds = IDLE_COUNTDOWN_SEC) {
+  let remaining = countdownSeconds;
   const existing = document.getElementById('idle-overlay');
   if (existing) existing.remove();
   let overlay = document.createElement('div');
@@ -1819,7 +1962,7 @@ function showIdleCountdown() {
     barEl.style.strokeDashoffset = '0';
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
-        barEl.style.transition = `stroke-dashoffset ${IDLE_COUNTDOWN_SEC}s linear`;
+        barEl.style.transition = `stroke-dashoffset ${countdownSeconds}s linear`;
         barEl.style.strokeDashoffset = CIRCUMFERENCE;
       });
     });
@@ -1851,7 +1994,7 @@ function hideIdleCountdown() {
   }
 }
 
-['mousedown', 'touchstart', 'keydown', 'input'].forEach(ev => {
+['pointerdown', 'pointermove', 'mousedown', 'touchstart', 'keydown', 'input', 'change', 'click', 'wheel'].forEach(ev => {
   window.addEventListener(ev, (e) => {
     if (document.getElementById('idle-overlay')?.classList.contains('show')) {
       hideIdleCountdown();
@@ -1889,8 +2032,9 @@ window.addEventListener('unhandledrejection', e => {
 });
 
 window.addEventListener('DOMContentLoaded', () => {
-  initAdminTrigger();
-  if (typeof _retryPendingReturns === 'function') _retryPendingReturns();
+  if (typeof _retryPendingReturns === 'function') {
+    _retryPendingReturns().catch(error => console.error('[PendingReturn] 初回再送に失敗しました:', error));
+  }
   initKeyboardAwareScroll();
 });
 

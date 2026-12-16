@@ -20,9 +20,27 @@ cd "$(dirname "$0")/.."
 PROJECT_DIR="$(pwd)"
 
 # --- 設定読み込み ---
-if [ -f "${PROJECT_DIR}/config.env" ]; then
-  set -a; source "${PROJECT_DIR}/config.env"; set +a
-fi
+normalize_config_env() {
+  local config_file="$1"
+  if [ -f "$config_file" ]; then
+    if grep -q $'\r' "$config_file" 2>/dev/null; then
+      perl -0pi -e 's/\r\n/\n/g; s/\r/\n/g' "$config_file" 2>/dev/null || sed -i 's/\r$//' "$config_file"
+    fi
+    set -a
+    source "$config_file"
+    set +a
+    return 0
+  fi
+
+  if [ -f "${PROJECT_DIR}/config.env.example" ]; then
+    cp "${PROJECT_DIR}/config.env.example" "$config_file"
+    chmod 600 "$config_file"
+    set -a
+    source "$config_file"
+    set +a
+  fi
+}
+normalize_config_env "${PROJECT_DIR}/config.env"
 
 # ポートはサーバーから渡される環境変数/引数を最優先する
 PORT="${1:-${KIOSK_EXIT_PORT:-${PORT:-3000}}}"
@@ -31,19 +49,38 @@ if ! [[ "$PORT" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
-# キオスク用ブラウザのプロセス（起動コマンドに --app=http://localhost:PORT/ を含む
-# もの）を探す。普段使いの Chromium（--app 無し）や node server.js は対象外。
-# 注意: pgrep -f は部分一致するため、--app=http://localhost:PORT/board.html
-# （拡張ディスプレイ側のサブモニター表示。board-watch.sh が管理する別ウィンドウ）
-# にも一致してしまう。この関数はあくまで「生徒側の貸出・返却キオスク画面」
-# だけを終了させる想定のため、board.html を使っているプロセスは明示的に除外する。
-PIDS="$(pgrep -f -- "app=http://localhost:${PORT}/" 2>/dev/null | while read -r _p; do
-  _cmdline="$(tr '\0' ' ' < "/proc/${_p}/cmdline" 2>/dev/null)"
-  case "$_cmdline" in
-    *board.html*) continue ;;
-    *) echo "$_p" ;;
+# キオスク用ブラウザのプロセスは「URL引数」でも「--app=URL」でも拾えるように
+# 判定する。実際の起動コマンドは "chromium --kiosk http://localhost:PORT/"
+# の形式なので、旧来の app=http://localhost:PORT/ 文字列マッチでは検出できない。
+# また、board.html は拡張ディスプレイ側のサブモニター画面なので明示的に除外する。
+match_kiosk_url() {
+  local cmd="${1:-}"
+  local target_url="${2:-}"
+  [ -n "$cmd" ] && [ -n "$target_url" ] || return 1
+  case "$cmd" in
+    *board.html*) return 1 ;;
   esac
-done)"
+  printf '%s' "$cmd" | grep -Fq -- "$target_url"
+}
+
+find_kiosk_browser_pids() {
+  local target_url="http://localhost:${PORT}/"
+  local pid
+  local browser
+  for browser in chromium chromium-browser google-chrome google-chrome-stable firefox; do
+    for pid in $(pgrep -x -- "$browser" 2>/dev/null || true); do
+      [ -n "$pid" ] || continue
+      [ -r "/proc/${pid}/cmdline" ] || continue
+      local cmd
+      cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+      if match_kiosk_url "$cmd" "$target_url"; then
+        echo "$pid"
+      fi
+    done
+  done
+}
+
+PIDS="$(find_kiosk_browser_pids)"
 
 if [ -z "$PIDS" ]; then
   echo "キオスク画面のプロセスは見つかりませんでした（起動されていない可能性）"

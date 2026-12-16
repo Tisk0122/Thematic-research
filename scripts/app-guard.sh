@@ -13,17 +13,15 @@
 #   - Xorg / Xwayland、xdg-desktop-portal、csd-* / cjs などの常駐補助プロセス
 #   - zenity（APP_GUARD_ALLOW_ZENITY=1 のときのみ。0 にすると管理者の
 #     メンテナンス互換を犠牲にして塞ぐ）
-# それ以外（端末・エディター・ファイルマネージャー、および Cinnamon の概要表示・
-# ワークスペース切替・実行ダイアログ）は「閉じる要求」→ 2秒以上残れば
-# 自分のプロセスのものだけ強制終了する。
+# 閉じる対象は KILL_NAMES に明記したアプリだけ。識別できないウィンドウや
+# プロセスは閉じず、端末・ブラウザ・キオスク・OSの復旧用プロセスを保護する。
 #
 # 併せて常に維持する:
 #   - Cinnamon のパネル/デスクトップを map し直さない（画面隅のスワイプで
 #     パネルが出現できないようにする）。Muffin が再 map しても次の巡回（約1秒後）で
 #     再度消すため、恒久的な対策。
-#   - キオスクの Chromium をフルスクリーン・最前面に保つ。
-#   - ウィンドウを持たないまま起動される危険物（端末・エディター等）も
-#     プロセス名のまま止める。ウィンドウが写像される前の隙間を塞ぐため。
+#   - キオスクの Chromium を最前面に保つ（全画面化はしない）。
+#   - KILL_NAMES に明記したアプリだけを終了する。
 #
 # ただし Cinnamon シェル・Xorg・セッション関連のプロセスは、
 # 誤って閉じるとデスクトップごと落ちるため絶対に強制終了しない。
@@ -49,8 +47,11 @@ IGNORE_TYPE_RE='_NET_WM_WINDOW_TYPE_(NOTIFICATION|MENU|POPUP_MENU|DROPDOWN_MENU|
 NEVER_KILL_RE='^(cinnamon|cinnamon-session|muffin|csd-.*|cjs|nemo-desktop|Xorg|Xwayland|gnome-session.*|systemd.*|dbus.*|Xsession)$'
 # ウィンドウ（アイコン）を出すだけのプロセス。フェーズ1 の「X に写像済みの
 # ウィンドウ」判定では捕まらないため、プロセス名のまま停止する。
-KILL_NAMES='xterm uxterm gnome-terminal mate-terminal xfce4-terminal konsole tilix
-alacritty kitty terminator urxvt nemo nautilus thunar pcmanfm gedit kate pluma
+# ただしターミナル・シェルは管理者の復旧用インターフェースとして重要なため、
+# 自動で閉じてはならない。端末を閉じると Ctrl+Alt+F* やログインシェルが
+# 消えて、OS を回復できなくなる。terminal 系は絶対に除外する。
+TERMINAL_RE='^(xterm.*|uxterm.*|gnome-terminal.*|mate-terminal.*|xfce4-terminal.*|konsole.*|tilix.*|alacritty.*|kitty.*|terminator.*|urxvt.*|rxvt.*|qterminal.*|wezterm.*|mlterm.*|gnome-console.*|kgx.*|ptyxis.*|bash|sh|zsh|fish|screen|tmux|sudo|ssh)$'
+KILL_NAMES='nemo nautilus thunar pcmanfm gedit kate pluma
 mousepad xed leafpad geany eog eom gpicview xarchiver file-roller engrampa
 remmina virt-manager gparted timeshift baobab gnome-disks gnome-tweaks
 cinnamon-sett'
@@ -58,7 +59,7 @@ cinnamon-sett'
 # 環境変数（既定値）
 ALLOW_ZENITY="${APP_GUARD_ALLOW_ZENITY:-1}"   # 1: zenity のダイアログは残す
 UNMAP_PANEL="${APP_GUARD_UNMAP_PANEL:-1}"     # 1: パネル/デスクトップを unmap し続ける
-KEEP_FULLSCREEN="${APP_GUARD_KEEP_FULLSCREEN:-1}" # 1: Chromium をフルスクリーンに保つ
+KEEP_FULLSCREEN="${APP_GUARD_KEEP_FULLSCREEN:-0}" # 1: Chromium をフルスクリーンに保つ
 
 MY_UID="$(id -u)"
 declare -A SEEN   # ウィンドウID -> 連続して検出した回数
@@ -77,13 +78,15 @@ hide_panel_window() {
 }
 
 # 画面上のどのウィンドウが「前面」か。キオスク以外なら前面に戻す。
+# Chromium のウィンドウは管理者画面や拡張ディスプレイのボードにも使うため、
+# WM_CLASS の値にかかわらず Chromium が前面ならフォーカスを奪わない。
 # force=1 の場合は、フォーカス状態に関係なく必ずキオスクを前面へ戻す。
 # 画面の隅をスワイプして出た Cinnamon の概要表示(Overview)は、
 # フォーカスを奪わずに描画されることがあるため、
 # 「フォーカスを奪った」だけでは検出できず、その場合は force で戻す必要がある。
 restore_kiosk_focus() {
   local kiosk_wid="$1" force="${2:-0}"
-  local active_hex active_pid active_comm
+  local active_hex active_pid active_comm active_class
   command -v xdotool >/dev/null 2>&1 || return 0
 
   if [ "$KEEP_FULLSCREEN" = "1" ]; then
@@ -95,6 +98,17 @@ restore_kiosk_focus() {
     [ -n "$active_hex" ] || return 0
     # xdotool は 16 進、wmctrl は 10 進で返すため変換して比較する。
     [ "$(printf '%d' "$active_hex" 2>/dev/null)" = "$kiosk_wid" ] && return 0
+
+    active_pid="$(xdotool getwindowpid "$active_hex" 2>/dev/null)"
+    if [[ "$active_pid" =~ ^[0-9]+$ ]] && [ -r "/proc/${active_pid}/comm" ]; then
+      active_comm="$(cat "/proc/${active_pid}/comm" 2>/dev/null)"
+      [[ "$active_comm" =~ ^(chromium|chrome|google-chrome) ]] && return 0
+    fi
+
+    active_class="$(xprop -id "$active_hex" WM_CLASS 2>/dev/null || true)"
+    if printf '%s' "$active_class" | grep -Fqi -- 'DeviceLendingBoard'; then
+      return 0
+    fi
 
     if [ "$ALLOW_ZENITY" = "1" ]; then
       active_pid="$(xdotool getwindowpid "$active_hex" 2>/dev/null)"
@@ -143,23 +157,24 @@ guard_pass() {
     # 常駐プロセスとして許可したもの。
     if [[ "$comm" =~ $ALLOW_RE ]]; then continue; fi
     if [ "$ALLOW_ZENITY" = "1" ] && [ "$comm" = "zenity" ]; then continue; fi
-
-    # Cinnamon シェルのうち、パネルでもデスクトップでもないウィンドウ
-    # （概要表示 / ワークスペース切替 / 実行ダイアログなど）は閉じる。
-    # これらはフォーカスを奪わずに描画されることがあるため、
-    # 見つかったら必ずキオスクを前面へ戻す（force）。
-    if [[ "$comm" =~ $SHELL_RE ]]; then
-      force_focus=1
-    fi
+    # 絶対に閉じてはいけない端末/シェル。回復用に必須のコンソールがなくなる
+    # ため、ここで自動終了してはならない。
+    if [[ "$comm" =~ $TERMINAL_RE ]]; then continue; fi
 
     # 通知・メニュー等は放置。
     [[ "$types" =~ $IGNORE_TYPE_RE ]] && continue
 
+    case " $KILL_NAMES " in
+      *" $comm "*) ;;
+      *) continue ;;
+    esac
+
     owner="$(stat -c %u "/proc/$pid" 2>/dev/null)"
+    [ "$owner" = "$MY_UID" ] || continue
     alive[$wid]=1
     SEEN[$wid]=$(( ${SEEN[$wid]:-0} + 1 ))
     wmctrl -ic "$wid" 2>/dev/null || true
-    # 2秒たっても閉じないウィンドウは、自分のプロセスに限り強制終了する。
+    # 2秒たっても閉じない場合も、明示したアプリかつ自分のプロセスだけを終了する。
     # ただし重要なプロセス(Cinnamon シェル・Xorg・セッション関連)は
     # 絶対に kill しない。ここを誤るとデスクトップごと落ちる。
     if [ "${SEEN[$wid]}" -ge 3 ] \
@@ -175,12 +190,13 @@ guard_pass() {
   local k
   for k in "${!SEEN[@]}"; do [ -n "${alive[$k]:-}" ] || unset 'SEEN[$k]'; done
 
-  # フェーズ2: ウィンドウを持たないまま起動される危険物を、プロセス名で止める。
+  # フェーズ2: 明示したアプリだけを自ユーザーの範囲で終了する。
   # フェーズ1 は wmctrl の一覧(= X に写像済みのウィンドウ)しか見ないため、
   # 起動した直後など「まだウィンドウを作る前」の隙間に挿入されるのを塞ぐ。
   # pkill は自分のセッション内のプロセスだけを終了させる。
+  # ただしターミナル・シェルは回復ルートとして必須のため、ここでも閉じない。
   for k in $KILL_NAMES; do
-    pkill -x "$k" 2>/dev/null || true
+    pkill -u "$MY_UID" -x "$k" 2>/dev/null || true
   done
 
   # キオスクを最前面・フルスクリーンに戻す。

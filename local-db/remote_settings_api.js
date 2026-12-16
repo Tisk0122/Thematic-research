@@ -7,7 +7,10 @@ const RS = require('./remote_settings');
 function publicSchema() {
   return Object.keys(RS.REMOTE_SCHEMA).map(key => {
     const d = RS.REMOTE_SCHEMA[key];
-    return { key, label: d.label, group: d.group, type: d.type, unit: d.unit || '', options: d.options || null };
+    return {
+      key, label: d.label, group: d.group, type: d.type, unit: d.unit || '',
+      options: d.options || null, autoApplyAllowed: d.autoApplyAllowed !== false
+    };
   });
 }
 
@@ -17,6 +20,24 @@ function summarize(req) {
 
 function createRemoteSettingsApi({ getSettings, applySettings, audit, logger = console, job, gasConfigured, intervalMs, snapshotBefore }) {
   // getSettings(): { settings, updatedAt }
+  async function auditOrPartial(action, detail, target) {
+    try {
+      await audit(action, detail, target);
+      return null;
+    } catch (e) {
+      logger.warn && logger.warn(`[remote-settings] 監査ログの保存に失敗しました: ${e.message}`);
+      return {
+        status: 500,
+        body: {
+          ok: false,
+          code: 'REMOTE_SETTINGS_AUDIT_FAILED',
+          partial: true,
+          error: '操作は反映されましたが、監査ログを保存できませんでした。状態を再読み込みしてください。'
+        }
+      };
+    }
+  }
+
   async function handle(method, pathname, bodyText) {
     try {
       if (method === 'GET' && pathname === '/api/remote-settings') {
@@ -54,7 +75,14 @@ function createRemoteSettingsApi({ getSettings, applySettings, audit, logger = c
         const before = RS.getRequest(b.id);
         // 適用前の設定を復元用に残す（失敗しても承認処理は止めない）。
         if (snapshotBefore && Array.isArray(b.acceptKeys) && b.acceptKeys.length > 0) {
-          try { await snapshotBefore(); } catch (_) { }
+          try {
+            const snapshot = await snapshotBefore();
+            if (snapshot && snapshot.success === false) {
+              logger.warn && logger.warn(`[remote-settings] 承認前スナップショットの作成に失敗しました（処理は続行）: ${snapshot.message || '不明なエラー'}`);
+            }
+          } catch (e) {
+            logger.warn && logger.warn(`[remote-settings] 承認前スナップショットの作成に失敗しました（処理は続行）: ${e.message}`);
+          }
         }
         const result = RS.decide(b.id, {
           acceptKeys: Array.isArray(b.acceptKeys) ? b.acceptKeys : [],
@@ -67,24 +95,41 @@ function createRemoteSettingsApi({ getSettings, applySettings, audit, logger = c
           return { status, body: { ok: false, code: result.code, error: result.error } };
         }
         const labels = (result.appliedKeys || []).map(k => RS.REMOTE_SCHEMA[k].label).join('、');
-        await audit('remote_settings_decision',
+        const auditResult = await auditOrPartial('remote_settings_decision',
           `リモート設定の依頼 ${b.id}（依頼者: ${before ? before.createdBy || '不明' : '不明'}）を${
             result.status === 'applied' ? '承認' : result.status === 'partial' ? '一部承認' : '却下（ローカルのまま）'}${labels ? '：' + labels : ''}`,
           b.id);
         logger.info && logger.info(`[remote-settings] 依頼 ${b.id}: ${result.status}`);
-        if (job) { Promise.resolve().then(() => job.runOnce({ force: true })).catch(() => { }); }
+        if (job) {
+          Promise.resolve().then(() => job.runOnce({ force: true })).then(r => {
+            if (!r.success && !r.skipped) logger.warn && logger.warn(`[remote-settings] 承認後のGAS報告に失敗しました: ${r.message}`);
+          }).catch(e => {
+            logger.warn && logger.warn(`[remote-settings] 承認後のGAS報告に失敗しました: ${e.message}`);
+          });
+        }
+        if (auditResult) return auditResult;
         return { status: 200, body: { ok: true, status: result.status, appliedKeys: result.appliedKeys } };
       }
 
       if (method === 'POST' && pathname === '/api/remote-settings/config') {
         let b;
         try { b = JSON.parse(bodyText || '{}'); } catch (_) { return { status: 400, body: { ok: false, error: 'リクエスト形式が不正です' } }; }
+        if (!b || typeof b !== 'object' || Array.isArray(b)) {
+          return { status: 400, body: { ok: false, error: 'リクエスト形式が不正です' } };
+        }
         const before = RS.getState();
         let state;
         try { state = RS.setConfig({ mode: b.mode, lockedKeys: b.lockedKeys, autoKeys: b.autoKeys }); }
-        catch (e) { return { status: 400, body: { ok: false, error: e.message } }; }
-        await audit('remote_settings_config',
+        catch (e) {
+          if (e.code === 'INVALID_REMOTE_SETTINGS_CONFIG') {
+            return { status: 400, body: { ok: false, error: e.message } };
+          }
+          logger.warn && logger.warn(`[remote-settings] 受信設定の保存に失敗しました: ${e.message}`);
+          return { status: 500, body: { ok: false, error: 'リモート設定の受信設定を保存できませんでした。' } };
+        }
+        const auditResult = await auditOrPartial('remote_settings_config',
           `リモート設定の受信設定を変更: モード ${before.mode}→${state.mode} / ローカル固定 ${state.lockedKeys.length}項目 / 自動適用 ${state.autoKeys.map(k => RS.REMOTE_SCHEMA[k].label).join('、') || 'なし'}`, '');
+        if (auditResult) return auditResult;
         return { status: 200, body: { ok: true, mode: state.mode, lockedKeys: state.lockedKeys, autoKeys: state.autoKeys } };
       }
 
@@ -95,7 +140,7 @@ function createRemoteSettingsApi({ getSettings, applySettings, audit, logger = c
       }
     } catch (e) {
       logger.warn && logger.warn(`[remote-settings] API エラー: ${e.message}`);
-      return { status: 500, body: { ok: false, error: 'サーバーエラー: ' + e.message } };
+      return { status: 500, body: { ok: false, error: 'リモート設定の処理に失敗しました。時間をおいて再度お試しください。' } };
     }
     return { status: 404, body: { ok: false, error: '見つかりません' } };
   }

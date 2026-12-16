@@ -69,25 +69,113 @@ const char *DEVICE_IDS[NUM_DOORS] = {
     "CB-09", "CB-10", "CB-11", "CB-12"};
 
 byte prevSensorState[NUM_MCP] = {0xFF, 0xFF};
+unsigned long lastReadyBeaconAt = 0;
+const unsigned long READY_BEACON_INTERVAL_MS = 2000;
+const unsigned long MCP_RETRY_INTERVAL_MS = 200;
+bool mcpReady[NUM_MCP] = {false, false};
+bool mcpFailureReported[NUM_MCP] = {false, false};
+unsigned long mcpRetryAt[NUM_MCP] = {0, 0};
+
+int mcpIndexForAddress(byte addr)
+{
+  for (int i = 0; i < NUM_MCP; i++)
+  {
+    if (MCP_ADDR[i] == addr)
+      return i;
+  }
+  return -1;
+}
+
+void markMcpUnavailable(int mcpIdx)
+{
+  if (mcpIdx < 0 || mcpIdx >= NUM_MCP)
+    return;
+  mcpReady[mcpIdx] = false;
+  mcpRetryAt[mcpIdx] = millis() + MCP_RETRY_INTERVAL_MS;
+  if (!mcpFailureReported[mcpIdx])
+  {
+    Serial.print(F("[WARN] MCP23017 (0x"));
+    Serial.print(MCP_ADDR[mcpIdx], HEX);
+    Serial.println(F(") 通信異常。自動復旧を試みます。"));
+    mcpFailureReported[mcpIdx] = true;
+  }
+}
+
+void markMcpReady(int mcpIdx)
+{
+  if (mcpFailureReported[mcpIdx])
+  {
+    Serial.print(F("[INFO] MCP23017 (0x"));
+    Serial.print(MCP_ADDR[mcpIdx], HEX);
+    Serial.println(F(") との通信が復旧しました。"));
+  }
+  mcpReady[mcpIdx] = true;
+  mcpFailureReported[mcpIdx] = false;
+  mcpRetryAt[mcpIdx] = 0;
+}
 
 bool writeReg(byte addr, byte reg, byte value)
 {
   Wire.beginTransmission(addr);
   Wire.write(reg);
   Wire.write(value);
-  return (Wire.endTransmission() == 0);
+  const bool success = Wire.endTransmission() == 0;
+  if (!success)
+    markMcpUnavailable(mcpIndexForAddress(addr));
+  return success;
 }
 
 int readReg(byte addr, byte reg)
 {
+  const int mcpIdx = mcpIndexForAddress(addr);
+  if (mcpIdx < 0 || !mcpReady[mcpIdx])
+    return -1;
   Wire.beginTransmission(addr);
   Wire.write(reg);
   if (Wire.endTransmission() != 0)
+  {
+    markMcpUnavailable(mcpIdx);
     return -1;
-  Wire.requestFrom((uint8_t)addr, (uint8_t)1);
-  if (Wire.available())
+  }
+  if (Wire.requestFrom((uint8_t)addr, (uint8_t)1) == 1 && Wire.available())
     return Wire.read();
+  markMcpUnavailable(mcpIdx);
   return -1;
+}
+
+bool initializeMcp(int mcpIdx)
+{
+  const byte addr = MCP_ADDR[mcpIdx];
+  bool success = writeReg(addr, OLATA, 0x00);
+  if (success)
+    success = writeReg(addr, IODIRA, 0x00);
+  if (success)
+    success = writeReg(addr, IODIRB, 0xFF);
+  if (success)
+    success = writeReg(addr, GPPUB, 0xFF);
+  if (!success)
+    return false;
+
+  mcpReady[mcpIdx] = true;
+  const int initialState = readReg(addr, GPIOB);
+  if (initialState < 0)
+    return false;
+
+  prevSensorState[mcpIdx] = (byte)initialState;
+  isSolenoidActive[mcpIdx] = false;
+  solenoidOffTime[mcpIdx] = 0;
+  markMcpReady(mcpIdx);
+  return true;
+}
+
+void retryUnavailableMcps()
+{
+  const unsigned long now = millis();
+  for (int i = 0; i < NUM_MCP; i++)
+  {
+    if (!mcpReady[i] && (long)(now - mcpRetryAt[i]) >= 0)
+      initializeMcp(i);
+  }
 }
 
 bool readAllSensors(int outStates[NUM_MCP])
@@ -95,7 +183,7 @@ bool readAllSensors(int outStates[NUM_MCP])
   bool allOk = true;
   for (int i = 0; i < NUM_MCP; i++)
   {
-    int raw = readReg(MCP_ADDR[i], GPIOB);
+    int raw = mcpReady[i] ? readReg(MCP_ADDR[i], GPIOB) : -1;
     outStates[i] = raw;
     if (raw < 0)
       allOk = false;
@@ -149,7 +237,7 @@ bool startUnlockSolenoid(int doorNum)
   if (doorNum < 1 || doorNum > NUM_DOORS)
     return false;
   int mcpIdx = DOOR_MCP_INDEX[doorNum - 1];
-  if (isSolenoidActive[mcpIdx])
+  if (!mcpReady[mcpIdx] || isSolenoidActive[mcpIdx])
     return false;
   int gpaBit = DOOR_GPA_BIT[doorNum - 1];
   byte data = (byte)(1 << gpaBit);
@@ -309,34 +397,11 @@ void setup()
     ;
 
   Wire.begin();
+  Wire.setWireTimeout(25000, true);
 
-  // MCP23017 初期化。接続順などで失敗しても停止せず、3秒ごとに再試行する。
-  bool initOk = false;
-  while (!initOk)
-  {
-    initOk = true;
-    for (int i = 0; i < NUM_MCP; i++)
-    {
-      bool chipOk = writeReg(MCP_ADDR[i], OLATA, 0x00);
-      if (chipOk)
-        chipOk = writeReg(MCP_ADDR[i], IODIRA, 0x00);
-      if (chipOk)
-        chipOk = writeReg(MCP_ADDR[i], IODIRB, 0xFF);
-      if (chipOk)
-        chipOk = writeReg(MCP_ADDR[i], GPPUB, 0xFF);
-      if (!chipOk)
-      {
-        Serial.print(F("[ERROR] MCP23017 (0x"));
-        Serial.print(MCP_ADDR[i], HEX);
-        Serial.println(F(") が応答しません。配線を確認して再試行します。"));
-        initOk = false;
-      }
-    }
-    if (!initOk)
-    {
-      delay(3000);
-    }
-  }
+  // MCP未応答でもsetupを止めず、READYを出してloopから再初期化する。
+  for (int i = 0; i < NUM_MCP; i++)
+    initializeMcp(i);
 
   int initStates[NUM_MCP];
   bool initReadOk = readAllSensors(initStates);
@@ -504,7 +569,14 @@ void loop()
     }
   }
 
+  retryUnavailableMcps();
   updateSolenoid();
+
+  if (millis() - lastReadyBeaconAt >= READY_BEACON_INTERVAL_MS)
+  {
+    lastReadyBeaconAt = millis();
+    Serial.println(F("[READY] コマンド待機中..."));
+  }
 
   // センサー変化の自動検知（リアルタイム通知用）
   // server.js はポーリングに加え、この自発的なログも監視して即座にキャッシュを更新するようにする。

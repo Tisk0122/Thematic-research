@@ -38,11 +38,21 @@ function makeElement(id) {
 
 // 同期ボタンの状態管理だけを、最小限の DOM/ネットワーク差し替えで動かす。
 function createEnv({ elements = {}, apiJson } = {}) {
+    // エラーパネルは style.display が設定される DOM 要素として作る。
+    // _showSyncErrorPanel は errorPanel が null のときに呼び出しを
+    // スキップするため、パネル本体も els に含めておく必要がある。
+    const errorPanel = {
+        id: 'spreadsheet-sync-error-panel',
+        style: { display: 'none' },
+    };
     const els = {
         'spreadsheet-sync-now-btn': makeElement('spreadsheet-sync-now-btn'),
         'spreadsheet-sync-status': makeElement('spreadsheet-sync-status'),
         'spreadsheet-sync-detail': makeElement('spreadsheet-sync-detail'),
+        'spreadsheet-sync-error-panel': errorPanel,
+        'spreadsheet-sync-error-kind': makeElement('spreadsheet-sync-error-kind'),
         'spreadsheet-sync-error': makeElement('spreadsheet-sync-error'),
+        'spreadsheet-sync-error-at': makeElement('spreadsheet-sync-error-at'),
         ...elements,
     };
     const toasts = [];
@@ -50,8 +60,10 @@ function createEnv({ elements = {}, apiJson } = {}) {
     const context = {
         console: { warn: () => { }, error: () => { }, log: () => { } },
         sessionToken: 'token',
-        setTimeout,
-        clearTimeout,
+        // These tests verify scheduling state, not wall-clock behavior. Fake the
+        // timers so pending refreshes do not keep the Node test process alive.
+        setTimeout: () => ({}),
+        clearTimeout: () => { },
         document: { getElementById: id => els[id] || null },
         setBtnLoading(btn) {
             if (!btn) return;
@@ -81,6 +93,8 @@ function createEnv({ elements = {}, apiJson } = {}) {
         extractFunction('_clearSpreadsheetSyncRefreshTimers'),
         extractFunction('scheduleSpreadsheetSyncStatusRefresh'),
         extractFunction('applySpreadsheetSyncButtonState'),
+        extractFunction('_classifySyncError'),
+        extractFunction('_showSyncErrorPanel'),
         extractFunction('renderSpreadsheetSyncStatus'),
         extractFunction('loadSpreadsheetSyncStatus'),
         extractFunction('runManualSpreadsheetSync'),

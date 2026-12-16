@@ -26,8 +26,22 @@ const db = require('./db');
 // (2回目以降はrequireキャッシュが効くのでコストもほぼ無い)。
 function gatherSnapshot() {
   const L = require('./lending');
-  const active = L.getLoans().loans.filter(loan => !loan.isPrepared);
-  const history = L.getHistory().history;
+  const settingsResult = L.getSettings();
+  if (!settingsResult.success || !settingsResult.settings) {
+    throw new Error(settingsResult.message || '保存済み設定の読み込みに失敗しました');
+  }
+  const loansResult = L.getLoans();
+  if (!loansResult.success || !Array.isArray(loansResult.loans)) {
+    throw new Error(loansResult.message || '貸出情報を読み込めませんでした');
+  }
+  // 利用評価は期間限定のローカルデータで、スプレッドシートには送らない。
+  const history = L.getHistory().history.map(({ userRating, ...record }) => record);
+  const historyDobById = new Map(history.map(record => [record.id, record.dob || '']));
+  // getLoans intentionally omits DOB from its normal API response. Enrich only
+  // the private sync snapshot from the matching committed history record.
+  const active = loansResult.loans
+    .filter(loan => !loan.isPrepared)
+    .map(loan => ({ ...loan, dob: historyDobById.get(loan.id) || '' }));
   const failures = L.getFailures().failures;
   const blacklist = db.prepare(`
     SELECT email, name, reason, created_at as createdAt, expiry, violations
@@ -37,8 +51,7 @@ function gatherSnapshot() {
     SELECT email, name, overdue_count as overdueCount, penalty_count as penaltyCount, restricted_until as restrictedUntil
     FROM users
   `).all();
-  const settings = L.getSettings().settings;
-  return { active, history, blacklist, failures, users, settings };
+  return { active, history, blacklist, failures, users, settings: settingsResult.settings };
 }
 
 // GASのWebアプリはPOSTへの応答として302リダイレクト(実データは
@@ -143,6 +156,27 @@ function resetEmptyGuard() {
   `).run();
 }
 
+// 通常の同期は、スプレッドシート上に残っている過去の行を消さない
+// (マージして書き直す)。例外はローカルで「全履歴削除」をしたときだけで、
+// その1回だけスプレッドシートの貸出記録も完全置換する。
+// サーバーが再起動しても指示が失われないよう、sync_state に保存する。
+function isHistoryReplacePending() {
+  const row = db.prepare('SELECT pending_history_replace FROM sync_state WHERE id = 1').get();
+  return !!(row && Number(row.pending_history_replace) === 1);
+}
+
+// ローカルの「全履歴削除」が成功したときに呼ぶ。
+function requestHistoryReplace() {
+  db.prepare(`
+    INSERT INTO sync_state (id, last_nonempty_count, empty_sync_blocked, pending_history_replace)
+    VALUES (1, 0, 0, 1)
+    ON CONFLICT(id) DO UPDATE SET
+      last_nonempty_count = 0,
+      empty_sync_blocked = 0,
+      pending_history_replace = 1
+  `).run();
+}
+
 function getSyncStatus() {
   return db.prepare('SELECT * FROM sync_state WHERE id = 1').get() || {
     last_ok_at: null, last_error: null, last_error_at: null, consecutive_failures: 0,
@@ -150,11 +184,20 @@ function getSyncStatus() {
   };
 }
 
-function createSyncJob({ gasUrl, token, intervalMs = 3 * 60 * 1000, logger = console, failureWarnThreshold = 5 } = {}) {
+// createSyncJob の opts.rsSyncDelegate を設定すると、syncFromLocal の呼び出し時に
+// リモート設定ポーリング(remoteSettingsSync)を相乗りさせる。
+// これにより独立した2回のGAS呼び出しが1回に削減され、レート制限リスクを軽減する。
+// rsSyncDelegate は { getReports, getPolicy, handleResponse } を持つオブジェクトで、
+// remote_settings_job.js から渡す。
+function createSyncJob({ gasUrl, token, intervalMs = 3 * 60 * 1000, logger = console, failureWarnThreshold = 5, onResult, rsSyncDelegate } = {}) {
   let timer = null;
+  let rerunTimer = null;
   let running = false;
   let pendingRerun = false;
   let debounceTimer = null;
+  let nextIntervalAt = 0;
+  let debounceAt = 0;
+  let rerunAt = 0;
   // --- GAS呼び出し回数・レート制限対策 ---
   // 失敗が続く間は指数バックオフ(30秒→最大15分)で再試行間隔を広げ、
   // 前回同期から内容が変わっていなければ送信を省略する(30分に1回は必ず送る)。
@@ -166,18 +209,51 @@ function createSyncJob({ gasUrl, token, intervalMs = 3 * 60 * 1000, logger = con
   let lastSyncedHash = '';
   let lastSyncedAt = 0;
 
+  // リモート設定の相乗り部分だけが失敗し続けると、同期のたびに同じ警告が
+  // 出続ける。同期本体の成否とは別の一時的な問題なので、固定キーで間引く。
+  const rsWarnState = new Map();
+  function warnThrottled(key, message, intervalMs = 5 * 60 * 1000) {
+    const now = Date.now();
+    const prev = rsWarnState.get(key);
+    if (prev && now - prev.at < intervalMs) { prev.suppressed += 1; return; }
+    const suppressed = prev ? prev.suppressed : 0;
+    rsWarnState.set(key, { at: now, suppressed: 0 });
+    logger.warn && logger.warn(suppressed > 0 ? `${message}（同種の警告を${suppressed}件抑制しました）` : message);
+  }
+
+  function reportResult(result, force, outcomeOverride) {
+    if (typeof onResult === 'function') {
+      const reportFailure = (error) => {
+        try {
+          logger.warn && logger.warn(`[sync] 分析結果の記録に失敗しました: ${error.message}`);
+        } catch (_) { /* Diagnostics must not affect synchronization. */ }
+      };
+      try {
+        const outcome = outcomeOverride || (result.success ? (result.skipped ? 'skipped' : 'success') : (result.skipped ? 'skipped' : 'failure'));
+        const report = onResult({ trigger: force ? 'manual' : 'scheduled', outcome });
+        if (report && typeof report.catch === 'function') report.catch(reportFailure);
+      } catch (error) {
+        reportFailure(error);
+      }
+    }
+    return result;
+  }
+
   // force=true(管理者の「今すぐ同期」)はバックオフと変更なしスキップを無視して必ず送る
   async function runOnce({ force = false } = {}) {
     if (!gasUrl) {
-      return { success: false, message: 'GAS_URL未設定のためスプレッドシート同期をスキップしました' };
+      return reportResult({ success: false, message: 'GAS_URL未設定のためスプレッドシート同期をスキップしました' }, force, 'skipped');
     }
     if (!token) {
-      return { success: false, message: 'SYNC_TOKEN未設定のためスキップしました' };
+      return reportResult({ success: false, message: 'SYNC_TOKEN未設定のためスキップしました' }, force, 'skipped');
     }
     if (!force && Date.now() < backoffUntil) {
-      return { success: false, message: '同期の再試行待ち(バックオフ中)', skipped: true };
+      return reportResult({ success: false, message: '同期の再試行待ち(バックオフ中)', skipped: true }, force);
     }
-    if (running) { pendingRerun = true; return { success: false, message: '実行中のため次回にまとめます' }; }
+    if (running) {
+      pendingRerun = true;
+      return reportResult({ success: false, message: '実行中のため次回にまとめます' }, force, 'queued');
+    }
 
     running = true;
     try {
@@ -200,25 +276,61 @@ function createSyncJob({ gasUrl, token, intervalMs = 3 * 60 * 1000, logger = con
         if (failures === 1 || failures % failureWarnThreshold === 0) {
           logger.warn && logger.warn(`[sync] ${message}`);
         }
-        return { success: false, message, blocked: true };
+        return reportResult({ success: false, message, blocked: true }, force);
       }
 
       const hash = crypto.createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
-      if (!force && hash === lastSyncedHash && Date.now() - lastSyncedAt < UNCHANGED_BACKSTOP_MS) {
+      const pendingHistoryReplace = isHistoryReplacePending();
+      // 完全置換の指示が残っている間は、内容が同じでも送信を省略しない。
+      if (!force && !pendingHistoryReplace &&
+          hash === lastSyncedHash && Date.now() - lastSyncedAt < UNCHANGED_BACKSTOP_MS) {
         recordSuccess(recordCount); // 前回から変更なし: GASを呼ばず同期済みとして扱う
-        return { success: true, skipped: true };
+        return reportResult({ success: true, skipped: true }, force);
       }
 
-      const result = await postJson(gasUrl, Object.assign({ action: 'syncFromLocal', token }, snapshot));
+      // リモート設定ポーリングを syncFromLocal に相乗りさせる。
+      // rsSyncDelegate が設定されていて、かつリモート設定ジョブが受信可能な状態のときだけ有効。
+      let rsPayload = null;
+      if (rsSyncDelegate && typeof rsSyncDelegate.getReports === 'function') {
+        try {
+          rsPayload = {
+            rsSync: true,
+            rsResults: rsSyncDelegate.getReports(),
+            rsPolicy: rsSyncDelegate.getPolicy()
+          };
+        } catch (e) {
+          warnThrottled('sync-rs-payload', `[sync] リモート設定ペイロードの取得に失敗しました（同期は続行）: ${e.message}`);
+        }
+      }
+
+      const payload = Object.assign({ action: 'syncFromLocal', token }, snapshot, rsPayload || {});
+      // 全履歴削除の直後だけ、貸出記録を「過去の行も消す完全置換」にする。
+      if (pendingHistoryReplace) payload.replaceHistory = true;
+      const result = await postJson(gasUrl, payload);
       if (!result || result.success !== true) {
         throw new Error((result && result.message) || '同期に失敗しました(応答がsuccess:trueではありません)');
       }
+      // 送信に成功した時点で指示を解除する。
+      // (失敗した場合は次回の同期でもう一度完全置換を指示する)
+      if (pendingHistoryReplace) {
+        db.prepare('UPDATE sync_state SET pending_history_replace = 0 WHERE id = 1').run();
+      }
+
+      // リモート設定の相乗り結果を処理する。
+      if (rsPayload && result.rsSync && typeof rsSyncDelegate.handleResponse === 'function') {
+        try {
+          await rsSyncDelegate.handleResponse(result.rsSync, rsPayload.rsResults);
+        } catch (e) {
+          warnThrottled('sync-rs-response', `[sync] リモート設定レスポンスの処理に失敗しました（同期は完了）: ${e.message}`);
+        }
+      }
+
       recordSuccess(recordCount);
       lastSyncedHash = hash;
       lastSyncedAt = Date.now();
       consecutiveFails = 0;
       backoffUntil = 0;
-      return { success: true };
+      return reportResult({ success: true }, force);
     } catch (e) {
       consecutiveFails++;
       backoffUntil = Date.now() + Math.min(BACKOFF_BASE_MS * Math.pow(2, consecutiveFails - 1), BACKOFF_MAX_MS);
@@ -226,12 +338,18 @@ function createSyncJob({ gasUrl, token, intervalMs = 3 * 60 * 1000, logger = con
       if (failures === 1 || failures % failureWarnThreshold === 0) {
         logger.warn && logger.warn(`[sync] スプレッドシートへの同期に失敗しました(${failures}回連続): ${e.message}`);
       }
-      return { success: false, message: e.message };
+      return reportResult({ success: false, message: e.message }, force);
     } finally {
       running = false;
       if (pendingRerun) {
         pendingRerun = false;
-        setTimeout(() => { runOnce(); }, 2000);
+        rerunAt = Date.now() + 2000;
+        rerunTimer = setTimeout(() => {
+          rerunTimer = null;
+          rerunAt = 0;
+          runOnce();
+        }, 2000);
+        if (rerunTimer.unref) rerunTimer.unref();
       }
     }
   }
@@ -239,24 +357,62 @@ function createSyncJob({ gasUrl, token, intervalMs = 3 * 60 * 1000, logger = con
   function start() {
     if (timer) return;
     runOnce();
-    timer = setInterval(runOnce, intervalMs);
+    nextIntervalAt = Date.now() + intervalMs;
+    timer = setInterval(() => {
+      nextIntervalAt = Date.now() + intervalMs;
+      runOnce();
+    }, intervalMs);
     if (timer.unref) timer.unref();
   }
 
   function stop() {
     if (timer) { clearInterval(timer); timer = null; }
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+    if (rerunTimer) { clearTimeout(rerunTimer); rerunTimer = null; }
+    pendingRerun = false;
+    nextIntervalAt = 0;
+    debounceAt = 0;
+    rerunAt = 0;
   }
 
   // 書き込み系アクションの直後に呼ぶ。連打されても数秒に1回にまとめる。
   function requestSync() {
     if (debounceTimer) return;
-    debounceTimer = setTimeout(() => { debounceTimer = null; runOnce(); }, 5000);
+    debounceAt = Date.now() + 5000;
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      debounceAt = 0;
+      runOnce();
+    }, 5000);
     if (debounceTimer.unref) debounceTimer.unref();
   }
 
-  return { start, stop, runOnce, requestSync };
+  function getSchedule() {
+    if (!gasUrl || !token) {
+      return { enabled: false, intervalMs, nextRunAt: null, running };
+    }
+
+    const now = Date.now();
+    let periodicAt = nextIntervalAt;
+    if (periodicAt && periodicAt < backoffUntil) {
+      periodicAt += Math.ceil((backoffUntil - periodicAt) / intervalMs) * intervalMs;
+    }
+    const candidates = [periodicAt, debounceAt, rerunAt]
+      .filter(at => at > 0 && at >= backoffUntil);
+
+    return {
+      enabled: true,
+      intervalMs,
+      nextRunAt: candidates.length ? Math.max(now, Math.min(...candidates)) : null,
+      running
+    };
+  }
+
+  return { start, stop, runOnce, requestSync, getSchedule };
 }
 
 // postJsonはemail_queue.js(GAS経由でのユーザー宛メール送信)からも再利用する。
-module.exports = { createSyncJob, getSyncStatus, gatherSnapshot, resetEmptyGuard, postJson };
+module.exports = {
+  createSyncJob, getSyncStatus, gatherSnapshot, resetEmptyGuard,
+  requestHistoryReplace, isHistoryReplacePending, postJson
+};

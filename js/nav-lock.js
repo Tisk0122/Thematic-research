@@ -229,12 +229,12 @@
     }
   }, true);
 
-  // 4-5. Chromium 内部ショートカット（DevTools・新規タブ・全画面解除など）
+  // 4-5. Chromium 内部ショートカット（DevTools・新規タブなど）
   //      OS側のショートカットを無効にしても、Chromium が自前で処理する
   //      ショートカットは有効です。ここではキー入力自体を奪うのではなく、
   //      該当キーの既定動作だけを止める（入力欄の文字入力は妨げない）。
   const _BLOCKED_KEYS = new Set([
-    'F5', 'F11', 'F12',                      // 再読み込み・全画面・DevTools
+    'F5', 'F12',                              // 再読み込み・DevTools
     'PrintScreen',                           // 画面キャプチャ
   ]);
   document.addEventListener('keydown', (e) => {

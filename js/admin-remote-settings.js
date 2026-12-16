@@ -33,7 +33,7 @@ function rsFmtValue(row, v) {
   }
   if (row.type === 'int') return String(v) + (row.unit || '');
   if (row.type === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(String(v))) {
-    return `${Number(v.slice(0, 4))}年${Number(v.slice(5, 7))}月${Number(v.slice(8, 10))}日`;
+    return fmtDate(v);
   }
   if (row.type === 'timeList') return String(v).split(',').join('、');
   if (row.type === 'emailList') return v ? String(v).split(',').join('、') : '未設定（GASの既定宛先）';
@@ -91,25 +91,27 @@ function renderRemoteSettings() {
   const dot = document.getElementById('rs-status-dot');
   let text; let color = 'var(--text-dim)';
   if (d.mode === 'off') {
-    text = '遠隔からの設定変更は受け付けていません（この端末のローカル設定のみで運用中）。';
+    text = '遠隔設定は停止中 · ローカル設定のみで運用';
   } else if (!d.poll.gasConfigured) {
-    text = 'GAS連携が未設定のため、遠隔の依頼は取得できません。';
+    text = 'GAS未設定 · 遠隔依頼を取得できません';
     color = 'var(--warn-strong)';
   } else if (d.poll.lastError) {
-    text = `最後の確認に失敗しました: ${d.poll.lastError}`;
+    text = `GAS確認に失敗: ${d.poll.lastError}`;
     color = 'var(--warn-strong)';
   } else if (d.poll.lastOkAt) {
-    text = `約${Math.round((d.poll.intervalMs || 180000) / 60000)}分ごとに確認しています（最終確認: ${fmtDateTime(d.poll.lastOkAt)}）。承認するまで設定は変わりません。`;
+    text = `最終確認 ${fmtDateTime(d.poll.lastOkAt)} · 約${Math.round((d.poll.intervalMs || 180000) / 60000)}分ごとに自動確認`;
     color = 'var(--ok-strong)';
   } else {
-    text = '確認を待っています。承認するまで設定は変わりません。';
+    text = 'GASの初回確認待ちです';
   }
   st.textContent = text;
   dot.style.background = color;
 
   // --- 承認待ち ---
   const list = document.getElementById('rs-pending-list');
-  document.getElementById('rs-pending-count').textContent = d.pending.length ? `${d.pending.length} 件` : '承認待ちはありません';
+  document.getElementById('rs-pending-count').textContent = d.pending.length
+    ? `${d.pending.length} 件の依頼があります`
+    : '現在、承認待ちの依頼はありません';
   if (d.pending.length === 0) {
     list.innerHTML = `<div class="empty-state"><div class="empty-state-text">遠隔からの設定変更の依頼は届いていません。<br>依頼はスプレッドシートの「リモート設定」メニューから作成されます。</div></div>`;
   } else {
@@ -152,48 +154,53 @@ function rsRenderRequest(req) {
   const changedRows = req.rows.filter(r => r.changed);
   const rows = req.rows.map(r => {
     const same = !r.changed;
-    return `<tr class="${same ? 'text-dim' : ''}">
-      <td style="width:42px;text-align:center;">
-        <input type="checkbox" class="rs-accept" data-req="${escHtml(req.id)}" data-key="${escHtml(r.key)}"
-          ${same ? 'disabled' : 'checked'} aria-label="${escHtml(r.label)}を適用する">
-      </td>
-      <td><div style="font-weight:700;">${escHtml(r.label)}</div><div class="text-dim" style="font-size:11px;">${escHtml(r.group)}</div></td>
-      <td>${escHtml(rsFmtValue(r, r.current))}</td>
-      <td style="font-weight:700;${same ? '' : 'color:var(--warn-strong);'}">${same ? escHtml(rsFmtValue(r, r.proposed)) : '→ ' + escHtml(rsFmtValue(r, r.proposed))}</td>
-      <td>${same ? '<span class="chip chip-neutral">変更なし</span>' : '<span class="chip chip-warn"><span class="chip-dot"></span>変更あり</span>'}</td>
-    </tr>`;
+    return `<label class="rs-diff-row${same ? ' is-unchanged' : ' is-changed'}">
+      <span class="rs-diff-check"><input type="checkbox" class="rs-accept" data-req="${escHtml(req.id)}" data-key="${escHtml(r.key)}"
+        ${same ? 'disabled' : 'checked'} aria-label="${escHtml(r.label)}を適用する"></span>
+      <span class="rs-diff-name"><strong>${escHtml(r.label)}</strong><small>${escHtml(r.group)}</small></span>
+      <span class="rs-diff-values">
+        <span class="rs-diff-current"><small>現在</small><span>${escHtml(rsFmtValue(r, r.current))}</span></span>
+        <span class="rs-diff-arrow" aria-hidden="true">→</span>
+        <span class="rs-diff-proposed"><small>依頼内容</small><strong>${escHtml(rsFmtValue(r, r.proposed))}</strong></span>
+      </span>
+      <span class="rs-diff-state">${same ? '<span class="chip chip-neutral">変更なし</span>' : '<span class="chip chip-warn"><span class="chip-dot"></span>変更あり</span>'}</span>
+    </label>`;
   }).join('');
   const ignored = (req.ignoredKeys || []).length
-    ? `<p class="field-hint">「ローカル固定」のため無視した項目: ${escHtml(req.ignoredKeys.map(labelOf).join('、'))}</p>` : '';
+    ? `<div class="rs-request-note"><strong>ローカル固定で除外:</strong> ${escHtml(req.ignoredKeys.map(labelOf).join('、'))}</div>` : '';
   const autoNote = (req.autoApplied || []).length
-    ? `<div class="banner banner-ok" style="margin:10px 0;"><div><b>自動適用済み:</b> ${escHtml(req.autoApplied.map(labelOf).join('、'))}（この依頼の残りの項目だけが承認待ちです）</div></div>` : '';
+    ? `<div class="rs-request-note is-ok"><strong>自動適用済み:</strong> ${escHtml(req.autoApplied.map(labelOf).join('、'))}。以下は承認待ちの項目です。</div>` : '';
   const note = req.note
-    ? `<div class="banner" style="margin:10px 0;"><div><b>依頼者のメモ:</b> ${escHtml(req.note)}</div></div>` : '';
+    ? `<div class="rs-request-note"><strong>依頼者のメモ:</strong> ${escHtml(req.note)}</div>` : '';
   return `
-  <div class="card" style="margin-bottom:14px;" data-rs-card="${escHtml(req.id)}">
-    <div class="card-head">
-      <div>
-        <div class="card-title">${escHtml(req.createdBy || '依頼者不明')} からの変更依頼</div>
-        <div class="card-sub">依頼日時 ${escHtml(fmtDateTime(req.createdAt))} ／ 有効期限 ${escHtml(fmtDateTime(req.expiresAt))}（${escHtml(rsRemaining(req.expiresAt))}）／ 依頼ID <span class="mono">${escHtml(req.id)}</span></div>
+  <article class="rs-request-card" data-rs-card="${escHtml(req.id)}">
+    <header class="rs-request-head">
+      <div class="rs-request-title">
+        <h3>${escHtml(req.createdBy || '依頼者不明')} からの変更依頼</h3>
+        <span class="chip chip-warn"><span class="chip-dot"></span>承認待ち</span>
       </div>
-      <span class="chip chip-warn"><span class="chip-dot"></span>承認待ち</span>
-    </div>
-    <div class="card-body">
+      <div class="rs-request-meta">
+        <span><small>依頼日時</small>${escHtml(fmtDateTime(req.createdAt))}</span>
+        <span><small>有効期限</small>${escHtml(fmtDateTime(req.expiresAt))}（${escHtml(rsRemaining(req.expiresAt))}）</span>
+        <span class="rs-request-id"><small>依頼ID</small><code>${escHtml(req.id)}</code></span>
+      </div>
+    </header>
+    <div class="rs-request-body">
       ${autoNote}${note}
-      <div class="table-wrap">
-        <table class="table">
-          <thead><tr><th></th><th>項目</th><th>この端末の現在値</th><th>依頼された値</th><th></th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
+      <div class="rs-diff-list">
+        <div class="rs-diff-header"><span>適用</span><span>設定項目</span><span>現在の値 → 依頼された値</span><span>状態</span></div>
+        ${rows}
       </div>
       ${ignored}
-      <p class="field-hint">チェックを外した項目は、この端末の現在の設定のまま（ローカルのまま）残ります。</p>
-      <div class="flex-row" style="gap:8px;margin-top:10px;flex-wrap:wrap;">
-        <button class="btn btn-primary" data-rs-act="approve" data-req="${escHtml(req.id)}" ${changedRows.length ? '' : 'disabled'}>選択した項目を承認して適用</button>
+      <div class="rs-request-actions">
+        <span class="rs-action-help">チェックを外すと、その項目は現在の設定のまま残ります。</span>
+        <div class="rs-action-buttons">
+        <button class="btn btn-primary" data-rs-act="approve" data-req="${escHtml(req.id)}" ${changedRows.length ? '' : 'disabled'}>選択した項目を適用 <span class="rs-selected-count" data-rs-selected="${escHtml(req.id)}">${changedRows.length}</span></button>
         <button class="btn btn-ghost" data-rs-act="reject" data-req="${escHtml(req.id)}">すべて却下（ローカルのまま）</button>
+        </div>
       </div>
     </div>
-  </div>`;
+  </article>`;
 }
 
 function rsRenderLockList(d) {
@@ -201,30 +208,69 @@ function rsRenderLockList(d) {
   d.schema.forEach(s => { (groups[s.group] = groups[s.group] || []).push(s); });
   const locked = new Set(d.lockedKeys);
   document.getElementById('rs-lock-list').innerHTML = Object.keys(groups).map(g => `
-    <div style="margin-bottom:10px;">
-      <div class="text-dim" style="font-size:12px;font-weight:700;margin-bottom:4px;">${escHtml(g)}</div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px 18px;">
-        ${groups[g].map(s => `<label style="display:flex;align-items:center;gap:6px;font-size:13px;">
-          <input type="checkbox" class="rs-lock" value="${escHtml(s.key)}" ${locked.has(s.key) ? 'checked' : ''}>${escHtml(s.label)}</label>`).join('')}
+    <section class="rs-option-group">
+      <h4>${escHtml(g)}</h4>
+      <div class="rs-option-grid">
+        ${groups[g].map(s => `<label class="rs-option">
+          <input type="checkbox" class="rs-lock" value="${escHtml(s.key)}" ${locked.has(s.key) ? 'checked' : ''}>
+          <span>${escHtml(s.label)}</span></label>`).join('')}
       </div>
-    </div>`).join('');
+    </section>`).join('');
 }
 
 function rsRenderAutoList(d) {
   const auto = new Set(d.autoKeys || []);
   const locked = new Set(d.lockedKeys || []);
-  document.getElementById('rs-auto-list').innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:6px 18px;">${
-    d.schema.map(s => `<label style="display:flex;align-items:center;gap:6px;font-size:13px;">
-      <input type="checkbox" class="rs-auto" value="${escHtml(s.key)}" ${auto.has(s.key) ? 'checked' : ''} ${locked.has(s.key) || s.autoApplyAllowed === false ? 'disabled' : ''}>${escHtml(s.label)}${s.autoApplyAllowed === false ? '（承認必須）' : ''}</label>`).join('')}</div>`;
+  const groups = {};
+  d.schema.forEach(s => { (groups[s.group] = groups[s.group] || []).push(s); });
+  document.getElementById('rs-auto-list').innerHTML = Object.keys(groups).map(g => `
+    <section class="rs-option-group">
+      <h4>${escHtml(g)}</h4>
+      <div class="rs-option-grid">
+        ${groups[g].map(s => {
+          const disabled = locked.has(s.key) || s.autoApplyAllowed === false;
+          const reason = locked.has(s.key) ? 'ローカル固定中' : s.autoApplyAllowed === false ? '承認必須' : '';
+          return `<label class="rs-option${disabled ? ' is-disabled' : ''}">
+            <input type="checkbox" class="rs-auto" value="${escHtml(s.key)}" ${auto.has(s.key) ? 'checked' : ''} ${disabled ? 'disabled' : ''}>
+            <span>${escHtml(s.label)}${reason ? `<small>${reason}</small>` : ''}</span></label>`;
+        }).join('')}
+      </div>
+    </section>`).join('');
 }
 
 // ローカル固定にした項目は自動適用の対象から外す（固定が優先）
 document.addEventListener('change', (ev) => {
   const el = ev.target;
-  if (!el || !el.classList || !el.classList.contains('rs-lock')) return;
+  if (!el || !el.classList) return;
+  if (el.classList.contains('rs-accept')) {
+    const id = el.getAttribute('data-req');
+    const count = document.querySelector(`[data-rs-selected="${id}"]`);
+    if (count) count.textContent = String(Array.from(document.querySelectorAll('.rs-accept'))
+      .filter(input => input.getAttribute('data-req') === id && input.checked && !input.disabled).length);
+    return;
+  }
+  if (!el.classList.contains('rs-lock')) return;
   const auto = document.querySelector(`.rs-auto[value="${el.value}"]`);
   if (!auto) return;
-  if (el.checked) { auto.checked = false; auto.disabled = true; } else { auto.disabled = false; }
+  const schema = (_rsData && _rsData.schema || []).find(item => item.key === el.value);
+  const helper = auto.parentElement.querySelector('small');
+  if (el.checked) {
+    auto.checked = false;
+    auto.disabled = true;
+    auto.parentElement.classList.add('is-disabled');
+    if (helper) helper.textContent = 'ローカル固定中';
+    else auto.insertAdjacentHTML('afterend', '<small>ローカル固定中</small>');
+  } else {
+    const approvalRequired = schema && schema.autoApplyAllowed === false;
+    auto.disabled = !!approvalRequired;
+    auto.parentElement.classList.toggle('is-disabled', !!approvalRequired);
+    if (helper) {
+      if (approvalRequired) helper.textContent = '承認必須';
+      else helper.remove();
+    } else if (approvalRequired) {
+      auto.insertAdjacentHTML('afterend', '<small>承認必須</small>');
+    }
+  }
 });
 
 async function rsDecide(id, accept) {

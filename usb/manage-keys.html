@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://script.google.com https://script.googleusercontent.com; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>操作キー管理</title>
+<style>
+:root { color-scheme: light; font-family: "Segoe UI", "Yu Gothic UI", sans-serif; color: #172033; background: #f3f6fb; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 32px 16px; }
+main { max-width: 900px; margin: 0 auto; }
+.hero, .panel { background: white; border: 1px solid #dfe5ef; border-radius: 16px; box-shadow: 0 8px 24px #1720330b; }
+.hero { padding: 26px 30px; border-top: 5px solid #3759c7; }
+h1 { margin: 0 0 8px; font-size: 1.65rem; }
+h2 { margin: 0 0 16px; font-size: 1.15rem; }
+p { line-height: 1.7; }
+.muted { color: #58657a; }
+.panel { margin-top: 18px; padding: 24px 30px; }
+.form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+label { display: block; font-size: .9rem; font-weight: 650; }
+input { width: 100%; margin-top: 7px; padding: 11px 12px; border: 1px solid #c8d1df; border-radius: 8px; font: inherit; }
+input:focus, button:focus-visible { outline: 3px solid #9db5ff; outline-offset: 2px; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 18px; }
+button { border: 0; border-radius: 8px; padding: 10px 15px; background: #3759c7; color: white; font: inherit; font-weight: 650; cursor: pointer; }
+button.secondary { background: #e9edf5; color: #24324b; }
+button.danger { background: #b42332; }
+button:disabled { opacity: .55; cursor: wait; }
+#status { min-height: 1.5em; margin: 12px 0 0; font-weight: 600; }
+#status[data-kind="error"] { color: #b42332; }
+#status[data-kind="ok"] { color: #147344; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 12px 10px; border-bottom: 1px solid #e6eaf1; text-align: left; }
+th { color: #58657a; font-size: .85rem; }
+td:last-child { text-align: right; }
+.empty { padding: 24px 12px; text-align: center; color: #58657a; }
+.notice { margin: 14px 0 0; padding: 12px 14px; border-radius: 8px; background: #fff5dc; color: #704b00; }
+@media (max-width: 640px) {
+  body { padding: 16px 10px; }
+  .hero, .panel { padding: 20px 16px; }
+  .form-grid { grid-template-columns: 1fr; }
+  td:last-child { text-align: left; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header class="hero">
+    <h1>USB操作キー管理</h1>
+    <p class="muted">発行済みキーの一覧確認、個別失効、一括失効を行います。キー本体や照合用ハッシュは表示しません。</p>
+    <p class="notice">このページでは管理者用の同期トークンを使用します。信頼できる端末・ネットワークでのみ操作し、作業後は「接続解除」を押してください。</p>
+  </header>
+
+  <section class="panel" aria-labelledby="connection-heading">
+    <h2 id="connection-heading">GASへの接続</h2>
+    <div class="form-grid">
+      <label for="gas-url">GAS WebアプリURL
+        <input id="gas-url" type="url" autocomplete="url" placeholder="https://script.google.com/macros/s/.../exec">
+      </label>
+      <label for="sync-token">管理者同期トークン
+        <input id="sync-token" type="password" autocomplete="off" spellcheck="false">
+      </label>
+    </div>
+    <div class="actions">
+      <button id="load-button" type="button">一覧を読み込む</button>
+      <button id="disconnect-button" class="secondary" type="button">接続解除</button>
+    </div>
+    <p id="status" role="status" aria-live="polite"></p>
+  </section>
+
+  <section class="panel" aria-labelledby="keys-heading">
+    <h2 id="keys-heading">発行済みキー <span id="key-count" class="muted"></span></h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">名前・ラベル</th><th scope="col">発行日時</th><th scope="col">操作</th></tr></thead>
+        <tbody id="key-list"><tr><td class="empty" colspan="3">接続して一覧を読み込んでください。</td></tr></tbody>
+      </table>
+    </div>
+    <div class="actions">
+      <button id="revoke-all-button" class="danger" type="button" disabled>すべてのキーを失効</button>
+    </div>
+  </section>
+</main>
+<script>
+'use strict';
+(function () {
+  var GAS_RE = /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec\/?$/;
+  var inFlight = false;
+  var sequence = 0;
+  var loadButton = document.getElementById('load-button');
+  var disconnectButton = document.getElementById('disconnect-button');
+  var revokeAllButton = document.getElementById('revoke-all-button');
+  var status = document.getElementById('status');
+  var list = document.getElementById('key-list');
+
+  function setStatus(message, kind) {
+    status.textContent = message;
+    status.setAttribute('data-kind', kind || '');
+  }
+
+  function setBusy(busy) {
+    inFlight = busy;
+    loadButton.disabled = busy;
+    disconnectButton.disabled = busy;
+    revokeAllButton.disabled = busy || Number(list.getAttribute('data-count') || 0) <= 0;
+    Array.prototype.forEach.call(list.querySelectorAll('button'), function (button) {
+      button.disabled = busy;
+    });
+  }
+
+  function appendEmpty(message) {
+    while (list.firstChild) list.removeChild(list.firstChild);
+    var row = document.createElement('tr');
+    var cell = document.createElement('td');
+    cell.className = 'empty';
+    cell.colSpan = 3;
+    cell.textContent = message;
+    row.appendChild(cell);
+    list.appendChild(row);
+  }
+
+  function getConnection() {
+    var gasUrl = document.getElementById('gas-url').value.trim();
+    var token = document.getElementById('sync-token').value.trim();
+    if (!GAS_RE.test(gasUrl)) throw new Error('デプロイ済みのGAS /exec URLを入力してください。');
+    if (!token) throw new Error('管理者同期トークンを入力してください。');
+    return { gasUrl: gasUrl.replace(/\/+$/, ''), token: token };
+  }
+
+  function request(action, extra, callback) {
+    if (inFlight) return;
+    var connection;
+    try { connection = getConnection(); } catch (error) {
+      setStatus(error.message, 'error');
+      return;
+    }
+    setBusy(true);
+    var requestId = ++sequence;
+    var callbackName = '__operatorKeyAdmin' + requestId;
+    var script = document.createElement('script');
+    var timer = window.setTimeout(function () {
+      finish({ success: false, message: 'GASから応答がありません。接続先とネットワークを確認してください。' });
+    }, 20000);
+    var finished = false;
+
+    function finish(data) {
+      if (finished) return;
+      finished = true;
+      window.clearTimeout(timer);
+      delete window[callbackName];
+      if (script.parentNode) script.parentNode.removeChild(script);
+      setBusy(false);
+      if (!data || typeof data !== 'object') {
+        setStatus('GASの応答形式が不正です。', 'error');
+        return;
+      }
+      if (!data.success) {
+        setStatus(data.message || '操作に失敗しました。', 'error');
+        return;
+      }
+      callback(data);
+    }
+
+    window[callbackName] = finish;
+    script.onerror = function () {
+      finish({ success: false, message: 'GASに接続できません。URL・ネットワーク・Webアプリの公開設定を確認してください。' });
+    };
+    var body = Object.assign({ action: action, token: connection.token }, extra || {});
+    script.referrerPolicy = 'no-referrer';
+    script.src = connection.gasUrl + '?callback=' + encodeURIComponent(callbackName) +
+      '&body=' + encodeURIComponent(JSON.stringify(body));
+    document.head.appendChild(script);
+  }
+
+  function formatDate(value) {
+    if (!value) return '不明';
+    var date = new Date(value);
+    return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString('ja-JP');
+  }
+
+  function renderKeys(keys) {
+    while (list.firstChild) list.removeChild(list.firstChild);
+    document.getElementById('key-count').textContent = '（' + keys.length + '件）';
+    list.setAttribute('data-count', String(keys.length));
+    revokeAllButton.disabled = inFlight || keys.length === 0;
+    if (!keys.length) {
+      appendEmpty('発行済みのキーはありません。');
+      return;
+    }
+    keys.forEach(function (key) {
+      if (!key || typeof key.label !== 'string') return;
+      var row = document.createElement('tr');
+      var label = document.createElement('td');
+      label.textContent = key.label;
+      var created = document.createElement('td');
+      created.textContent = formatDate(key.createdAt);
+      var operation = document.createElement('td');
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'danger';
+      button.textContent = '失効';
+      button.setAttribute('data-label', key.label);
+      button.addEventListener('click', function () {
+        if (inFlight || !window.confirm('「' + key.label + '」の操作キーを失効します。このUSBからのリモート設定操作はできなくなります。よろしいですか？')) return;
+        request('revokeRemoteOperatorKey', { label: key.label }, function (result) {
+          setStatus('「' + key.label + '」を失効しました。', 'ok');
+          loadKeys();
+        });
+      });
+      operation.appendChild(button);
+      row.appendChild(label);
+      row.appendChild(created);
+      row.appendChild(operation);
+      list.appendChild(row);
+    });
+  }
+
+  function loadKeys() {
+    request('listRemoteOperatorKeys', {}, function (result) {
+      if (!Array.isArray(result.keys)) {
+        setStatus('GASの応答にキー一覧がありません。最新のGASをデプロイしてください。', 'error');
+        return;
+      }
+      renderKeys(result.keys);
+      setStatus(result.keys.length ? 'キー一覧を読み込みました。' : '発行済みキーはありません。', 'ok');
+    });
+  }
+
+  loadButton.addEventListener('click', loadKeys);
+  revokeAllButton.addEventListener('click', function () {
+    var count = Number(list.getAttribute('data-count') || 0);
+    if (!count || inFlight) return;
+    if (!window.confirm('発行済みの操作キー ' + count + ' 件をすべて失効します。この操作は取り消せません。よろしいですか？')) return;
+    request('revokeAllRemoteOperatorKeys', {}, function (result) {
+      renderKeys([]);
+      setStatus((result.revoked || 0) + '件のキーをすべて失効しました。', 'ok');
+    });
+  });
+  disconnectButton.addEventListener('click', function () {
+    if (inFlight) return;
+    document.getElementById('sync-token').value = '';
+    document.getElementById('gas-url').value = '';
+    document.getElementById('key-count').textContent = '';
+    list.setAttribute('data-count', '0');
+    appendEmpty('接続して一覧を読み込んでください。');
+    revokeAllButton.disabled = true;
+    setStatus('接続を解除しました。', 'ok');
+  });
+})();
+</script>
+</body>
+</html>

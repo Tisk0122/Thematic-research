@@ -15,7 +15,7 @@
  *   万一ここでクラッシュしても影響はこのプロセスだけに閉じ込められ、
  *   メインサーバー・キオスク画面は動き続ける（Arduino機能だけが使えなくなる）。
  *
- * server.js とは IPC（process.send / process.on('message')）でやり取りする。
+ * server.js とは stdin/stdout のJSON行でやり取りする。
  * 送るメッセージ:
  *   { type: 'open',        path }              ポートを開けた
  *   { type: 'not_found',   message }           Arduinoが見つからない（未接続 等）
@@ -32,14 +32,14 @@
 // 万一の同期例外でこのプロセスが落ちても、親（server.js）には影響しない。
 // ここでは「落ちる前に理由を伝える」ことだけ試みる（間に合わない場合もある）。
 process.on('uncaughtException', (err) => {
-  try {
-    process.send({ type: 'error', message: 'serial-bridge内で致命的エラー: ' + (err && err.stack || err) });
-  } catch (_) { /* 送信自体に失敗しても諦めて終了する */ }
+  sendMessage({ type: 'error', message: 'serial-bridge内で致命的エラー: ' + (err && err.stack || err) });
   process.exit(1);
 });
 
 const PORT_ARG = process.argv[2] || '';
 const BAUD = parseInt(process.argv[3], 10) || 9600;
+const CONTROL_FILE = process.argv[4] || '';
+const fs = require('fs');
 
 // Arduino(公式)および主要な互換クローン基板のベンダーID。
 // 公式 ATmega/ATtiny(USB CDC): 0x2341, 0x2A03, 0x1B4E
@@ -54,6 +54,33 @@ let serial = null;
 let _lastDetectionNote = '';
 let _diagnostics = [];
 let _portCandidates = [];
+let _messageHandler = null;
+
+function sendMessage(message) {
+  try { process.stderr.write('@serial-bridge-json:' + JSON.stringify(message) + '\n'); } catch (_) { }
+}
+
+if (CONTROL_FILE) {
+  let controlOffset = 0;
+  setInterval(() => {
+    try {
+      const content = fs.readFileSync(CONTROL_FILE, 'utf8');
+      if (controlOffset > content.length) controlOffset = 0;
+      let chunk = content.slice(controlOffset);
+      controlOffset = content.length;
+      let newline;
+      while ((newline = chunk.indexOf('\n')) >= 0) {
+        const line = chunk.slice(0, newline).trim();
+        chunk = chunk.slice(newline + 1);
+        if (!line) continue;
+        try {
+          const message = JSON.parse(line);
+          if (_messageHandler) _messageHandler(message);
+        } catch (_) { }
+      }
+    } catch (_) { }
+  }, 10);
+}
 
 function logDiag(message) {
   _diagnostics.push(message);
@@ -68,7 +95,7 @@ function isArduinoLike(p) {
   // ベンダーID取得に失敗していても、ArduinoがCOMポートとして見えるWindowsでは、
   // シリアルポートの一覧に載っていれば候補とする(VIDがnullの機種/ドライバも多いため)。
   const path = String(p.path || '');
-  const isSerial = /^(COM\d+|ttyACM\d+|ttyUSB\d+)$/i.test(path);
+  const isSerial = /^(?:COM\d+|(?:\/dev\/)?(?:ttyACM\d+|ttyUSB\d+|ttyAMA\d+)|\/dev\/cu\.usb(?:modem|serial)\d*)$/i.test(path);
   if (isSerial && !vid) return true;
 
   return false;
@@ -131,36 +158,48 @@ function setupPort(p, targetPath, ReadlineParser) {
   const parser = p.pipe(new ReadlineParser({ delimiter: '\n', maxLength: 4096 }));
 
   p.on('error', (err) => {
-    try { process.send({ type: 'error', message: err.message || String(err) }); } catch (_) { }
+    sendMessage({ type: 'error', message: err.message || String(err) });
   });
   p.on('close', () => {
-    try { process.send({ type: 'close' }); } catch (_) { }
+    sendMessage({ type: 'close' });
   });
   parser.on('data', (line) => {
-    try { process.send({ type: 'line', data: line }); } catch (_) { }
+    logDiag(`受信したシリアル行: ${JSON.stringify(line)}`);
+    sendMessage({ type: 'line', data: line });
   });
-
   // 親からの write / close メッセージを処理する
   const msgHandler = (msg) => {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'write') {
+      logDiag(`受信したwrite要求: ${JSON.stringify(msg.data)}`);
+      const requestIdMatch = /@([a-f0-9]{24}):[a-f0-9]\r?\n?$/i.exec(String(msg.data || ''));
+      const requestId = requestIdMatch ? requestIdMatch[1].toLowerCase() : null;
+      const reportWriteError = error => {
+        try {
+          sendMessage({
+            type: 'write_error',
+            requestId,
+            message: error && error.message || String(error)
+          });
+        } catch (_) { }
+      };
       try {
-        p.write(msg.data, (err) => {
-          if (err) {
-            try { process.send({ type: 'write_error', message: err.message }); } catch (_) { }
-          }
+        p.write(msg.data, (error) => {
+          if (error) reportWriteError(error);
         });
       } catch (e) {
-        try { process.send({ type: 'write_error', message: e.message || String(e) }); } catch (_) { }
+        reportWriteError(e);
       }
     } else if (msg.type === 'close') {
       try { process.removeListener('message', msgHandler); p.close(() => process.exit(0)); } catch (_) { process.exit(0); }
     }
   };
-  process.on('message', msgHandler);
+  _messageHandler = msgHandler;
 
-  // 開けたことを親へ通知
-  try { process.send({ type: 'open', path: targetPath }); } catch (_) { }
+  const notifyOpen = () => {
+    sendMessage({ type: 'open', path: targetPath });
+  };
+  notifyOpen();
 }
 
 function tryOpenPort(SerialPort, targetPath, ReadlineParser) {
@@ -173,7 +212,7 @@ function tryOpenPort(SerialPort, targetPath, ReadlineParser) {
       attempt++;
       let p;
       try {
-        p = new SerialPort({ path: targetPath, baudRate: BAUD, autoOpen: false });
+        p = new SerialPort({ path: targetPath, baudRate: BAUD, autoOpen: false, lock: false });
       } catch (e) {
         logDiag(`ポート初期化失敗(${targetPath}): ${e.message}`);
         return resolve({ port: null, error: e.message || String(e) });
@@ -186,7 +225,6 @@ function tryOpenPort(SerialPort, targetPath, ReadlineParser) {
       //   その後は切断を親へ一切通知できず、再試行も効かない "ゾンビ接続" になる）
       const onOpenError = (err) => {
         logDiag(`ポートオープン失敗(${targetPath}, attempt ${attempt}/${MAX_ATTEMPTS}): ${err.message || String(err)}`);
-        // once('open') リスナーは以後不要なので外しておく
         try { p.removeListener('open', onOpen); } catch (_) {}
         try { p.close(() => {}); } catch (_) {}
         if (attempt < MAX_ATTEMPTS) {
@@ -206,7 +244,12 @@ function tryOpenPort(SerialPort, targetPath, ReadlineParser) {
       p.once('open', onOpen);
       p.once('error', onOpenError);
 
-      try { p.open(); } catch (e) { logDiag(`open()呼び出し例外: ${e.message}`); resolve({ port: null, error: e.message }); }
+      try {
+        p.open();
+      } catch (e) {
+        logDiag(`open()呼び出し例外: ${e.message}`);
+        resolve({ port: null, error: e.message });
+      }
     };
 
     doOpen();
@@ -218,7 +261,7 @@ async function main() {
   try {
     serialportLib = require('serialport');
   } catch (e) {
-    process.send({ type: 'unavailable', message: 'serialport モジュールが見つかりません: ' + e.message + ' (起動前に npm install を実行してください)' });
+    sendMessage({ type: 'unavailable', message: 'serialport モジュールが見つかりません: ' + e.message + ' (起動前に npm install を実行してください)' });
     process.exit(0);
     return;
   }
@@ -227,7 +270,7 @@ async function main() {
   try {
     ReadlineParser = require('@serialport/parser-readline').ReadlineParser;
   } catch (e) {
-    process.send({ type: 'unavailable', message: '@serialport/parser-readline が見つかりません: ' + e.message });
+    sendMessage({ type: 'unavailable', message: '@serialport/parser-readline が見つかりません: ' + e.message });
     process.exit(0);
     return;
   }
@@ -247,7 +290,7 @@ async function main() {
       if (targetPath) { retryHit = true; break; }
     }
     if (!targetPath) {
-      process.send({ type: 'not_found', message: _lastDetectionNote || 'Arduinoポートが見つかりません（未接続の可能性があります）' });
+      sendMessage({ type: 'not_found', message: _lastDetectionNote || 'Arduinoポートが見つかりません（未接続の可能性があります）' });
       process.exit(0);
       return;
     }
@@ -281,13 +324,13 @@ async function main() {
       : lastError
         ? `Arduinoシリアルポートを開けませんでした: ${lastError}`
         : 'Arduinoポートが見つかりません（未接続の可能性があります）';
-    process.send({ type: 'not_found', message: baseMsg });
+    sendMessage({ type: 'not_found', message: baseMsg });
     process.exit(0);
     return;
   }
 }
 
 main().catch((e) => {
-  try { process.send({ type: 'error', message: String(e && e.stack || e) }); } catch (_) { }
+  sendMessage({ type: 'error', message: String(e && e.stack || e) });
   process.exit(1);
 });

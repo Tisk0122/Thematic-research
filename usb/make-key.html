@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://script.google.com https://script.googleusercontent.com; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://script.google.com https://script.googleusercontent.com; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>接続キーを作る — リモート設定コンソール</title>
 <script>
@@ -272,6 +272,10 @@ code {
 }
 .field input::placeholder { color: var(--text3); }
 .field .hint { font-size: 11.5px; color: var(--text3); margin-top: 5px; line-height: 1.55; }
+.field input[aria-invalid="true"] { border-color: var(--danger); }
+.field input[aria-invalid="true"]:focus { box-shadow: 0 0 0 3px rgba(220,38,38,.12); }
+.field-error { display: none; margin-top: 5px; color: var(--danger); font-size: 11.5px; line-height: 1.5; }
+.field-error.visible { display: block; }
 
 /* ボタン */
 .btn {
@@ -513,34 +517,44 @@ code {
 
   <!-- タブ切り替え -->
   <div class="tabs" role="tablist">
-    <button class="tab-btn active" role="tab" aria-selected="true" data-tab="issue" type="button">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-        <circle cx="8" cy="8" r="6"/><path d="M8 5v3l2 2"/>
+    <button class="tab-btn active" id="tab-btn-issue" role="tab" aria-selected="true" aria-controls="tab-issue" tabindex="0" data-tab="issue" type="button">
+      <!-- Lucide: key-round -->
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14" aria-hidden="true">
+        <circle cx="7.5" cy="15.5" r="5.5"/>
+        <path d="M21 2l-9.6 9.6"/>
+        <path d="M15.5 7.5l3 3L22 7l-3-3"/>
       </svg>
       サイトでキーを発行
     </button>
-    <button class="tab-btn" role="tab" aria-selected="false" data-tab="manual" type="button">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-        <path d="M13 2H3a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V3a1 1 0 0 0-1-1z"/>
-        <path d="M5 6h6M5 9h4"/>
+    <button class="tab-btn" id="tab-btn-manual" role="tab" aria-selected="false" aria-controls="tab-manual" tabindex="-1" data-tab="manual" type="button">
+      <!-- Lucide: file-json-2 -->
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14" aria-hidden="true">
+        <path d="M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v4"/>
+        <path d="M14 2v4a2 2 0 0 0 2 2h4"/>
+        <path d="M4 12a1 1 0 0 0-1 1v1a1 1 0 0 1-1 1 1 1 0 0 1 1 1v1a1 1 0 0 0 1 1"/>
+        <path d="M8 18a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1 1 1 0 0 1-1-1v-1a1 1 0 0 0-1-1"/>
       </svg>
       既存キーからJSON作成
     </button>
-    <button class="tab-btn" role="tab" aria-selected="false" data-tab="about" type="button">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-        <circle cx="8" cy="8" r="6"/><path d="M8 7v5M8 5h.01"/>
+    <button class="tab-btn" id="tab-btn-about" role="tab" aria-selected="false" aria-controls="tab-about" tabindex="-1" data-tab="about" type="button">
+      <!-- Lucide: book-open -->
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14" aria-hidden="true">
+        <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/>
+        <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>
       </svg>
       各項目の説明
     </button>
   </div>
 
   <!-- ── タブ①：サイトでキーを発行 ── -->
-  <div class="tab-pane active" id="tab-issue">
+  <div class="tab-pane active" id="tab-issue" role="tabpanel" aria-labelledby="tab-btn-issue" tabindex="0">
 
     <div class="banner warn">
       <span class="bicon">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-          <path d="M8 1.8 1.5 14h13L8 1.8z"/><path d="M8 5.5v4M8 11.8h.01"/>
+        <!-- Lucide: triangle-alert -->
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/>
+          <path d="M12 9v4"/><path d="M12 17h.01"/>
         </svg>
       </span>
       <span>発行には管理者の同期トークンが必要です。トークンはこのページに保存されず、認証後に入力欄から消去されます。キーは発行時に一度だけ表示されます。GASにはキー発行APIを含むコードをデプロイしてください。</span>
@@ -558,19 +572,22 @@ code {
           <label for="issue-url">WebアプリのURL <span class="label-sub">GASのデプロイURL</span></label>
           <input id="issue-url" type="url" inputmode="url" autocomplete="url" spellcheck="false"
             placeholder="https://script.google.com/macros/s/…/exec"
-            value="https://script.google.com/macros/s/AKfycbwNR3_pLmpge4MbbbqWVEIpPzj6Fv1JhKs_Gyaw0m34I_cqNDRKI8lX7qaVDFvnrefx/exec">
+            value="https://script.google.com/macros/s/AKfycbwNR3_pLmpge4MbbbqWVEIpPzj6Fv1JhKs_Gyaw0m34I_cqNDRKI8lX7qaVDFvnrefx/exec" aria-describedby="issue-url-error">
           <div class="hint">操作キーを登録するGAS WebアプリのURLです。</div>
+          <div class="field-error" id="issue-url-error" aria-live="polite"></div>
         </div>
         <div class="field">
           <label for="sync-token">管理者の同期トークン</label>
           <input id="sync-token" type="password" autocomplete="new-password" spellcheck="false"
-            placeholder="管理者が保管している同期トークン">
+            placeholder="管理者が保管している同期トークン" aria-describedby="sync-token-error">
           <div class="hint">共有や保存はせず、発行のたびに入力してください。</div>
+          <div class="field-error" id="sync-token-error" aria-live="polite"></div>
         </div>
         <div class="field">
           <label for="issue-label">名前（ラベル） <span class="label-sub">キーを使う人の名前</span></label>
-          <input id="issue-label" type="text" maxlength="40" autocomplete="off" placeholder="例：山田先生">
+          <input id="issue-label" type="text" maxlength="40" autocomplete="off" placeholder="例：山田先生" aria-describedby="issue-label-error">
           <div class="hint">同じ名前で再発行すると、以前のキーは無効になります。</div>
+          <div class="field-error" id="issue-label-error" aria-live="polite"></div>
         </div>
         <button class="btn primary full" id="issue-btn" type="button">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
@@ -626,8 +643,9 @@ code {
               </div>
               <div class="banner ok" style="margin-top:14px;margin-bottom:0">
                 <span class="bicon">
-                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                    <path d="m2.5 8.5 3.2 3.2 7.8-7.8"/>
+                  <!-- Lucide: circle-check -->
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>
                   </svg>
                 </span>
                 <span><code>remote-settings-key.json</code> として保存し、<code>remote-settings.html</code> と同じUSBに入れてください。キーを紛失した場合は管理者に失効を依頼してください。</span>
@@ -678,12 +696,14 @@ code {
 
 
   <!-- ── タブ②：発行済みキーからJSONを作る ── -->
-  <div class="tab-pane" id="tab-manual">
+  <div class="tab-pane" id="tab-manual" role="tabpanel" aria-labelledby="tab-btn-manual" tabindex="0">
 
     <div class="banner warn">
       <span class="bicon">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-          <path d="M8 1.8 1.5 14h13L8 1.8z"/><path d="M8 5.5v4M8 11.8h.01"/>
+        <!-- Lucide: triangle-alert -->
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/>
+          <path d="M12 9v4"/><path d="M12 17h.01"/>
         </svg>
       </span>
       <span>ここではGASに登録済みの操作キーからJSONファイルを再作成します。新しいキーの発行は「サイトでキーを発行」タブを使用してください。</span>
@@ -706,8 +726,9 @@ code {
           </label>
           <input id="in-url" type="text" inputmode="url" autocomplete="off" spellcheck="false"
             placeholder="https://script.google.com/macros/s/…/exec"
-            value="https://script.google.com/macros/s/AKfycbwNR3_pLmpge4MbbbqWVEIpPzj6Fv1JhKs_Gyaw0m34I_cqNDRKI8lX7qaVDFvnrefx/exec">
+            value="https://script.google.com/macros/s/AKfycbwNR3_pLmpge4MbbbqWVEIpPzj6Fv1JhKs_Gyaw0m34I_cqNDRKI8lX7qaVDFvnrefx/exec" aria-describedby="in-url-error">
           <div class="hint">スプレッドシートのメニューで発行したJSONに書いてあった gasUrl の値。変わっていなければそのままでOK。</div>
+          <div class="field-error" id="in-url-error" aria-live="polite"></div>
         </div>
 
         <div class="field">
@@ -716,8 +737,9 @@ code {
             <span class="label-sub">スプレッドシートのメニューで発行したもの</span>
           </label>
           <input id="in-key" type="password" autocomplete="off" spellcheck="false"
-            placeholder="rsk_（64桁の英数字）">
+            placeholder="rsk_（小文字16進数64桁）" aria-describedby="in-key-error">
           <div class="hint">このページまたはスプレッドシートのメニューで発行されたJSONの <code>key</code> の値。</div>
+          <div class="field-error" id="in-key-error" aria-live="polite"></div>
         </div>
 
         <div class="field">
@@ -726,8 +748,9 @@ code {
             <span class="label-sub">このキーを使う人の名前</span>
           </label>
           <input id="in-label" type="text" maxlength="40" autocomplete="off"
-            placeholder="例：山田先生">
+            placeholder="例：山田先生" aria-describedby="in-label-error">
           <div class="hint">依頼の記録に表示されます。キーを発行したときの名前と同じにしてください。</div>
+          <div class="field-error" id="in-label-error" aria-live="polite"></div>
         </div>
 
         <button class="btn primary full" id="gen-btn" type="button">
@@ -737,6 +760,8 @@ code {
           </svg>
           JSONファイルの内容を生成する
         </button>
+
+        <div class="status-message" id="manual-status" role="status" aria-live="polite"></div>
 
         <!-- 出力 -->
         <div id="output-area">
@@ -773,8 +798,9 @@ code {
               </div>
               <div class="banner ok" style="margin-top:14px;margin-bottom:0">
                 <span class="bicon">
-                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                    <path d="m2.5 8.5 3.2 3.2 7.8-7.8"/>
+                  <!-- Lucide: circle-check -->
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>
                   </svg>
                 </span>
                 <span>このファイルを <code>remote-settings-key.json</code> という名前で保存し、<code>remote-settings.html</code> と同じUSBに入れてください。</span>
@@ -789,7 +815,7 @@ code {
 
 
   <!-- ── タブ③：各項目の説明 ── -->
-  <div class="tab-pane" id="tab-about">
+  <div class="tab-pane" id="tab-about" role="tabpanel" aria-labelledby="tab-btn-about" tabindex="0">
 
     <div class="card">
       <div class="card-head">
@@ -820,7 +846,7 @@ code {
             <span class="jf-key">"key"</span>
             <div class="jf-body">
               <div class="jf-label">操作キー（パスワード）</div>
-              <div class="jf-desc"><code>rsk_</code> で始まる68文字のランダムな文字列。このページまたはスプレッドシートのメニューから発行され、GASにはハッシュだけが保存されます。<b>この値だけが「誰が操作しているか」を証明するもの</b>なので、他人に渡さないでください。紛失・漏洩した場合は管理者に連絡して失効させてください。</div>
+              <div class="jf-desc"><code>rsk_</code> と小文字16進数64桁を組み合わせた、合計68文字のランダムな文字列。このページまたはスプレッドシートのメニューから発行され、GASにはハッシュだけが保存されます。<b>この値だけが「誰が操作しているか」を証明するもの</b>なので、他人に渡さないでください。紛失・漏洩した場合は管理者に連絡して失効させてください。</div>
             </div>
           </div>
           <div class="json-field">
@@ -888,8 +914,9 @@ code {
   <div class="key-operation-card">
     <div class="key-operation-head">
       <div class="key-operation-mark" id="key-operation-mark" aria-hidden="true">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-          <circle cx="8" cy="8" r="6"/><path d="M2 8h2l2-4 4 8 2-4h2"/>
+        <!-- Lucide: activity -->
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>
         </svg>
       </div>
       <div>
@@ -924,6 +951,7 @@ code {
   themeToggle.addEventListener('click', function () {
     applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
   });
+  applyTheme(document.documentElement.getAttribute('data-theme') || 'light');
   var issueButton = document.getElementById('issue-btn');
   var issueButtonLabel = issueButton.innerHTML;
   var issueOutput = document.getElementById('issued-json-output');
@@ -934,6 +962,7 @@ code {
   var operationSequence = 0;
   var operationStartedAt = 0;
   var operationPreviousFocus = null;
+  var issueRequestSequence = 0;
 
   function clockText(date) {
     function p(n) { return (n < 10 ? '0' : '') + n; }
@@ -982,13 +1011,32 @@ code {
     var row = document.createElement('div');
     row.className = 'key-operation-event' + (status === 'ok' ? ' is-ok' : status === 'error' ? ' is-error' : '');
     var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('viewBox', '0 0 24 24');
     svg.setAttribute('fill', 'none');
     svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '1.6');
-    var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    path.setAttribute('d', status === 'ok' ? 'm3 8 3.2 3.2L13 4.5' : status === 'error' ? 'M4 4l8 8M12 4l-8 8' : 'M2 8h2l2-4 4 8 2-4h2');
-    svg.appendChild(path);
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    // Lucide: circle-check / circle-x / activity
+    if (status === 'ok') {
+      var c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      c.setAttribute('cx', '12'); c.setAttribute('cy', '12'); c.setAttribute('r', '10');
+      svg.appendChild(c);
+      var p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p.setAttribute('d', 'm9 12 2 2 4-4'); svg.appendChild(p);
+    } else if (status === 'error') {
+      var c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      c.setAttribute('cx', '12'); c.setAttribute('cy', '12'); c.setAttribute('r', '10');
+      svg.appendChild(c);
+      var p1 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p1.setAttribute('d', 'm15 9-6 6'); svg.appendChild(p1);
+      var p2 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p2.setAttribute('d', 'm9 9 6 6'); svg.appendChild(p2);
+    } else {
+      var p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p.setAttribute('d', 'M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2');
+      svg.appendChild(p);
+    }
     var label = document.createElement('span');
     label.textContent = message;
     var time = document.createElement('time');
@@ -998,6 +1046,47 @@ code {
     row.appendChild(time);
     events.appendChild(row);
     events.scrollTop = events.scrollHeight;
+  }
+
+  function requestJsonp(url, payload) {
+    return new Promise(function (resolve, reject) {
+      var callbackName = '_issueKeyCallback' + (++issueRequestSequence);
+      var script = document.createElement('script');
+      var settled = false;
+      var timeout = setTimeout(function () {
+        finish(new Error('通信がタイムアウトしました。発行状況を確認し、必要なら同じ名前で再発行してください。'));
+      }, 45000);
+
+      function cleanup() {
+        clearTimeout(timeout);
+        delete window[callbackName];
+        if (script.parentNode) script.parentNode.removeChild(script);
+      }
+      function finish(error, result) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error) reject(error);
+        else resolve(result);
+      }
+
+      window[callbackName] = function (result) {
+        finish(null, result);
+      };
+      script.async = true;
+      script.referrerPolicy = 'no-referrer';
+      script.onload = function () {
+        if (!settled) finish(new Error('GASのスクリプトは読み込まれましたが、応答データが返りませんでした。キー発行APIを含む最新バージョンをデプロイしてください。'));
+      };
+      script.onerror = function () {
+        finish(new Error('GASに接続できません。ネットワーク、WebアプリのURL・公開範囲、最新バージョンのデプロイを確認してください。'));
+      };
+      script.src = url + (url.indexOf('?') >= 0 ? '&' : '?') +
+        'callback=' + encodeURIComponent(callbackName) +
+        '&body=' + encodeURIComponent(JSON.stringify(payload)) +
+        '&_=' + Date.now() + '_' + issueRequestSequence;
+      document.head.appendChild(script);
+    });
   }
 
   function startKeyOperation() {
@@ -1010,7 +1099,7 @@ code {
     var eventList = document.getElementById('key-operation-events');
     while (eventList.firstChild) eventList.removeChild(eventList.firstChild);
     document.getElementById('key-operation-mark').className = 'key-operation-mark';
-    document.getElementById('key-operation-mark').innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2 8h2l2-4 4 8 2-4h2"/></svg>';
+    document.getElementById('key-operation-mark').innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>';
     var overlay = document.getElementById('key-operation-overlay');
     operationPreviousFocus = document.activeElement;
     overlay.classList.remove('is-complete', 'is-failed');
@@ -1034,8 +1123,8 @@ code {
     var mark = document.getElementById('key-operation-mark');
     mark.className = 'key-operation-mark ' + (success ? 'is-done' : 'is-error');
     mark.innerHTML = success
-      ? '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m3 8 3.2 3.2L13 4.5"/></svg>'
-      : '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
+      ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>'
+      : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>';
     var overlay = document.getElementById('key-operation-overlay');
     overlay.classList.add(success ? 'is-complete' : 'is-failed');
     clearTimeout(operationTimer);
@@ -1056,17 +1145,81 @@ code {
     issueStatus.textContent = message;
     issueStatus.className = 'status-message visible ' + type;
   }
+  function setFieldError(inputId, errorId, message) {
+    var input = document.getElementById(inputId);
+    var error = document.getElementById(errorId);
+    if (!input || !error) return;
+    error.textContent = message || '';
+    error.classList.toggle('visible', !!message);
+    if (message) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+  }
 
-  function unexpectedResponseMessage(response, text) {
-    var finalUrl = response.url || '';
-    if (/accounts\.google\.com|ServiceLogin/i.test(finalUrl + ' ' + text)) {
-      return 'Googleのログイン画面が返されました。GAS Webアプリの公開範囲を「全員」に設定し、/exec のURLを使ってください。';
+  function validateIssueFields(force) {
+    var url = document.getElementById('issue-url').value.trim();
+    var token = document.getElementById('sync-token').value.trim();
+    var label = document.getElementById('issue-label').value.trim();
+    var errors = [];
+    var urlError = (!url && force) ? 'WebアプリのURLを入力してください。' : (url && !GAS_RE.test(url) ? 'GASの /exec URLを入力してください。' : '');
+    var tokenError = (!token && force) ? '同期トークンを入力してください。' : (token && token.length < 16 ? '同期トークンは16文字以上で入力してください。' : '');
+    var labelError = (!label && force) ? '名前（ラベル）を入力してください。' : (label && label.length > 40 ? '名前は40文字以内で入力してください。' : '');
+    setFieldError('issue-url', 'issue-url-error', urlError);
+    setFieldError('sync-token', 'sync-token-error', tokenError);
+    setFieldError('issue-label', 'issue-label-error', labelError);
+    if (urlError) errors.push(urlError);
+    if (tokenError) errors.push(tokenError);
+    if (labelError) errors.push(labelError);
+    return errors;
+  }
+
+  function validateManualFields(force) {
+    var url = document.getElementById('in-url').value.trim();
+    var key = document.getElementById('in-key').value.trim();
+    var label = document.getElementById('in-label').value.trim();
+    var errors = [];
+    var urlError = (!url && force) ? 'WebアプリのURLを入力してください。' : (url && !GAS_RE.test(url) ? 'GASの /exec URLを入力してください。' : '');
+    var keyError = (!key && force) ? '操作キーを入力してください。' : (key && !KEY_RE.test(key) ? 'rsk_ + 64桁の小文字16進数で入力してください。' : '');
+    var labelError = (!label && force) ? '名前（ラベル）を入力してください。' : (label && label.length > 40 ? '名前は40文字以内で入力してください。' : '');
+    setFieldError('in-url', 'in-url-error', urlError);
+    setFieldError('in-key', 'in-key-error', keyError);
+    setFieldError('in-label', 'in-label-error', labelError);
+    if (urlError) errors.push(urlError);
+    if (keyError) errors.push(keyError);
+    if (labelError) errors.push(labelError);
+    return errors;
+  }
+
+  var manualPreviewActive = false;
+  function setManualStatus(message, type) {
+    var status = document.getElementById('manual-status');
+    status.textContent = message || '';
+    status.className = message ? 'status-message visible ' + (type || 'ok') : 'status-message';
+  }
+
+  function updateManualJson(force, scrollToOutput) {
+    var errors = validateManualFields(!!force);
+    var output = document.getElementById('json-output');
+    var area = document.getElementById('output-area');
+    if (errors.length) {
+      if (manualPreviewActive) {
+        output.value = '';
+        area.classList.remove('visible');
+        setManualStatus(errors[0] + (errors.length > 1 ? ' ほか' + (errors.length - 1) + '件の入力を確認してください。' : ''), 'error');
+      }
+      return false;
     }
-    if (response.status === 404) {
-      return 'GASがHTTP 404を返しました。WebアプリURLが正しい /exec URLか確認し、コード更新後は該当GASでWebアプリの「新しいバージョン」をデプロイしてください。';
+    var json = JSON.stringify({
+      gasUrl: document.getElementById('in-url').value.trim(),
+      key: document.getElementById('in-key').value.trim(),
+      label: document.getElementById('in-label').value.trim()
+    }, null, 2);
+    if (manualPreviewActive) {
+      output.value = json;
+      area.classList.add('visible');
+      setManualStatus('入力内容に合わせてJSONを更新しました。', 'ok');
+      if (scrollToOutput) area.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-    var status = response.status ? '（HTTP ' + response.status + '）' : '';
-    return 'GASがJSONではなくHTMLを返しました' + status + '。Webアプリを最新コードで再デプロイし、公開範囲を「全員」に設定しているか確認してください。';
+    return true;
   }
 
   function downloadJson(text) {
@@ -1075,7 +1228,10 @@ code {
     var link = document.createElement('a');
     link.href = objectUrl;
     link.download = 'remote-settings-key.json';
+    link.style.display = 'none';
+    document.body.appendChild(link);
     link.click();
+    link.remove();
     setTimeout(function () { URL.revokeObjectURL(objectUrl); }, 1000);
   }
 
@@ -1115,17 +1271,36 @@ code {
   }
 
   // タブ切り替え
-  document.querySelectorAll('.tab-btn').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var target = btn.getAttribute('data-tab');
-      document.querySelectorAll('.tab-btn').forEach(function (b) {
-        b.classList.toggle('active', b === btn);
-        b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
-      });
-      document.querySelectorAll('.tab-pane').forEach(function (p) {
-        p.classList.toggle('active', p.id === 'tab-' + target);
-      });
+  function activateTab(btn, moveFocus) {
+    var target = btn.getAttribute('data-tab');
+    document.querySelectorAll('.tab-btn').forEach(function (b) {
+      var active = b === btn;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+      b.tabIndex = active ? 0 : -1;
     });
+    document.querySelectorAll('.tab-pane').forEach(function (pane) {
+      var active = pane.id === 'tab-' + target;
+      pane.classList.toggle('active', active);
+      pane.hidden = !active;
+    });
+    if (moveFocus) btn.focus();
+  }
+  document.querySelectorAll('.tab-btn').forEach(function (btn, index, buttons) {
+    btn.addEventListener('click', function () { activateTab(btn, false); });
+    btn.addEventListener('keydown', function (event) {
+      var next = index;
+      if (event.key === 'ArrowRight') next = (index + 1) % buttons.length;
+      else if (event.key === 'ArrowLeft') next = (index + buttons.length - 1) % buttons.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = buttons.length - 1;
+      else return;
+      event.preventDefault();
+      activateTab(buttons[next], true);
+    });
+  });
+  document.querySelectorAll('.tab-pane').forEach(function (pane) {
+    pane.hidden = !pane.classList.contains('active');
   });
 
   // 管理者認証付きでGASにキーを登録し、受け取ったキーは一度だけJSONに出力する。
@@ -1133,6 +1308,12 @@ code {
     var url = document.getElementById('issue-url').value.trim();
     var token = document.getElementById('sync-token').value.trim();
     var label = document.getElementById('issue-label').value.trim();
+    var fieldErrors = validateIssueFields(true);
+    if (fieldErrors.length) {
+      setIssueStatus(fieldErrors[0], 'error');
+      addActivity('VALIDATION', 'error', '入力内容を確認してください', '入力確認');
+      return;
+    }
     if (!GAS_RE.test(url)) {
       setIssueStatus('WebアプリのURLの形式が正しくありません。', 'error');
       addActivity('VALIDATION', 'error', 'WebアプリURLの形式を確認してください', '入力確認');
@@ -1159,54 +1340,27 @@ code {
     var issueSucceeded = false;
     var communicationFailureLogged = false;
 
-    var controller = new AbortController();
-    var timeout = setTimeout(function () { controller.abort(); }, 45000);
-    fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
+    requestJsonp(url, {
         action: 'issueRemoteOperatorKey',
         token: token,
         label: label
-      }),
-      redirect: 'follow',
-      cache: 'no-store',
-      credentials: 'omit',
-      referrerPolicy: 'no-referrer',
-      signal: controller.signal
-    }).then(function (response) {
-      return response.text().then(function (text) {
-        addActivity('ISSUE_KEY', response.ok !== false ? 'active' : 'error', 'GASからHTTP応答を受信しました', 'HTTP ' + response.status);
-        return { response: response, text: text };
-      });
-    }).then(function (resultData) {
-      var result;
-      try {
-        result = JSON.parse(resultData.text);
-      } catch (e) {
-        addActivity('ISSUE_KEY', 'error', '応答をJSONとして解析できませんでした', '解析失敗');
-        communicationFailureLogged = true;
-        throw new Error(unexpectedResponseMessage(resultData.response, resultData.text));
-      }
+      }).then(function (result) {
       if (!result || result.success !== true || !result.connection) {
         addActivity('ISSUE_KEY', 'error', 'GASがキー発行を拒否または失敗しました', '発行失敗');
         communicationFailureLogged = true;
-        if (result && result.message === '不明なアクション: issueRemoteOperatorKey') {
-          throw new Error('GASにキー発行APIがありません。gas/Code.gs の最新コードをWebアプリとして新しいバージョンに再デプロイしてください。');
-        }
         throw new Error(result && result.message ? result.message : 'キーを発行できませんでした。');
       }
 
       var issued = result.connection;
-      if (!KEY_RE.test(issued.key || '') || !issued.label) {
+      if (!KEY_RE.test(issued.key || '') || typeof issued.label !== 'string' || !issued.label.trim() || issued.label.trim().length > 40) {
         addActivity('ISSUE_KEY', 'error', 'GAS応答のキー形式を検証できませんでした', '検証失敗');
         communicationFailureLogged = true;
-        throw new Error('GASの応答に有効な操作キーが含まれていません。管理者に確認してください。');
+        throw new Error('GASの応答に有効な操作キーまたはラベルが含まれていません。管理者に確認してください。');
       }
       var json = JSON.stringify({
         gasUrl: url,
         key: issued.key,
-        label: issued.label
+        label: issued.label.trim()
       }, null, 2);
       issueOutput.value = json;
       issueOutputArea.classList.add('visible');
@@ -1216,19 +1370,13 @@ code {
       issueOutputArea.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }).catch(function (error) {
       if (!communicationFailureLogged) {
-        var failureMessage = error.name === 'AbortError' ? '通信がタイムアウトしました' :
-          error instanceof TypeError ? 'ネットワークまたはGASへの接続に失敗しました' : 'キー発行の通信・検証に失敗しました';
+        var failureMessage = error.message.indexOf('タイムアウト') >= 0
+          ? '通信がタイムアウトしました' : 'キー発行の通信・検証に失敗しました';
         addActivity('ISSUE_KEY', 'error', failureMessage, ((Date.now() - operationStartedAt) / 1000).toFixed(2) + 's');
         communicationFailureLogged = true;
       }
-      var message = error.name === 'AbortError'
-        ? '通信がタイムアウトしました。発行状況を確認し、必要なら同じ名前で再発行してください。'
-        : error instanceof TypeError
-          ? 'GASに接続できません。ネットワーク、WebアプリのURL、公開範囲を確認してください。'
-          : error.message;
-      setIssueStatus(message, 'error');
+      setIssueStatus(error.message, 'error');
     }).then(function () {
-      clearTimeout(timeout);
       document.getElementById('sync-token').value = '';
       issueButton.disabled = false;
       issueButton.innerHTML = issueButtonLabel;
@@ -1252,37 +1400,33 @@ code {
     });
   });
 
-  // JSON生成
+  // JSON生成。初回生成後は入力内容をリアルタイムにプレビューへ反映する。
   document.getElementById('gen-btn').addEventListener('click', function () {
-    var url = document.getElementById('in-url').value.trim();
-    var key = document.getElementById('in-key').value.trim();
-    var label = document.getElementById('in-label').value.trim();
-
-    var errors = [];
-    if (!url) errors.push('WebアプリのURLを入力してください。');
-    else if (!GAS_RE.test(url)) errors.push('URLの形式が正しくありません（https://script.google.com/macros/s/…/exec）');
-    if (!key) errors.push('操作キーを入力してください。');
-    else if (!KEY_RE.test(key)) errors.push('操作キーの形式が正しくありません（rsk_ で始まる68文字）');
-    if (!label) errors.push('名前を入力してください。');
-
-    if (errors.length) {
+    manualPreviewActive = true;
+    if (updateManualJson(true, true)) {
+      addActivity('BUILD_JSON', 'ok', '入力内容を検証しJSON形式に変換しました', 'ローカル処理');
+    } else {
       addActivity('VALIDATION', 'error', '接続設定JSONの入力内容を確認してください', '入力確認');
-      alert(errors.join('\n'));
-      return;
     }
+  });
 
-    var obj = { gasUrl: url, key: key, label: label };
-    var json = JSON.stringify(obj, null, 2);
-    document.getElementById('json-output').value = json;
-    document.getElementById('output-area').classList.add('visible');
-    document.getElementById('output-area').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  ['in-url', 'in-key', 'in-label'].forEach(function (id) {
+    var input = document.getElementById(id);
+    input.addEventListener('input', function () {
+      validateManualFields(false);
+      if (manualPreviewActive) updateManualJson(false, false);
+    });
+    input.addEventListener('change', function () {
+      validateManualFields(false);
+      if (manualPreviewActive) updateManualJson(false, false);
+    });
+  });
 
-    // ダウンロード
-    document.getElementById('dl-btn').onclick = function () {
-      downloadJson(json);
-      addActivity('DOWNLOAD', 'active', '接続設定JSONのダウンロードを開始しました', '保存先を選択');
-    };
-    addActivity('BUILD_JSON', 'ok', '入力内容をJSON形式に変換しました', 'ローカル処理');
+  document.getElementById('dl-btn').addEventListener('click', function () {
+    var json = document.getElementById('json-output').value;
+    if (!json) return;
+    downloadJson(json);
+    addActivity('DOWNLOAD', 'active', '接続設定JSONのダウンロードを開始しました', '保存先を選択');
   });
 
   // コピー
@@ -1298,10 +1442,20 @@ code {
   // URLフィールドの自動トリム
   document.getElementById('in-url').addEventListener('blur', function () {
     this.value = this.value.trim();
+    validateManualFields(false);
+    if (manualPreviewActive) updateManualJson(false, false);
+  });
+
+  ['issue-url', 'sync-token', 'issue-label'].forEach(function (id) {
+    var input = document.getElementById(id);
+    input.addEventListener('input', function () { validateIssueFields(false); });
+    input.addEventListener('change', function () { validateIssueFields(false); });
+    input.addEventListener('blur', function () { validateIssueFields(true); });
   });
 
   window.addEventListener('pagehide', function () {
     document.getElementById('sync-token').value = '';
+    document.getElementById('in-key').value = '';
     issueOutput.value = '';
     document.getElementById('json-output').value = '';
   });

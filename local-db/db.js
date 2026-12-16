@@ -27,8 +27,15 @@ function ensureColumn(table, column, definition) {
 }
 ensureColumn('sync_state', 'last_nonempty_count', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('sync_state', 'empty_sync_blocked', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('sync_state', 'pending_history_replace', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('active_loans', 'return_verify_required', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('history', 'return_verify_required', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('history', 'user_rating', 'INTEGER');
+for (const table of ['active_loans', 'history']) {
+  ensureColumn(table, 'grade', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(table, 'class_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(table, 'attendance_number', "TEXT NOT NULL DEFAULT ''");
+}
 const activeLoanColumns = new Set(db.pragma('table_info(active_loans)').map(row => row.name));
 if (!activeLoanColumns.has('unlock_authorized')) {
   ensureColumn('active_loans', 'unlock_authorized', 'INTEGER NOT NULL DEFAULT 0');
@@ -37,6 +44,7 @@ if (!activeLoanColumns.has('unlock_authorized')) {
            WHERE NOT EXISTS (SELECT 1 FROM history WHERE history.id = active_loans.id)`);
 }
 ensureColumn('active_loans', 'return_verified_at', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('active_loans', 'overdue_processed_at', "TEXT NOT NULL DEFAULT ''");
 
 // マイグレーション: active_loans.device_id にDBレベルのUNIQUE制約を追加する。
 // アプリケーション層のトランザクションでも二重貸出を防いでいるが、
@@ -45,13 +53,17 @@ ensureColumn('active_loans', 'return_verified_at', "TEXT NOT NULL DEFAULT ''");
 // 既にUNIQUEインデックスが存在する場合は冪等（何もしない）。
 // 既存データに重複がある場合はエラーにせず警告のみ（運用を止めないため）。
 (function _ensureActiveLoansDeviceUnique() {
-  try {
+  const hasUniqueDeviceIndex = () => {
     const idxList = db.pragma('index_list(active_loans)');
-    const alreadyUnique = idxList.some(idx => idx.unique === 1 && (() => {
+    return idxList.some(idx => idx.unique === 1 && (() => {
       const info = db.pragma(`index_info(${idx.name})`);
       return info.length === 1 && info[0].name === 'device_id';
     })());
-    if (alreadyUnique) return;
+  };
+  if (hasUniqueDeviceIndex()) return;
+
+  db.transaction(() => {
+    if (hasUniqueDeviceIndex()) return;
     // 重複チェック（安全確認）
     const dup = db.prepare(
       'SELECT device_id, COUNT(*) c FROM active_loans GROUP BY device_id HAVING c > 1'
@@ -63,9 +75,7 @@ ensureColumn('active_loans', 'return_verified_at', "TEXT NOT NULL DEFAULT ''");
     // 既存の非UNIQUEインデックスを削除してUNIQUEインデックスに置き換える
     db.exec('DROP INDEX IF EXISTS idx_active_device');
     db.exec('CREATE UNIQUE INDEX idx_active_device ON active_loans(device_id)');
-  } catch (e) {
-    console.error('[db.js] active_loans の UNIQUE インデックス作成に失敗しました（無視して続行）:', e.message);
-  }
+  }).immediate();
 })();
 
 // バックアップ機構(server.js側)がDBファイルの実体パスを参照できるように

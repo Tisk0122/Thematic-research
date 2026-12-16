@@ -5,9 +5,13 @@
  * - 起動時に全画面化を試みる
  * - 全画面でない状態でのタップ/クリックをきっかけに全画面化する
  *   （ブラウザのユーザー操作要件を満たすため）
- * - 生徒画面（index.html）・管理者画面（admin.html）ともにこの端末専用の
- *   単一キオスク運用のため、原則として常時・例外なく全画面を維持する。
- *   （管理者画面から生徒画面に戻ったとき、またはその逆でも同様に維持する）
+ * - 生徒画面（index.html）・管理者画面（admin.html）・貸出状況ボード
+ *   （board.html）ともにこの端末専用の単一キオスク運用のため、常時・例外なく
+ *   全画面を維持する。管理者画面からボードへ戻る場合も同様。
+ * - ブラウザのウィンドウ自体がすでに画面全体を占めている場合（--kiosk や
+ *   ウィンドウマネージャによる全画面）は Fullscreen API を使わない。
+ *   API で重ねて全画面化すると、ページ遷移のたびに API 側の全画面だけが
+ *   解除されて一瞬だけ通常表示に戻るため、ウィンドウ全画面に任せる。
  * - 唯一の例外は、OS標準の画面キーボードでの自由入力に依存する項目
  *   （text/email/number等のinput、textarea、contenteditable要素）。
  *   フォーカス中に全画面状態の変化（リサイズ扱い）が起きると画面キーボードが
@@ -69,18 +73,15 @@
       if (el.requestFullscreen) {
         const pr = el.requestFullscreen();
         if (pr && typeof pr.catch === 'function') {
-          pr.then(() => { _adminWasFullscreen = true; }).catch(() => {});
+          pr.catch(() => {});
         }
         return pr;
       } else if (el.webkitRequestFullscreen) {
         el.webkitRequestFullscreen();
-        _adminWasFullscreen = true;
       } else if (el.mozRequestFullScreen) {
         el.mozRequestFullScreen();
-        _adminWasFullscreen = true;
       } else if (el.msRequestFullscreen) {
         el.msRequestFullscreen();
-        _adminWasFullscreen = true;
       }
     } catch (_) {
       // 全画面化に失敗しても致命的ではないため握りつぶす
@@ -91,48 +92,80 @@
   // OS標準の画面キーボードに依存する入力欄なら、キーボード表示を妨げないよう
   // 全画面化を一時的にスキップする。
   //
-  // 管理者画面（data-page="admin"）では、一度全画面を解除したら以後は
-  // 自動で再全画面化しない（先生が手動で全画面のまま作業する、あるいは
-  // Esc等で解除した状態を維持できるようにする）。初期表示時は従来通り
-  // 全画面化してから、解除は操作に委ねる。
   const pageAttr = document.body && document.body.getAttribute('data-page');
-  const IS_ADMIN = pageAttr === 'admin';
-  let _adminUserLeftFullscreen = false;
-  let _adminWasFullscreen = false;
+  const IS_KIOSK = pageAttr === 'kiosk';
+
+  // ウィンドウ自体がすでにディスプレイ全体を占めているか。
+  // キオスク運用（--kiosk・WMの全画面）では true になり、Fullscreen API を
+  // 重ねる必要がない。ここで API を使わないことが、管理画面⇔ボード間の
+  // 遷移で「一瞬だけ全画面が解除される」現象の根本対策になる。
+  function isWindowFullscreen() {
+    if (!window.screen) return false;
+    // タスクバー等を除いた利用可能領域と比較する。ウィンドウマネージャの
+    // 全画面はこの領域（または画面全体）を占めるため、どちらか一方を
+    // 満たしていればウィンドウ全画面とみなす。
+    const sw = Number(window.screen.availWidth || window.screen.width) || 0;
+    const sh = Number(window.screen.availHeight || window.screen.height) || 0;
+    if (sw <= 0 || sh <= 0) return false;
+    return window.innerWidth >= sw - 2 && window.innerHeight >= sh - 2;
+  }
 
   function tryEnterFullscreen(evt) {
+    // 生徒画面はChromium --kiosk / ウィンドウマネージャの全画面で表示する。
+    // Fullscreen APIを重ねると、タッチ操作時にブラウザ独自の「全画面を終了」
+    // オーバーレイが現れるため、生徒画面ではAPIによる全画面化を使わない。
+    if (IS_KIOSK) return;
     if (isFullscreen()) return;
-    // 管理者画面で、一度全画面を解除された場合は、以後自動で再入しない。
-    if (IS_ADMIN && _adminUserLeftFullscreen) return;
+    // ウィンドウがすでに全画面なら、ページ遷移で解除される API 全画面は使わない。
+    if (isWindowFullscreen()) return;
+    // 「全画面終了」ボタンでキオスクブラウザを閉じる処理中だけは再入しない。
+    if (window.__kioskAllowFullscreenExit === true) return;
     if (evt && needsNativeKeyboard(evt.target)) return;
     if (needsNativeKeyboard(document.activeElement)) return;
     requestFullscreen();
+  }
+
+  let fullscreenRecoveryTimer = null;
+  let fullscreenRecoveryAttempts = 0;
+  function scheduleFullscreenRecovery() {
+    if (fullscreenRecoveryTimer !== null || fullscreenRecoveryAttempts >= 8) return;
+    fullscreenRecoveryTimer = setTimeout(() => {
+      fullscreenRecoveryTimer = null;
+      fullscreenRecoveryAttempts++;
+      tryEnterFullscreen();
+      if (isFullscreen()) {
+        fullscreenRecoveryAttempts = 0;
+      } else {
+        scheduleFullscreenRecovery();
+      }
+    }, 250);
   }
 
   // 起動直後・ページ遷移直後に試みる（DOMContentLoadedの方がloadより早く、
   // 直前の操作（例: 管理者画面への遷移リンクのクリック）の余韻が残っている
   // 状態に近いタイミングで試せるため、両方で試行する）。
   document.addEventListener('DOMContentLoaded', () => tryEnterFullscreen());
-  window.addEventListener('load', () => tryEnterFullscreen());
+  window.addEventListener('load', () => {
+    tryEnterFullscreen();
+    // ボード画面は起動後にウィンドウマネージャが全画面化する。その完了後に
+    // 判定し直すことで、ウィンドウ全画面の上に API 全画面を重ねない。
+    setTimeout(() => tryEnterFullscreen(), 600);
+    setTimeout(() => tryEnterFullscreen(), 2000);
+  });
   // bfcache（戻る/進むキャッシュ）からの復元時にも試みる
   window.addEventListener('pageshow', () => tryEnterFullscreen());
 
-  // 全画面が解除されたことを検知
-  //  - キオスク画面（生徒用）: 解除されたら即座に再全画面化する
-  //  - 管理者画面: 一度でも全画面を解除されたら、以後は自動再入
-  //    せず、解除された状態を維持する（Escやボタンで手動解除できるようにする）
+  // 全画面が解除されたことを検知したら、常に再全画面化する。
+  // 明示的な「全画面終了」処理中（__kioskAllowFullscreenExit）だけは除外する。
   ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange']
     .forEach(evt => document.addEventListener(evt, () => {
       if (isFullscreen()) {
-        if (IS_ADMIN) _adminWasFullscreen = true;
+        fullscreenRecoveryAttempts = 0;
         return;
       }
-      // 全画面が解除された
-      if (IS_ADMIN) {
-        _adminUserLeftFullscreen = true;
-        return; // 再入しない
-      }
-      tryEnterFullscreen();
+      if (IS_KIOSK) return;
+      if (window.__kioskAllowFullscreenExit === true) return;
+      scheduleFullscreenRecovery();
     }));
 
   // ユーザーの操作（タップ／クリック）をきっかけに全画面化する
@@ -162,16 +195,20 @@
   // など、ページ側で preventDefault が効くものだけを対象にする。
   document.addEventListener('keydown', (e) => {
     const key = e.key;
-    if (key === 'F11' || key === 'F12') {
+    const keyUpper = key ? key.toUpperCase() : '';
+    if (key === 'Escape' || key === 'F11' || key === 'F12') {
       e.preventDefault();
+      e.stopPropagation();
       return;
     }
-    if (e.ctrlKey && e.shiftKey && ['I', 'J', 'C'].includes(key.toUpperCase())) {
+    if (e.ctrlKey && e.shiftKey && ['I', 'J', 'C'].includes(keyUpper)) {
       e.preventDefault(); // DevTools系ショートカット
+      e.stopPropagation();
       return;
     }
     if ((e.ctrlKey || e.metaKey) && ['u', 'p'].includes(key.toLowerCase())) {
       e.preventDefault(); // view-source / print
+      e.stopPropagation();
     }
   }, true);
 })();

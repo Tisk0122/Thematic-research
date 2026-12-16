@@ -28,10 +28,7 @@ const LogoutCheck = (() => {
   let _starting = false;
   let _generation = 0;
 
-  // モデル読み込み中の状態を外部（app.js）から監視できるようにする。
-  // これにより「カメラ準備中」ではなく「画面認識モデル読み込み中」という
-  // 具体的なローディング表示を出すことができる。
-  // 読み込みが失敗した場合は 'error' を返し、手動確認へ切り替えられるようにする。
+  // モデル状態は診断・事前読み込み用。映像プレビューの開始はモデル読込に依存させない。
   function getLoadState() {
     if (_model) return 'ready';
     if (_loadError) return 'error';
@@ -99,8 +96,45 @@ const LogoutCheck = (() => {
     return true;
   }
 
+  function _waitForVideoFrame(video, timeoutMs = 10000) {
+    if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve, reject) => {
+      let timeout;
+      const cleanup = () => {
+        clearTimeout(timeout);
+        video.removeEventListener('loadeddata', checkReady);
+        video.removeEventListener('playing', checkReady);
+        video.removeEventListener('error', onError);
+      };
+      const checkReady = () => {
+        if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+          cleanup();
+          resolve();
+        }
+      };
+      const onError = () => {
+        cleanup();
+        reject(new Error('カメラ映像をvideo要素で読み込めませんでした'));
+      };
+
+      video.addEventListener('loadeddata', checkReady);
+      video.addEventListener('playing', checkReady);
+      video.addEventListener('error', onError);
+      timeout = setTimeout(() => {
+        cleanup();
+        const error = new Error('カメラから映像フレームが届きません。カメラの使用中アプリや接続を確認してください');
+        error.name = 'VideoPreviewTimeoutError';
+        reject(error);
+      }, timeoutMs);
+      checkReady();
+    });
+  }
+
   async function start(opts = {}) {
-    const { onStatus, onOk, onError } = opts;
+    const { onStatus, onOk, onError, onPreviewReady } = opts;
     if (_running) stop(); // 二重起動防止
     // await の隙間でも二重起動させない。既に開始処理が走っている間は
     // 新しい開始要求をここで弾く。
@@ -110,96 +144,128 @@ const LogoutCheck = (() => {
 
     // すべての return 経路で _starting を解除するため try/finally で囲む。
     try {
-      try {
-        await _ensureLoaded();
-      } catch (e) {
-        _warn('開始失敗:', e.message);
+      const modelPromise = _ensureLoaded().then(
+        () => null,
+        error => error
+      );
+
+      // モデル読み込みとカメラ映像の準備を並行し、モデル待ちの間も
+      // ライブ映像をプレビューへ表示する。自動認識は両方の準備完了後に始める。
+      let stream = null;
+      if (typeof CameraModule !== 'undefined' && typeof CameraModule.getStream === 'function') {
+        stream = CameraModule.getStream();
+      }
+      if ((!stream || !stream.active) && typeof CameraModule !== 'undefined' && typeof CameraModule.init === 'function') {
+        try {
+          const ok = await CameraModule.init();
+          if (myGeneration !== _generation) return;
+          if (ok) stream = CameraModule.getStream();
+          else if (typeof CameraModule.getInitError === 'function') {
+            throw CameraModule.getInitError() || new Error('カメラを初期化できませんでした');
+          }
+        } catch (e) {
+          _warn('カメラの初期化に失敗:', e.message);
+          if (myGeneration === _generation && onError) onError(e);
+          return;
+        }
+      }
+      if (myGeneration !== _generation) return;
+      if (!stream || !stream.active) {
+        const e = typeof CameraModule !== 'undefined' && typeof CameraModule.getInitError === 'function'
+          ? CameraModule.getInitError()
+          : null;
+        const cameraError = e || new Error('カメラストリームが取得できません');
+        _warn(cameraError.message);
+        if (onError) onError(cameraError);
+        return;
+      }
+
+      _ensureVideoAndCanvas();
+      if (!_video) {
+        const e = new Error('カメラプレビュー用の video 要素 (#logout-cam-video) が見つかりません');
+        _warn(e.message);
         if (onError) onError(e);
         return;
       }
-
-      // await の後、stop() が初期化中に呼ばれた、または他の start() に
-      // 世代を奪われている場合は諦める。ここで諦めないと、後で下の
-      // setInterval が孤立したタイマーとして残り続ける。
-      if (myGeneration !== _generation) return;
-
-    let stream = null;
-    if (typeof CameraModule !== 'undefined' && typeof CameraModule.getStream === 'function') {
-      stream = CameraModule.getStream();
-    }
-    if ((!stream || !stream.active) && typeof CameraModule !== 'undefined' && typeof CameraModule.init === 'function') {
       try {
-        const ok = await CameraModule.init();
+        _video.muted = true;
+        _video.playsInline = true;
+        _video.autoplay = true;
+        _video.srcObject = stream;
+        _video.style.display = '';
+        await _video.play();
         if (myGeneration !== _generation) return;
-        if (ok) stream = CameraModule.getStream();
+        await _waitForVideoFrame(_video);
+        if (myGeneration !== _generation) return;
       } catch (e) {
-        _warn('カメラの初期化に失敗:', e.message);
-      }
-    }
-    if (myGeneration !== _generation) return;
-    if (!stream || !stream.active) {
-      const e = new Error('カメラストリームが取得できません（カメラが接続されていない、または権限がない可能性があります）');
-      _warn(e.message);
-      if (onError) onError(e);
-      return;
-    }
-
-    _ensureVideoAndCanvas();
-    if (!_video) {
-      const e = new Error('カメラプレビュー用の video 要素 (#logout-cam-video) が見つかりません');
-      _warn(e.message);
-      if (onError) onError(e);
-      return;
-    }
-    if (_video.srcObject !== stream) {
-      _video.srcObject = stream;
-      try { await _video.play(); } catch (_) { /* muted指定のため通常は自動再生ブロックされない */ }
-      if (myGeneration !== _generation) return;
-    }
-
-    _applyRealAspectRatio();
-    if (!_video.videoWidth) {
-      _video.addEventListener('loadedmetadata', _applyRealAspectRatio, { once: true });
-    }
-
-    _okStreak = 0;
-    _running = true;
-
-    _timer = setInterval(async () => {
-      if (!_running || _predicting) return;
-      if (!_captureFrame()) return;
-
-      _predicting = true;
-      let predictions;
-      try {
-        predictions = await _model.predict(_canvas);
-      } catch (e) {
-        _warn('推論エラー:', e.message);
-        _predicting = false;
+        _warn('カメラプレビューを開始できません:', e.message);
+        stop();
+        const error = new Error(e.message || 'カメラプレビューを開始できませんでした');
+        error.name = e.name || 'PreviewError';
+        error.stage = 'preview';
+        if (onError) onError(error);
         return;
       }
-      _predicting = false;
 
-      if (!_running) return;
-
-      let bestLabel = null, bestConf = -1, logoutConf = 0;
-      predictions.forEach(p => {
-        if (p.className === LABEL_LOGOUT) logoutConf = p.probability;
-        if (p.probability > bestConf) { bestLabel = p.className; bestConf = p.probability; }
-      });
-
-      const isOk = logoutConf >= OK_THRESHOLD;
-      _okStreak = isOk ? _okStreak + 1 : 0;
-
-      _log(`判定: ${bestLabel} (${(bestConf * 100).toFixed(0)}%) / logout=${(logoutConf * 100).toFixed(0)}% streak=${_okStreak}`);
-
-      if (onStatus) onStatus({ label: bestLabel, confidence: bestConf, logoutConfidence: logoutConf, isOk });
-
-      if (_okStreak >= OK_CONSECUTIVE_NEEDED) {
-        stop();
-        if (onOk) onOk();
+      const modelError = await modelPromise;
+      if (myGeneration !== _generation) return;
+      if (modelError) {
+        _warn('画面認識モデルを読み込めません:', modelError.message);
+        const error = new Error(modelError.message || '画面認識モデルを読み込めませんでした');
+        error.name = modelError.name || 'ModelLoadError';
+        error.stage = 'model';
+        if (onError) onError(error);
+        return;
       }
-    }, CHECK_INTERVAL_MS);
+
+      // await の後、stop() が初期化中に呼ばれた場合は諦める。
+      if (myGeneration !== _generation) return;
+
+      _okStreak = 0;
+      _running = true;
+
+      const reportPredictions = predictions => {
+        if (!_running || myGeneration !== _generation) return;
+        let bestLabel = null, bestConf = -1, logoutConf = 0;
+        predictions.forEach(p => {
+          if (p.className === LABEL_LOGOUT) logoutConf = p.probability;
+          if (p.probability > bestConf) { bestLabel = p.className; bestConf = p.probability; }
+        });
+
+        const isOk = logoutConf >= OK_THRESHOLD;
+        _okStreak = isOk ? _okStreak + 1 : 0;
+
+        _log(`判定: ${bestLabel} (${(bestConf * 100).toFixed(0)}%) / logout=${(logoutConf * 100).toFixed(0)}% streak=${_okStreak}`);
+
+        if (onStatus) onStatus({ label: bestLabel, confidence: bestConf, logoutConfidence: logoutConf, isOk });
+
+        if (_okStreak >= OK_CONSECUTIVE_NEEDED) {
+          stop();
+          if (onOk) onOk();
+        }
+      };
+
+      const predictFrame = async () => {
+        if (!_running || _predicting || !_captureFrame()) return;
+        _predicting = true;
+        let predictions;
+        try {
+          predictions = await _model.predict(_canvas);
+        } catch (e) {
+          _warn('推論エラー:', e.message);
+          return;
+        } finally {
+          _predicting = false;
+        }
+        reportPredictions(predictions);
+      };
+
+      _applyRealAspectRatio();
+      await predictFrame();
+      if (myGeneration !== _generation || !_running) return;
+      if (onPreviewReady) onPreviewReady();
+
+      _timer = setInterval(() => { predictFrame(); }, CHECK_INTERVAL_MS);
     } finally {
       // 正常終了・早期 return（失敗/世代失効）いずれの経路でも、
       // await の隙間を塞いでいたガードは必ず解除する。

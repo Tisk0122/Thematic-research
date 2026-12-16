@@ -10,6 +10,7 @@ const read = (relativePath) => fs.readFileSync(path.join(root, relativePath), 'u
 const installer = read('scripts/install.sh');
 const desktopSetup = read('scripts/apply-desktop-lockdown.sh');
 const kioskStartup = read('scripts/kiosk-autostart.sh');
+const manualStartup = read('scripts/start.sh');
 
 test('desktop setup leaves panels and recovery shortcuts intact', () => {
   assert.match(desktopSetup, /\*Cinnamon\*|\*cinnamon\*/);
@@ -29,4 +30,18 @@ test('installer provides Xfce exit shortcut and never installs VT lockdown', () 
 test('kiosk startup does not repeatedly close desktop applications', () => {
   assert.match(kioskStartup, /復旧手段として常に利用できる状態/);
   assert.doesNotMatch(kioskStartup, /pkill -x nemo/);
+});
+
+test('手動起動と自動起動でDPMS用の表示セッション環境を登録する', () => {
+  for (const script of [kioskStartup, manualStartup]) {
+    assert.match(script, /systemctl --user import-environment "\$\{DISPLAY_ENV_VARS\[@\]\}"/);
+    assert.match(script, /DISPLAY XAUTHORITY XDG_SESSION_TYPE/);
+  }
+});
+
+test('app guard excludes terminal and recovery shells from forced closure', () => {
+  const appGuard = read('scripts/app-guard.sh');
+  assert.match(appGuard, /TERMINAL_RE/);
+  assert.match(appGuard, /xfce4-terminal|gnome-terminal|xterm/);
+  assert.doesNotMatch(appGuard, /KILL_NAMES='.*xterm.*gnome-terminal.*xfce4-terminal/s);
 });

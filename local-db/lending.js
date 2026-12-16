@@ -11,10 +11,12 @@ const crypto = require('crypto');
 const db = require('./db');
 const { normalizeEmail, normalizeName, normalizeDob } = require('./normalize');
 const emailQueue = require('./email_queue');
+const { summarizeLendingActivity } = require('../lib/lending-analytics');
 
 const ALL_DEVICES = require('../js/devices');
 
 const DEFAULT_SETTINGS = {
+  classOptions: ['A', 'B', 'C', 'D', 'E', 'F'],
   emailPatterns: [
     { label: '1年生', template: '2026_6043_{{input}}@g.miyazaki-c.ed.jp', length: 4, inputType: 'digits' },
     { label: '2年生', template: '6043_2025_{{input}}@g.miyazaki-c.ed.jp', length: 4, inputType: 'digits' },
@@ -22,18 +24,30 @@ const DEFAULT_SETTINGS = {
   ],
   checkoutFields: 'all',
   returnVerify: true,
+  returnVerifyMethod: 'dob',
   idleTimeoutEnabled: true,
-  blThreshold: 3,
+  idleTimeoutMinutes: 2,
+  ecoModeEnabled: true,
+  ecoModeIdleMinutes: 2,
+  ecoModeScreenOffEnabled: true,
+  ecoModeNightStart: '20:00',
+  ecoModeNightEnd: '05:00',
+  ecoModeScreenOffMinutes: 5,
+  blThreshold: 1,
   blDuration: 1,
   blReoffense: 'double',
   maintenanceMode: false,
+  testMode: false,
   lendingSuspended: false,
   lendingSuspendedUntil: '',
+  overdueGlobalSuspensionEnabled: true,
+  overdueGlobalSuspensionDays: 7,
+  overdueLendingSuspendedUntil: '',
   enableDebugLogs: false,
-  returnDeadlineHour: 16,
+  returnDeadlineHour: 17,
   returnDeadlineMinute: 0,
   gracePeriodMinutes: 0,
-  recordingRetentionDays: 30,
+  recordingRetentionDays: 21,
   // 録画の自動削除（日数超過分）を実行するかどうか。既定は有効(true)。
   // 管理画面の「運用設定」のトグルと連動し、無効時はサーバーの自動削除も停止する。
   recordingRetentionEnabled: true,
@@ -56,11 +70,8 @@ const DEFAULT_SETTINGS = {
   // Arduinoスケッチの既定値と合わせ、全扉1000msを既定とする。
   // 有効範囲は100〜15000ms（updateSettingsでクランプ）。
   doorUnlockDurations: [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000],
-  // 即時アラート・先生向け定期レポートは既定で無効。管理者が設定画面で
-  // 明示的にONにするまでメールは一切送信されない。ONにした場合、宛先
-  // (notifyEmailAddress)を未設定のままにしておくと、このGASプロジェクトの
-  // オーナー(デプロイした先生のGoogleアカウント)へ自動的に届く
-  // (Code.gs側の _resolveNotifyRecipients/_resolveTeacherReportRecipients を参照)。
+  // 即時アラートは既定で無効、先生向け定期レポートは既定で有効。
+  // 宛先を明示し、通知機能を有効にした場合のみGAS経由で送信される。
   // 実際のメール送信・スケジュール判定はすべてGAS側で行われるため、
   // ここで有効にした設定が反映されるにはスプレッドシート同期(SYNC_TOKEN)
   // が有効である必要がある。
@@ -71,23 +82,24 @@ const DEFAULT_SETTINGS = {
   notifyOnBlacklist: true,
   teacherReportEnabled: false,
   teacherReportAddress: '',
-  teacherReportTimes: ['08:30', '16:30'],
+  teacherReportTimes: ['07:30', '17:00'],
   // 借りた本人・返した本人へ確認メールを送るかどうか(先生宛の即時アラートとは別系統)。
   // 送信先はその生徒自身が貸出時に入力/選択したメールアドレス。
   // メールアドレスが未入力の貸出（名前のみ）の場合は、送る宛先が無いため単にスキップされる。
-  // こちらも既定は無効。
-  notifyUserOnCheckout: false,
+  // 貸出完了メールは既定で有効、返却完了メールは既定で無効。
+  notifyUserOnCheckout: true,
   notifyUserOnReturn: false,
-  // --- サブモニター表示（拡張ディスプレイ管理者ボード） ---
-  // HDMI等で2台目のディスプレイが接続された際に自動表示される、
-  // 管理者向けの「今の貸出状況」スライドショー画面(board.html)の設定。
-  // 生徒側の操作には一切影響しない、閲覧専用の別画面。
-  boardEnabled: true,
   // 各スライドの表示時間(秒)。3〜60の範囲にクランプされる(updateSettings参照)。
   boardSlideIntervalSec: 8,
+  // 今日の貸出・返却履歴は、管理者が明示的に有効化した場合だけボードに表示する。
+  boardShowTodayActivity: false,
+  // 生徒の識別情報は、管理者が明示的に有効化した場合だけボードに表示する。
+  boardShowStudentDetails: false,
+  // ボード上の貸出・返却時刻を表示する。
+  boardShowEventTimes: true,
   // 貸出制限中(ブラックリスト)の利用者をボードに表示するかどうか。
   // 生徒の氏名が人目につく場所のディスプレイに表示されることになるため、
-  // プライバシーに配慮して既定はオフ(件数のみ表示)。
+  // プライバシーに配慮して既定はオフ。
   boardShowBlacklist: false
 };
 
@@ -148,7 +160,23 @@ function getSettings() {
   if (!row) return { success: true, settings: DEFAULT_SETTINGS, updatedAt: null, updatedBy: '' };
   try {
     const stored = JSON.parse(row.data_json);
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+      throw new Error('保存済み設定の形式が不正です(JSONオブジェクトではありません)');
+    }
     const merged = Object.assign({}, DEFAULT_SETTINGS, stored);
+    if (stored && typeof stored === 'object' &&
+      !Object.prototype.hasOwnProperty.call(stored, 'ecoModeScreenOffEnabled') &&
+      stored.ecoModeEnabled === false) {
+      merged.ecoModeScreenOffEnabled = false;
+    }
+    // 夜間消灯の開始時刻の初期値を19:00→20:00へ変更したことに伴う移行。
+    // 旧初期値(19:00)のまま保存されている設定を新しい初期値へ寄せる
+    // （20:00以降の値は変更しない）。
+    if (stored && stored.ecoModeNightStart === '19:00') {
+      merged.ecoModeNightStart = '20:00';
+    }
+    // 旧DBに残る、廃止済みの常時有効フィールドは公開しない。
+    delete merged.boardEnabled;
     if (merged.lendingSuspended && !_isLendingSuspensionActive(merged)) {
       merged.lendingSuspended = false;
     }
@@ -164,6 +192,14 @@ function getSettings() {
   }
 }
 
+function _getSettingsOrThrow() {
+  const result = getSettings();
+  if (!result.success || !result.settings) {
+    throw new Error(result.message || '保存済み設定の読み込みに失敗しました');
+  }
+  return result.settings;
+}
+
 function _localDateString(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
@@ -176,9 +212,41 @@ function _isValidDateOnly(value) {
 }
 
 function _isLendingSuspensionActive(settings, now = new Date()) {
-  if (!settings || !settings.lendingSuspended) return false;
-  const until = settings.lendingSuspendedUntil;
-  return !until || !_isValidDateOnly(until) || until >= _localDateString(now);
+  if (!settings) return false;
+  const manualActive = settings.lendingSuspended &&
+    (!settings.lendingSuspendedUntil || !_isValidDateOnly(settings.lendingSuspendedUntil) ||
+      settings.lendingSuspendedUntil >= _localDateString(now));
+  const overdueUntil = Date.parse(settings.overdueLendingSuspendedUntil || '');
+  return !!manualActive || (Number.isFinite(overdueUntil) && overdueUntil > now.getTime());
+}
+
+function _lendingSuspensionUntil(settings, now = new Date()) {
+  const manualUntil = settings.lendingSuspendedUntil || '';
+  const manualActive = settings.lendingSuspended &&
+    (!manualUntil || !_isValidDateOnly(manualUntil) || manualUntil >= _localDateString(now));
+  const overdueUntil = settings.overdueLendingSuspendedUntil || '';
+  const overdueEnd = Date.parse(overdueUntil);
+  if (!manualActive) return Number.isFinite(overdueEnd) && overdueEnd > now.getTime() ? overdueUntil : '';
+  if (!manualUntil || !_isValidDateOnly(manualUntil)) return '';
+  if (!Number.isFinite(overdueEnd) || overdueEnd <= now.getTime()) return manualUntil;
+
+  const [year, month, day] = manualUntil.split('-').map(Number);
+  const manualEnd = new Date(year, month - 1, day, 23, 59, 59, 999).getTime();
+  return overdueEnd > manualEnd ? overdueUntil : manualUntil;
+}
+
+function _formatLendingSuspensionUntil(until) {
+  if (_isValidDateOnly(until)) {
+    const [year, month, day] = until.split('-').map(Number);
+    return `${year}年${month}月${day}日まで`;
+  }
+  const date = new Date(until);
+  if (Number.isNaN(date.getTime())) return '';
+  if (date.getHours() === 0 && date.getMinutes() === 0
+    && date.getSeconds() === 0 && date.getMilliseconds() === 0) {
+    date.setDate(date.getDate() - 1);
+  }
+  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日まで`;
 }
 
 // GASにあった Apps Script のトリガー再設定(_syncOverdueEmailTrigger等)は
@@ -190,27 +258,81 @@ function _clampSettingInt(value, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 
+function _addCalendarMonths(date, months) {
+  const result = new Date(date.getTime());
+  const originalDay = result.getDate();
+  result.setDate(1);
+  result.setMonth(result.getMonth() + months);
+  const lastDay = new Date(result.getFullYear(), result.getMonth() + 1, 0).getDate();
+  result.setDate(Math.min(originalDay, lastDay));
+  return result;
+}
+
+function _automaticRestrictionExpiry(now, months) {
+  const startsAt = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  return _addCalendarMonths(startsAt, months);
+}
+
+function _enforceExclusiveOperatingModes(merged, incoming) {
+  if (!merged.maintenanceMode || !merged.lendingSuspended) return null;
+  if (incoming.maintenanceMode === true && incoming.lendingSuspended === true) {
+    return 'システムメンテナンスと貸出休止は同時に有効にできません';
+  }
+  if (incoming.maintenanceMode === true) merged.lendingSuspended = false;
+  else if (incoming.lendingSuspended === true) merged.maintenanceMode = false;
+  else merged.lendingSuspended = false;
+  return null;
+}
+
+function _invalidSettings(message) {
+  return { success: false, code: 'INVALID_SETTINGS', message };
+}
+
 function updateSettings({ passcode, data, updatedBy } = {}) {
   const check = verifyPasscodeWithLockout(passcode);
   if (!check.ok) return { success: false, message: check.message };
-  if (!data) return { success: false, message: '設定データがありません' };
+  if (!data) return _invalidSettings('設定データがありません');
 
   let incoming;
   try {
     incoming = typeof data === 'string' ? JSON.parse(data) : data;
   } catch (e) {
-    return { success: false, message: '設定データの形式が不正です: ' + e.message };
+    return _invalidSettings('設定データの形式が不正です: ' + e.message);
   }
   if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
-    return { success: false, message: '設定データはオブジェクトで指定してください' };
+    return _invalidSettings('設定データはオブジェクトで指定してください');
   }
   if (incoming.lendingSuspendedUntil !== undefined &&
     incoming.lendingSuspendedUntil !== '' && !_isValidDateOnly(incoming.lendingSuspendedUntil)) {
-    return { success: false, message: '貸出休止期限は有効な日付で指定してください' };
+    return _invalidSettings('貸出休止期限は有効な日付で指定してください');
+  }
+  // 延滞による全体停止の期限。管理画面から「今すぐ解除」や期限変更ができるよう、
+  // 空文字（解除）または有効な日時だけを受け付ける。
+  if (incoming.overdueLendingSuspendedUntil !== undefined && incoming.overdueLendingSuspendedUntil !== '') {
+    if (typeof incoming.overdueLendingSuspendedUntil !== 'string') {
+      return _invalidSettings('全体貸出停止の終了日時が不正です');
+    }
+    const overdueUntil = Date.parse(incoming.overdueLendingSuspendedUntil);
+    if (!Number.isFinite(overdueUntil)) {
+      return _invalidSettings('全体貸出停止の終了日時が不正です');
+    }
+    incoming.overdueLendingSuspendedUntil = new Date(overdueUntil).toISOString();
+  }
+  if (incoming.returnVerifyMethod !== undefined &&
+    !['dob', 'student_email'].includes(incoming.returnVerifyMethod)) {
+    return _invalidSettings('返却時の本人確認方式が不正です');
   }
   if (incoming.emailPatterns !== undefined) {
     if (!Array.isArray(incoming.emailPatterns)) {
-      return { success: false, message: 'メールアドレス形式は配列で指定してください' };
+      return _invalidSettings('メールアドレス形式は配列で指定してください');
+    }
+    if (incoming.classOptions !== undefined) {
+      if (!Array.isArray(incoming.classOptions) || incoming.classOptions.length < 1 || incoming.classOptions.length > 20
+        || incoming.classOptions.some(value => typeof value !== 'string' || !value.trim() || value.trim().length > 12)
+        || new Set(incoming.classOptions.map(value => value.trim().toLocaleLowerCase())).size !== incoming.classOptions.length) {
+        return _invalidSettings('学級の候補は重複のない1〜20件の文字列で指定してください');
+      }
+      incoming.classOptions = incoming.classOptions.map(value => value.trim());
     }
     const invalidPattern = incoming.emailPatterns.some(pattern =>
       !pattern || typeof pattern !== 'object' || Array.isArray(pattern)
@@ -221,25 +343,36 @@ function updateSettings({ passcode, data, updatedBy } = {}) {
       || !['digits', 'text'].includes(pattern.inputType)
     );
     if (invalidPattern) {
-      return { success: false, message: 'メールアドレス形式の項目が不正です' };
+      return _invalidSettings('メールアドレス形式の項目が不正です');
     }
   }
-  for (const key of ['returnVerify', 'idleTimeoutEnabled', 'maintenanceMode', 'lendingSuspended',
+  for (const key of ['returnVerify', 'idleTimeoutEnabled', 'ecoModeEnabled', 'ecoModeScreenOffEnabled',
+    'maintenanceMode', 'lendingSuspended',
+    'testMode',
     'recordingRetentionEnabled', 'logoutCameraCheckEnabled', 'notifyEmailEnabled',
-    'teacherReportEnabled', 'notifyUserOnCheckout', 'notifyUserOnReturn', 'boardEnabled',
-    'boardShowBlacklist']) {
+    'overdueGlobalSuspensionEnabled',
+    'teacherReportEnabled', 'notifyUserOnCheckout', 'notifyUserOnReturn',
+    'boardShowBlacklist', 'boardShowTodayActivity', 'boardShowStudentDetails', 'boardShowEventTimes']) {
     if (incoming[key] !== undefined && typeof incoming[key] !== 'boolean') {
-      return { success: false, message: `設定項目 ${key} は true または false で指定してください` };
+      return _invalidSettings(`設定項目 ${key} は true または false で指定してください`);
     }
   }
 
-  const current = getSettings().settings || {};
+  const currentResult = getSettings();
+  if (!currentResult.success || !currentResult.settings) {
+    return { success: false, message: currentResult.message || '保存済み設定の読み込みに失敗しました' };
+  }
+  const current = currentResult.settings;
   const merged = Object.assign({}, DEFAULT_SETTINGS, current, incoming);
+  // 旧クライアントから送られた場合も、廃止済みフィールドを再保存しない。
+  delete merged.boardEnabled;
+  const operatingModeError = _enforceExclusiveOperatingModes(merged, incoming);
+  if (operatingModeError) return _invalidSettings(operatingModeError);
   const suspensionChanged = incoming.lendingSuspended !== undefined ||
     incoming.lendingSuspendedUntil !== undefined;
   if (merged.lendingSuspended && suspensionChanged && merged.lendingSuspendedUntil &&
     (!_isValidDateOnly(merged.lendingSuspendedUntil) || merged.lendingSuspendedUntil < _localDateString())) {
-    return { success: false, message: '貸出休止期限は今日以降の有効な日付、または空欄（無期限）で指定してください' };
+    return _invalidSettings('貸出休止期限は今日以降の有効な日付、または空欄（無期限）で指定してください');
   }
 
   // 数値項目は、キーボード直接入力等でHTML側のmin/maxを回避されても
@@ -249,11 +382,27 @@ function updateSettings({ passcode, data, updatedBy } = {}) {
   merged.blDuration = _clampSettingInt(merged.blDuration, 1, 12, DEFAULT_SETTINGS.blDuration);
   merged.returnDeadlineHour = _clampSettingInt(merged.returnDeadlineHour, 0, 23, DEFAULT_SETTINGS.returnDeadlineHour);
   merged.returnDeadlineMinute = _clampSettingInt(merged.returnDeadlineMinute, 0, 59, DEFAULT_SETTINGS.returnDeadlineMinute);
+  merged.idleTimeoutMinutes = _clampSettingInt(merged.idleTimeoutMinutes, 1, 60, DEFAULT_SETTINGS.idleTimeoutMinutes);
+  merged.ecoModeIdleMinutes = _clampSettingInt(merged.ecoModeIdleMinutes, 1, 30, DEFAULT_SETTINGS.ecoModeIdleMinutes);
+  merged.ecoModeScreenOffMinutes = _clampSettingInt(
+    merged.ecoModeScreenOffMinutes, 1, 60, DEFAULT_SETTINGS.ecoModeScreenOffMinutes
+  );
+  for (const key of ['ecoModeNightStart', 'ecoModeNightEnd']) {
+    if (incoming[key] !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(incoming[key])) {
+      return _invalidSettings(`設定項目 ${key} は有効な時刻（HH:MM）で指定してください`);
+    }
+  }
   merged.gracePeriodMinutes = _clampSettingInt(merged.gracePeriodMinutes, 0, 60, DEFAULT_SETTINGS.gracePeriodMinutes);
   merged.deviceRestMinutes = _clampSettingInt(merged.deviceRestMinutes, 0, 240, DEFAULT_SETTINGS.deviceRestMinutes);
   merged.boardSlideIntervalSec = _clampSettingInt(merged.boardSlideIntervalSec, 3, 60, DEFAULT_SETTINGS.boardSlideIntervalSec);
   // 録画の自動削除日数も同様に、管理画面の入力範囲(1〜365日)へクランプする。
   merged.recordingRetentionDays = _clampSettingInt(merged.recordingRetentionDays, 1, 365, DEFAULT_SETTINGS.recordingRetentionDays);
+  merged.overdueGlobalSuspensionDays = _clampSettingInt(
+    merged.overdueGlobalSuspensionDays, 1, 365, DEFAULT_SETTINGS.overdueGlobalSuspensionDays
+  );
+  if (!merged.overdueGlobalSuspensionEnabled) {
+    merged.overdueLendingSuspendedUntil = '';
+  }
 
   // 扉別解錠時間は必ず12要素の配列（各100〜15000ms）に正規化する。
   // 不足・不正な値は既定1000msで補完し、12を超える分は切り捨てる。
@@ -276,19 +425,38 @@ function updateSettings({ passcode, data, updatedBy } = {}) {
 }
 
 function _modeBlockMessage(kind) {
-  const settings = getSettings().settings || DEFAULT_SETTINGS;
+  const result = getSettings();
+  if (!result.success || !result.settings) {
+    return `保存済みの運用設定を読み込めないため、貸出・返却を停止しました: ${
+      result.message || '保存済み設定の読み込みに失敗しました'
+    }`;
+  }
+  const settings = result.settings;
+  // テストモードは「貸出休止中」「システムメンテナンス中」でも貸出・返却の動作確認を
+  // 行うための機能なので、運用状態による停止は行わない（保存された設定値自体は変更しない）。
+  if (settings.testMode === true) return null;
   if (settings.maintenanceMode) {
     return 'ただいまシステムメンテナンス中のため、貸出・返却はご利用いただけません。';
   }
   if (_isLendingSuspensionActive(settings)) {
     if (kind !== 'checkout') return null;
-    const until = settings.lendingSuspendedUntil;
-    const deadline = _isValidDateOnly(until)
-      ? `${Number(until.slice(0, 4))}年${Number(until.slice(5, 7))}月${Number(until.slice(8, 10))}日まで`
-      : '';
+    const deadline = _formatLendingSuspensionUntil(_lendingSuspensionUntil(settings));
     return `現在、端末の貸出を休止しています${deadline ? `（${deadline}）` : ''}。返却は通常どおりご利用いただけます。`;
   }
   return null;
+}
+
+function getCheckoutCutoffMessage(now = new Date(), settings = _getSettingsOrThrow()) {
+  if (settings.testMode === true) return '';
+  const hour = Number.isFinite(settings.returnDeadlineHour)
+    ? settings.returnDeadlineHour
+    : DEFAULT_SETTINGS.returnDeadlineHour;
+  const minute = Number.isFinite(settings.returnDeadlineMinute)
+    ? settings.returnDeadlineMinute
+    : DEFAULT_SETTINGS.returnDeadlineMinute;
+  const deadlineMinutes = Math.min(23, Math.max(0, hour)) * 60 + Math.min(59, Math.max(0, minute));
+  if (now.getHours() * 60 + now.getMinutes() < deadlineMinutes) return '';
+  return '本日の貸出受付時間は終了しました。新しい貸出は翌日0:00から再開します。';
 }
 
 function getFailedDevices() {
@@ -307,7 +475,7 @@ function _pickBestDevice(freeDevices) {
   if (freeDevices.length === 0) return null;
   if (freeDevices.length === 1) return freeDevices[0];
 
-  const settings = getSettings().settings || DEFAULT_SETTINGS;
+  const settings = _getSettingsOrThrow();
   const restMinutes = Number.isFinite(settings.deviceRestMinutes)
     ? settings.deviceRestMinutes
     : DEFAULT_SETTINGS.deviceRestMinutes;
@@ -421,21 +589,36 @@ function _sweepStalePreparations() {
 const STALE_UNLOCK_GHOST_MS = 6 * 60 * 60 * 1000;
 
 function getLoans() {
+  const settingsResult = getSettings();
+  if (!settingsResult.success || !settingsResult.settings) {
+    return {
+      success: false,
+      loans: [],
+      message: settingsResult.message || '保存済み設定の読み込みに失敗しました'
+    };
+  }
   _sweepStalePreparations();
   const rows = db.prepare('SELECT * FROM active_loans ORDER BY rowid ASC').all();
   // 延滞判定は getLoanDeadline / isOverdueLoan の単一実装を使う（画面ごとに
   // 別の式を持つと、ボード・管理画面・キオスクで延滞の見え方がずれるため）。
-  const settings = getSettings().settings || DEFAULT_SETTINGS;
+  const settings = settingsResult.settings;
   const now = new Date();
   const loans = rows.map(r => {
     const base = {
       id: r.id,
       name: r.name,
+      grade: r.grade || '',
+      className: r.class_name || '',
+      attendanceNumber: r.attendance_number || '',
       email: normalizeEmail(r.email),
       deviceId: r.device_id,
       returnVerifyRequired: Number(r.return_verify_required) === 1,
+      returnIdentityAvailable: !r.dob && !!(r.grade && r.class_name && r.attendance_number && r.email),
       unlockAuthorized: Number(r.unlock_authorized) === 1,
       isPrepared: !db.prepare('SELECT 1 FROM history WHERE id = ?').get(r.id),
+      // 本人確認まで進んだのに返却が確定していない記録（＝返却手続き中）。
+      // 管理画面で「普通の貸出中」と区別して気づけるようにする。
+      returnVerifiedAt: r.return_verified_at ? _safeISO(r.return_verified_at) : '',
       checkoutTime: r.checkout_time ? _safeISO(r.checkout_time) : '',
       sessionId: r.session_id || ''
     };
@@ -452,20 +635,117 @@ function _isReturnVerificationRequired(loan, settings) {
     && Number(loan.return_verify_required) === 1;
 }
 
+function saveUsageRating({ loanId, rating } = {}) {
+  if (typeof loanId !== 'string' || !loanId) {
+    return { success: false, message: '記録IDが不足しています' };
+  }
+  if (!Number.isInteger(rating) || rating < 1 || rating > 3) {
+    return { success: false, message: '評価を選択してください' };
+  }
+
+  const row = db.prepare(`
+    SELECT user_rating, return_time, status FROM history WHERE id = ?
+  `).get(loanId);
+  if (!row) return { success: false, message: '貸出記録が見つかりません' };
+  if (!row.return_time || !['返却済', '延滞返却'].includes(row.status)) {
+    return { success: false, message: '返却完了後に評価できます' };
+  }
+  if (row.user_rating !== null && row.user_rating !== undefined) {
+    return row.user_rating === rating
+      ? { success: true, userRating: row.user_rating }
+      : { success: false, message: 'この貸出は評価済みです' };
+  }
+
+  const result = db.prepare(`
+    UPDATE history SET user_rating = ? WHERE id = ? AND user_rating IS NULL
+  `).run(rating, loanId);
+  if (result.changes !== 1) {
+    return { success: false, message: '評価を保存できませんでした。もう一度お試しください' };
+  }
+  return { success: true, userRating: rating };
+}
+
 function getHistory() {
   const rows = db.prepare('SELECT * FROM history ORDER BY rowid DESC').all(); // 新しい順
   const history = rows.map(r => ({
     id: r.id,
     name: r.name,
+    grade: r.grade || '',
+    className: r.class_name || '',
+    attendanceNumber: r.attendance_number || '',
     email: normalizeEmail(r.email),
     deviceId: r.device_id,
     dob: r.dob,
     checkoutTime: r.checkout_time ? _safeISO(r.checkout_time) : '',
     sessionId: r.session_id || '',
     returnTime: r.return_time ? _safeISO(r.return_time) : '',
-    status: r.status
+    status: r.status,
+    userRating: r.user_rating == null ? null : Number(r.user_rating)
   }));
   return { success: true, history };
+}
+
+function getLendingAnalyticsSummary(from, to) {
+  if (!_isValidDateOnly(from) || !_isValidDateOnly(to) || from > to) {
+    throw new Error('貸出分析の集計期間が正しくありません');
+  }
+  // The board uses Japanese calendar days; persisted timestamps are UTC.
+  const tokyoStart = value => new Date(`${value}T00:00:00.000+09:00`);
+  const rangeStart = tokyoStart(from).toISOString();
+  const rangeEndDate = tokyoStart(to);
+  rangeEndDate.setUTCDate(rangeEndDate.getUTCDate() + 1);
+  const rangeEnd = rangeEndDate.toISOString();
+  const loans = db.prepare(`
+    SELECT strftime('%Y-%m', checkout_time, '+9 hours') AS month, COUNT(*) AS count
+    FROM history
+    WHERE checkout_time >= ? AND checkout_time < ?
+    GROUP BY month
+  `).all(rangeStart, rangeEnd);
+  const returns = db.prepare(`
+    SELECT strftime('%Y-%m', return_time, '+9 hours') AS month,
+      COUNT(*) AS returnedLoans,
+      SUM(CASE WHEN status = '延滞返却' THEN 1 ELSE 0 END) AS overdueReturns
+    FROM history
+    WHERE return_time <> '' AND status <> '貸出中' AND return_time >= ? AND return_time < ?
+    GROUP BY month
+  `).all(rangeStart, rangeEnd);
+  const failures = db.prepare(`
+    SELECT substr(reported_at, 1, 7) AS month, COUNT(DISTINCT device_id) AS failureDevices
+    FROM failures
+    WHERE reported_at >= ? AND reported_at < ?
+    GROUP BY month
+  `).all(rangeStart, rangeEnd);
+
+  return summarizeLendingActivity({
+    from,
+    to,
+    loans,
+    returns,
+    failures,
+    deviceCount: ALL_DEVICES.length
+  });
+}
+
+function getGradeClassUsageSummary(from, to) {
+  if (!_isValidDateOnly(from) || !_isValidDateOnly(to) || from > to) {
+    throw new Error('学年・学級別利用状況の集計期間が正しくありません');
+  }
+  const rangeStart = `${from}T00:00:00.000Z`;
+  const rangeEnd = new Date(new Date(`${to}T00:00:00.000Z`).getTime() + 86400000).toISOString();
+  return db.prepare(`
+    SELECT
+      substr(checkout_time, 1, 7) AS month,
+      COALESCE(NULLIF(TRIM(grade), ''), '未設定') AS grade,
+      COALESCE(NULLIF(TRIM(class_name), ''), '未設定') AS className,
+      COUNT(*) AS checkoutCount,
+      COUNT(DISTINCT NULLIF(TRIM(attendance_number), '')) AS borrowerCount,
+      SUM(CASE WHEN return_time <> '' THEN 1 ELSE 0 END) AS returnedCount,
+      SUM(CASE WHEN status = '延滞返却' THEN 1 ELSE 0 END) AS overdueReturnCount
+    FROM history
+    WHERE checkout_time >= ? AND checkout_time < ?
+    GROUP BY month, grade, className
+    ORDER BY month DESC, grade, className
+  `).all(rangeStart, rangeEnd);
 }
 
 function clearData({ passcode, target } = {}) {
@@ -482,21 +762,57 @@ function clearData({ passcode, target } = {}) {
   // 貸出中だけを消すと history 側の行が「貸出中」のまま戻せなくなる。
   // どちらかが孤立状態になるのを防ぐため、貸出中の記録がある間は
   // 処理させず、管理者に「返却 or 強制返却」を先に求める。
-  const activeCount = db.prepare('SELECT COUNT(*) c FROM active_loans').get().c;
-  if (activeCount > 0) {
-    return {
-      success: false,
-      message: `貸出中の記録が${activeCount}件あるため削除できません。`
-        + '先に全生徒を返却させるか、管理画面の「強制返却」で終了させてください'
-    };
-  }
+  const clear = db.transaction(() => {
+    const activeCount = db.prepare('SELECT COUNT(*) c FROM active_loans').get().c;
+    if (activeCount > 0) {
+      return {
+        success: false,
+        message: `貸出中の記録が${activeCount}件あるため削除できません。`
+          + '先に全生徒を返却させるか、管理画面の「強制返却」で終了させてください'
+      };
+    }
 
-  if (target === 'active') {
-    db.prepare('DELETE FROM active_loans').run();
-  } else {
-    db.prepare('DELETE FROM history').run();
+    if (target === 'active') {
+      db.prepare('DELETE FROM active_loans').run();
+      db.prepare(`
+        INSERT INTO sync_state (id, last_nonempty_count, empty_sync_blocked)
+        VALUES (1, 0, 0)
+        ON CONFLICT(id) DO UPDATE SET last_nonempty_count = 0, empty_sync_blocked = 0
+      `).run();
+    } else {
+      db.prepare('DELETE FROM history').run();
+      db.prepare(`
+        INSERT INTO sync_state (id, last_nonempty_count, empty_sync_blocked, pending_history_replace)
+        VALUES (1, 0, 0, 1)
+        ON CONFLICT(id) DO UPDATE SET
+          last_nonempty_count = 0,
+          empty_sync_blocked = 0,
+          pending_history_replace = 1
+      `).run();
+    }
+    return { success: true, message: 'データを初期化しました' };
+  });
+  return clear.immediate();
+}
+
+function _restrictionExpiryDate(value) {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value || '')) {
+    const [year, month, day] = value.split('-').map(Number);
+    const date = new Date(year, month - 1, day, 23, 59, 59, 999);
+    if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+    return date;
   }
-  return { success: true, message: 'データを初期化しました' };
+  const date = new Date(value || '');
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function _restrictionExpiryLabel(value) {
+  const date = _restrictionExpiryDate(value);
+  if (!date) return '';
+  const dateLabel = `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+  return /^\d{4}-\d{2}-\d{2}$/.test(value)
+    ? dateLabel
+    : `${dateLabel} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 }
 
 // ブラックリスト照合。期限切れの登録は照会のたびに自動削除される(GASと同じ)。
@@ -505,7 +821,7 @@ function isBlacklisted(name, email) {
   const rows = db.prepare('SELECT * FROM blacklist').all();
   const nName = normalizeName(name);
 
-  let foundReason = null;
+  const matches = [];
   const expiredRowIds = [];
 
   for (const row of rows) {
@@ -514,35 +830,20 @@ function isBlacklisted(name, email) {
     const expiry = row.expiry;
 
     if (expiry && expiry !== 'PERMANENT') {
-      const expiryDate = new Date(expiry);
-      if (!isNaN(expiryDate) && expiryDate < now) {
+      const expiryDate = _restrictionExpiryDate(expiry);
+      if (expiryDate && expiryDate < now) {
         expiredRowIds.push(row.row_id);
         continue;
       }
     }
 
-    if (foundReason === null) {
-      let match = false;
-      if (email && bEmail) {
-        match = normalizeEmail(email) === bEmail;
-      } else if (nName && bName) {
-        match = nName === bName;
-      }
-
-      if (match) {
-        let msg = 'あなたは現在、端末の貸出が制限されています。';
-        if (expiry === 'PERMANENT') {
-          msg += '（無期限の制限）';
-        } else if (expiry) {
-          const d = new Date(expiry);
-          if (!isNaN(d)) {
-            const y = d.getFullYear(), m = String(d.getMonth() + 1).padStart(2, '0'), day = String(d.getDate()).padStart(2, '0');
-            msg += `（制限解除予定日: ${y}/${m}/${day}）`;
-          }
-        }
-        foundReason = msg;
-      }
+    let match = false;
+    if (email && bEmail) {
+      match = normalizeEmail(email) === bEmail;
+    } else if (nName && bName) {
+      match = nName === bName;
     }
+    if (match) matches.push(row);
   }
 
   if (expiredRowIds.length > 0) {
@@ -551,7 +852,48 @@ function isBlacklisted(name, email) {
     tx(expiredRowIds);
   }
 
-  return foundReason;
+  if (matches.length) {
+    const permanent = matches.some(row => row.expiry === 'PERMANENT');
+    const finiteExpiries = matches.map(row => ({
+      value: row.expiry,
+      date: _restrictionExpiryDate(row.expiry)
+    })).filter(item => item.date && item.date > now)
+      .sort((a, b) => b.date - a.date);
+    const reasons = Array.from(new Set(matches.map(row => String(row.reason || '').trim()).filter(Boolean)));
+    const deadline = permanent
+      ? '期限: 無期限'
+      : finiteExpiries.length
+        ? `貸出再開予定: ${_restrictionExpiryLabel(finiteExpiries[0].value)}`
+        : matches.some(row => row.expiry)
+          ? `貸出再開予定: ${_restrictionExpiryLabel(matches.find(row => row.expiry).expiry) || '期限を確認できません'}`
+          : '期限: 未設定（管理者に確認してください）';
+    return [
+      '現在、ブラックリスト登録により端末を借りられません。',
+      reasons.length ? `理由: ${reasons.join('、')}` : '理由: 管理者による貸出制限',
+      deadline
+    ].join('\n');
+  }
+
+  const users = db.prepare('SELECT email, name, restricted_until FROM users WHERE restricted_until != ?')
+    .all('');
+  for (const user of users) {
+    const userEmail = normalizeEmail(user.email);
+    const userName = normalizeName(user.name);
+    const matches = email && userEmail
+      ? normalizeEmail(email) === userEmail
+      : !!nName && nName === userName;
+    if (!matches) continue;
+
+    const until = user.restricted_until || '';
+    if (until === 'PERMANENT') {
+      return '理由: 延滞による累積制限\n貸出再開予定: 無期限（管理者による解除まで）';
+    }
+    const date = _restrictionExpiryDate(until);
+    if (!date || date <= now) continue;
+    return `理由: 延滞による個人貸出停止\n貸出再開予定: ${_restrictionExpiryLabel(until)}まで`;
+  }
+
+  return null;
 }
 
 // 借りた本人・返した本人への確認メールをキューに積む。
@@ -563,7 +905,7 @@ function _enqueueUserEmail(kind, { name, email, deviceId, checkoutTime, returnTi
     const normalizedEmail = normalizeEmail(email);
     if (!normalizedEmail) return; // 送り先が無い
 
-    const settings = getSettings().settings || DEFAULT_SETTINGS;
+    const settings = _getSettingsOrThrow();
     if (kind === 'checkout' && settings.notifyUserOnCheckout === false) return;
     if (kind === 'return' && settings.notifyUserOnReturn === false) return;
 
@@ -580,6 +922,40 @@ function _enqueueUserEmail(kind, { name, email, deviceId, checkoutTime, returnTi
   }
 }
 
+function _normalizeStudentInfo(params, settings) {
+  const grade = String(params.grade || '').trim();
+  const className = String(params.className || '').trim();
+  const rawAttendance = String(params.attendanceNumber || '').trim();
+  const patterns = Array.isArray(settings.emailPatterns) ? settings.emailPatterns : [];
+  const fields = settings.checkoutFields || 'all';
+  const required = (settings.returnVerify === true && settings.returnVerifyMethod === 'student_email')
+    || ((fields === 'all' || fields === 'email_dob') && patterns.length > 0);
+  if (!grade && !className && !rawAttendance) {
+    if (required) {
+      return { success: false, message: '学年・学級・出席番号をすべて入力してください' };
+    }
+    return { success: true, grade: '', className: '', attendanceNumber: '' };
+  }
+  if (!grade || !className || !rawAttendance) {
+    return { success: false, message: '学年・学級・出席番号をすべて入力してください' };
+  }
+  if (!patterns.some(pattern => String(pattern.label || '').trim() === grade)) {
+    return { success: false, message: '学年の選択内容が現在の設定と一致しません' };
+  }
+  const classOptions = Array.isArray(settings.classOptions) ? settings.classOptions.map(value => String(value).trim()) : [];
+  if (!classOptions.includes(className)) {
+    return { success: false, message: '学級の選択内容が現在の設定と一致しません' };
+  }
+  if (!/^\d{1,2}$/.test(rawAttendance)) {
+    return { success: false, message: '出席番号は1〜99の数字で入力してください' };
+  }
+  const attendanceValue = Number(rawAttendance);
+  if (!Number.isInteger(attendanceValue) || attendanceValue < 1 || attendanceValue > 99) {
+    return { success: false, message: '出席番号は1〜99の数字で入力してください' };
+  }
+  return { success: true, grade, className, attendanceNumber: String(attendanceValue).padStart(2, '0') };
+}
+
 // 貸出の2段階方式（仮登録）。確認画面で内容を確定した時点で active_loans へ
 // 仮予約として即時書き込み、貸出番号(loanId)と割当端末(deviceId)を返す。
 // 本登録(checkoutCommit)は扉が閉まったタイミングで行う。
@@ -589,31 +965,53 @@ function _enqueueUserEmail(kind, { name, email, deviceId, checkoutTime, returnTi
 // この仮予約を参照する）。
 function checkoutPrepare(params) {
   _sweepStalePreparations();
+  processOverdueLoans();
   const blockMsg = _modeBlockMessage('checkout');
   if (blockMsg) return { success: false, message: blockMsg };
+  const cutoffMsg = getCheckoutCutoffMessage();
+  if (cutoffMsg) return { success: false, message: cutoffMsg };
 
   const { name, email, dob, sessionId } = params || {};
-  const settings = getSettings().settings || DEFAULT_SETTINGS;
+  const settings = _getSettingsOrThrow();
+  const studentInfo = _normalizeStudentInfo(params || {}, settings);
+  if (!studentInfo.success) return studentInfo;
+  const directEmailMode = settings.checkoutFields === 'email_dob_manual';
+  const normalizedEmail = normalizeEmail(email);
+  const storedEmail = normalizedEmail;
   const returnVerifyRequired = settings.returnVerify === true ? 1 : 0;
-  const normalizedDob = dob ? normalizeDob(dob) : '';
-  if (!name && !email) return { success: false, message: '名前またはメールアドレスが必要です' };
-  if (returnVerifyRequired && !normalizedDob) {
-    return { success: false, message: '生年月日認証が有効です。貸出時に生年月日を入力してください' };
+  const normalizedDob = settings.returnVerifyMethod === 'student_email' ? '' : (dob ? normalizeDob(dob) : '');
+  if (returnVerifyRequired && settings.returnVerifyMethod !== 'student_email' && !normalizedDob) {
+    return { success: false, message: '生年月日を正しく入力してください' };
   }
+  const checkoutName = directEmailMode && !returnVerifyRequired ? normalizedEmail : String(name || '').trim();
+  const emailRequired = directEmailMode || settings.checkoutFields === 'all'
+    || settings.checkoutFields === 'email_dob'
+    || (returnVerifyRequired && settings.returnVerifyMethod === 'student_email');
+  if (emailRequired) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) || normalizedEmail.length > 254) {
+      return { success: false, message: '正しいメールアドレスを入力してください' };
+    }
+  }
+  const nameRequired = settings.checkoutFields === 'all' || settings.checkoutFields === 'name'
+    || (returnVerifyRequired && settings.returnVerifyMethod === 'student_email');
+  if (nameRequired && !checkoutName) {
+    return { success: false, message: '名前を入力してください' };
+  }
+  if (!checkoutName && !email) return { success: false, message: '名前またはメールアドレスが必要です' };
 
-  const blacklistReason = isBlacklisted(name, email);
+  const blacklistReason = isBlacklisted(checkoutName, normalizedEmail || email);
   if (blacklistReason) return { success: false, message: '【貸出制限】' + blacklistReason };
 
   return db.transaction(() => {
-    const nName = normalizeName(name);
+    const nName = normalizeName(checkoutName);
     const activeRows = db.prepare('SELECT * FROM active_loans').all();
     for (const row of activeRows) {
       const existingEmail = normalizeEmail(row.email);
       const existingName = normalizeName(row.name);
-      if (email && existingEmail && existingEmail === normalizeEmail(email)) {
+      if (normalizedEmail && existingEmail && existingEmail === normalizedEmail) {
         return { success: false, message: `あなたはすでに端末を借りています（端末: ${row.device_id}）。1人1台までです。` };
       }
-      if ((!email || !existingEmail) && nName && existingName === nName) {
+      if ((!normalizedEmail || !existingEmail) && nName && existingName === nName) {
         return { success: false, message: `あなたはすでに端末を借りています（端末: ${row.device_id}）。1人1台までです。` };
       }
     }
@@ -630,12 +1028,13 @@ function checkoutPrepare(params) {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     db.prepare(`
-      INSERT INTO active_loans (id, name, email, device_id, dob, checkout_time, session_id, return_verify_required)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, name || '', email || '', deviceId, normalizedDob, now, sessionId || '', returnVerifyRequired);
+      INSERT INTO active_loans (id, name, grade, class_name, attendance_number, email, device_id, dob, checkout_time, session_id, return_verify_required)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, checkoutName, studentInfo.grade, studentInfo.className, studentInfo.attendanceNumber,
+      storedEmail, deviceId, normalizedDob, now, sessionId || '', returnVerifyRequired);
 
     return { success: true, loanId: id, deviceId };
-  })();
+  }).immediate();
 }
 
 function checkoutCancel({ loanId, sessionId } = {}) {
@@ -653,7 +1052,7 @@ function checkoutCancel({ loanId, sessionId } = {}) {
     }
     db.prepare('DELETE FROM active_loans WHERE id = ?').run(loanId);
     return { success: true, message: '貸出予約を解除しました' };
-  })();
+  }).immediate();
 }
 
 function markCheckoutUnlockAuthorized({ loanId, deviceId } = {}) {
@@ -664,6 +1063,29 @@ function markCheckoutUnlockAuthorized({ loanId, deviceId } = {}) {
   `).run(loanId, deviceId);
   if (result.changes === 1) return { success: true };
   return { success: false, message: '解錠対象の貸出予約が見つかりません' };
+}
+
+function authorizeReturnUnlock({ loanId, deviceId } = {}) {
+  const blockMsg = _modeBlockMessage('return');
+  if (blockMsg) return { success: false, message: blockMsg };
+  if (!loanId || !deviceId) return { success: false, message: '返却記録の識別情報が不足しています' };
+
+  const settings = _getSettingsOrThrow();
+  const loan = db.prepare(`
+    SELECT active.return_verify_required, active.return_verified_at,
+      history.status, history.return_time
+    FROM active_loans active
+    INNER JOIN history ON history.id = active.id AND history.device_id = active.device_id
+    WHERE active.id = ? AND active.device_id = ?
+  `).get(loanId, deviceId);
+  if (!loan) return { success: false, message: '返却する貸出記録を確認できませんでした' };
+  if (loan.status !== '貸出中' || loan.return_time) {
+    return { success: false, message: 'この貸出記録は返却できる状態ではありません' };
+  }
+  if (_isReturnVerificationRequired(loan, settings) && !loan.return_verified_at) {
+    return { success: false, message: '返却前に本人確認を完了してください' };
+  }
+  return { success: true };
 }
 
 // 貸出の2段階方式（本登録）。checkoutPrepare で作った仮予約を貸出記録
@@ -695,12 +1117,14 @@ function checkoutCommit(params) {
     if (!existing) {
       inserted = true;
       db.prepare(`
-        INSERT INTO history (id, name, email, device_id, dob, checkout_time, session_id, return_time, return_verify_required, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, '貸出中')
-      `).run(row.id, row.name, row.email || '', row.device_id, row.dob || '', row.checkout_time, row.session_id || '', row.return_verify_required ? 1 : 0);
+        INSERT INTO history (id, name, grade, class_name, attendance_number, email, device_id, dob, checkout_time, session_id, return_time, return_verify_required, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '貸出中')
+      `).run(row.id, row.name, row.grade || '', row.class_name || '', row.attendance_number || '',
+        row.email || '', row.device_id, row.dob || '', row.checkout_time, row.session_id || '',
+        row.return_verify_required ? 1 : 0);
     }
     return { success: true, inserted, loanId: row.id, deviceId: row.device_id, name: row.name, email: row.email || '', checkoutTime: row.checkout_time };
-  })();
+  }).immediate();
 
   // 再試行(既に確定済み)の場合は確認メールを二重に積まない
   if (result.success && result.inserted) {
@@ -718,35 +1142,56 @@ function checkoutCommit(params) {
 // 一括版(即時貸出)。確認画面を挟まない1ステップ方式。
 function checkout(params) {
   _sweepStalePreparations();
+  processOverdueLoans();
   const blockMsg = _modeBlockMessage('checkout');
   if (blockMsg) return { success: false, message: blockMsg };
+  const cutoffMsg = getCheckoutCutoffMessage();
+  if (cutoffMsg) return { success: false, message: cutoffMsg };
 
   const { name, email, dob, deviceId, sessionId } = params;
-  const settings = getSettings().settings || DEFAULT_SETTINGS;
+  const settings = _getSettingsOrThrow();
+  const studentInfo = _normalizeStudentInfo(params || {}, settings);
+  if (!studentInfo.success) return studentInfo;
+  const directEmailMode = settings.checkoutFields === 'email_dob_manual';
+  const normalizedEmail = normalizeEmail(email);
+  const storedEmail = normalizedEmail;
+  const checkoutName = directEmailMode && settings.returnVerify !== true
+    ? normalizedEmail
+    : String(name || '').trim();
   const returnVerifyRequired = settings.returnVerify === true ? 1 : 0;
-  const normalizedDob = dob ? normalizeDob(dob) : '';
-  if ((!name && !email) || !deviceId) return { success: false, message: '名前またはメールアドレスが必要です' };
-  if (returnVerifyRequired && !normalizedDob) {
-    return { success: false, message: '生年月日認証が有効です。貸出時に生年月日を入力してください' };
+  const normalizedDob = settings.returnVerifyMethod === 'student_email' ? '' : (dob ? normalizeDob(dob) : '');
+  if (returnVerifyRequired && settings.returnVerifyMethod !== 'student_email' && !normalizedDob) {
+    return { success: false, message: '生年月日を正しく入力してください' };
+  }
+  const emailRequired = directEmailMode || settings.checkoutFields === 'all'
+    || settings.checkoutFields === 'email_dob'
+    || (returnVerifyRequired && settings.returnVerifyMethod === 'student_email');
+  const nameRequired = settings.checkoutFields === 'all' || settings.checkoutFields === 'name'
+    || (returnVerifyRequired && settings.returnVerifyMethod === 'student_email');
+  if ((!checkoutName && !email) || !deviceId) return { success: false, message: '名前またはメールアドレスが必要です' };
+  if (nameRequired && !checkoutName) return { success: false, message: '名前を入力してください' };
+  if (emailRequired
+    && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) || normalizedEmail.length > 254)) {
+    return { success: false, message: '正しいメールアドレスを入力してください' };
   }
   if (!ALL_DEVICES.includes(deviceId)) return { success: false, message: '端末番号が不正です: ' + deviceId };
 
-  const blacklistReason = isBlacklisted(name, email);
+  const blacklistReason = isBlacklisted(checkoutName, storedEmail);
   if (blacklistReason) return { success: false, message: '【貸出制限】' + blacklistReason + '\n詳細は管理者に確認してください。' };
 
   const failed = getFailedDevices();
   if (failed.has(deviceId)) return { success: false, message: 'その端末は現在故障中のため貸出できません。他の端末を選択してください。' };
 
   const result = db.transaction(() => {
-    const nName = normalizeName(name);
+    const nName = normalizeName(checkoutName);
     const activeRows = db.prepare('SELECT * FROM active_loans').all();
     for (const row of activeRows) {
       const existingEmail = normalizeEmail(row.email);
       const existingName = normalizeName(row.name);
-      if (email && existingEmail && existingEmail === normalizeEmail(email)) {
+      if (normalizedEmail && existingEmail && existingEmail === normalizedEmail) {
         return { success: false, message: `あなたはすでに端末を借りています（端末: ${row.device_id}）。1人1台までです。` };
       }
-      if ((!email || !existingEmail) && nName && existingName === nName) {
+      if ((!normalizedEmail || !existingEmail) && nName && existingName === nName) {
         return { success: false, message: `あなたはすでに端末を借りています（端末: ${row.device_id}）。1人1台までです。` };
       }
       if (row.device_id === deviceId) {
@@ -759,17 +1204,19 @@ function checkout(params) {
     const sId = sessionId || '';
 
     db.prepare(`
-      INSERT INTO active_loans (id, name, email, device_id, dob, checkout_time, session_id, return_verify_required)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, name || '', email || '', deviceId, normalizedDob, now, sId, returnVerifyRequired);
+      INSERT INTO active_loans (id, name, grade, class_name, attendance_number, email, device_id, dob, checkout_time, session_id, return_verify_required)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, checkoutName, studentInfo.grade, studentInfo.className, studentInfo.attendanceNumber,
+      storedEmail, deviceId, normalizedDob, now, sId, returnVerifyRequired);
 
     db.prepare(`
-      INSERT INTO history (id, name, email, device_id, dob, checkout_time, session_id, return_time, return_verify_required, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, '貸出中')
-    `).run(id, name || '', email || '', deviceId, normalizedDob, now, sId, returnVerifyRequired);
+      INSERT INTO history (id, name, grade, class_name, attendance_number, email, device_id, dob, checkout_time, session_id, return_time, return_verify_required, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '貸出中')
+    `).run(id, checkoutName, studentInfo.grade, studentInfo.className, studentInfo.attendanceNumber,
+      storedEmail, deviceId, normalizedDob, now, sId, returnVerifyRequired);
 
-    return { success: true, loanId: id, deviceId, name: name || '', email: email || '', checkoutTime: now };
-  })();
+    return { success: true, loanId: id, deviceId, name: checkoutName, email: storedEmail, checkoutTime: now };
+  }).immediate();
 
   if (result.success) {
     _enqueueUserEmail('checkout', {
@@ -784,6 +1231,7 @@ function checkout(params) {
 }
 
 function checkoutAuto(params) {
+  processOverdueLoans();
   const blockMsg = _modeBlockMessage('checkout');
   if (blockMsg) return { success: false, message: blockMsg };
 
@@ -795,67 +1243,85 @@ function checkoutAuto(params) {
   return checkout(Object.assign({}, params, { deviceId: _pickBestDevice(free) }));
 }
 
-function returnVerify({ loanId, dob } = {}) {
+function returnVerify({ loanId, dob, grade, className, attendanceNumber, email } = {}) {
   const blockMsg = _modeBlockMessage('return');
   if (blockMsg) return { success: false, message: blockMsg };
   if (!loanId) return { success: false, message: '貸出記録IDが不足しています' };
 
-  const row = db.prepare('SELECT * FROM active_loans WHERE id = ?').get(loanId);
-  if (!row) return { success: false, message: '貸出記録が見つかりません' };
   // 本人確認の要否はサーバー側の設定で確定させる。
   // 生徒画面の js/app.js は returnVerify がOFFのとき dob に 'SKIP' を
   // 送ってくるが、以往はサーバーの設定を見ずに 'SKIP' をそのまま信用して
   // 照合をスキップしていた。そのため、本人確認を「ON」にしている運用でも
   // API 直叩き（または生徒画面側の細工）で生年月日照合を回避できていた。
-  const settings = getSettings().settings || DEFAULT_SETTINGS;
-  const verifyRequired = _isReturnVerificationRequired(row, settings);
-  if (verifyRequired && (!dob || dob === 'SKIP')) {
-    return { success: false, message: '本人確認が有効になっているため、生年月日を入力してください' };
-  }
-
-  const skipVerify = !verifyRequired;
-  const recordDob = normalizeDob(row.dob);
-
-  if (!skipVerify) {
-    const inputDob = normalizeDob(dob);
-    if (!recordDob || !inputDob || inputDob !== recordDob) {
-      return { success: false, message: '生年月日が一致しません。もう一度確認してください' };
+  const settings = _getSettingsOrThrow();
+  return db.transaction(() => {
+    const row = db.prepare('SELECT * FROM active_loans WHERE id = ?').get(loanId);
+    if (!row) return { success: false, message: '貸出記録が見つかりません' };
+    const verifyRequired = _isReturnVerificationRequired(row, settings);
+    if (verifyRequired) {
+      const recordDob = normalizeDob(row.dob);
+      const hasStudentIdentity = row.grade && row.class_name && row.attendance_number && row.email;
+      if (recordDob) {
+        const inputDob = normalizeDob(dob);
+        if (!inputDob || inputDob !== recordDob) {
+          return { success: false, message: '生年月日が貸出時の情報と一致しません。もう一度確認してください' };
+        }
+      } else if (hasStudentIdentity) {
+        const rawAttendance = String(attendanceNumber || '').trim();
+        const normalizedAttendance = /^\d{1,2}$/.test(rawAttendance)
+          && Number(rawAttendance) >= 1 && Number(rawAttendance) <= 99
+          ? String(Number(rawAttendance)).padStart(2, '0')
+          : '';
+        const identityMatches = String(grade || '').trim() === String(row.grade).trim()
+          && String(className || '').trim() === String(row.class_name).trim()
+          && normalizedAttendance === String(row.attendance_number).trim()
+          && normalizeEmail(email) === normalizeEmail(row.email);
+        if (!identityMatches) {
+          return { success: false, message: '入力内容が貸出時の情報と一致しません。もう一度確認してください' };
+        }
+      } else {
+        return { success: false, message: 'この貸出記録には本人確認情報がありません。管理者にお知らせください' };
+      }
+      db.prepare('UPDATE active_loans SET return_verified_at = ? WHERE id = ?')
+        .run(new Date().toISOString(), loanId);
     }
-    db.prepare('UPDATE active_loans SET return_verified_at = ? WHERE id = ?')
-      .run(new Date().toISOString(), loanId);
-  }
 
-  if (!db.prepare('SELECT 1 FROM history WHERE id = ?').get(loanId)) {
-    if (Number(row.unlock_authorized) !== 1) {
-      return { success: false, message: '扉の解錠を確認できない貸出予約です。管理者にお知らせください' };
+    if (!db.prepare('SELECT 1 FROM history WHERE id = ?').get(loanId)) {
+      if (Number(row.unlock_authorized) !== 1) {
+        return { success: false, message: '扉の解錠を確認できない貸出予約です。管理者にお知らせください' };
+      }
+      db.prepare(`
+        INSERT INTO history (id, name, grade, class_name, attendance_number, email, device_id, dob, checkout_time, session_id,
+          return_time, return_verify_required, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '貸出中')
+      `).run(row.id, row.name, row.grade || '', row.class_name || '', row.attendance_number || '',
+        row.email || '', row.device_id, row.dob || '', row.checkout_time, row.session_id || '',
+        Number(row.return_verify_required) === 1 ? 1 : 0);
     }
-    db.prepare(`
-      INSERT INTO history (id, name, email, device_id, dob, checkout_time, session_id,
-        return_time, return_verify_required, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, '貸出中')
-    `).run(row.id, row.name, row.email || '', row.device_id, row.dob || '',
-      row.checkout_time, row.session_id || '', Number(row.return_verify_required) === 1 ? 1 : 0);
-  }
 
-  return {
-    success: true,
-    loan: {
-      id: row.id,
-      name: row.name,
-      email: normalizeEmail(row.email),
-      deviceId: row.device_id,
-      checkoutTime: _safeISO(row.checkout_time)
-    }
-  };
+    return {
+      success: true,
+      loan: {
+        id: row.id,
+        name: row.name,
+        grade: row.grade || '',
+        className: row.class_name || '',
+        attendanceNumber: row.attendance_number || '',
+        email: normalizeEmail(row.email),
+        deviceId: row.device_id,
+        checkoutTime: _safeISO(row.checkout_time)
+      }
+    };
+  }).immediate();
 }
 
-function processOverdue(name, email, settings) {
+function processOverdue(name, email, settings, now = new Date()) {
   const nName = normalizeName(name);
   const nEmail = normalizeEmail(email);
   const rows = db.prepare('SELECT * FROM users').all();
   let user = null;
   const expiredRowIds = [];
-  const nowTs = Date.now();
+  const nowTs = now.getTime();
 
   for (const row of rows) {
     const rowEmail = normalizeEmail(row.email);
@@ -892,30 +1358,77 @@ function processOverdue(name, email, settings) {
     db.transaction((ids) => { ids.forEach(id => del.run(id)); })(expiredRowIds);
   }
 
-  let overdueCount = (user ? user.overdue_count : 0) + 1;
-  let penaltyCount = user ? user.penalty_count : 0;
+  const threshold = Math.max(1, _clampSettingInt(settings.blThreshold, 1, 99, DEFAULT_SETTINGS.blThreshold));
+  let overdueCount = user ? (Number(user.overdue_count) || 0) : 0;
+  let penaltyCount = user ? (Number(user.penalty_count) || 0) : 0;
+
+  // 旧実装はペナルティ発生時に overdue_count を 0 に戻していたため、
+  // 「延滞回数0回・ペナルティ1回」という不自然な表示になっていた。
+  // 過去の記録はペナルティ回数×しきい値まで延滞していたとみなして累計へ戻す。
+  if (user && overdueCount === 0 && penaltyCount > 0) {
+    overdueCount = penaltyCount * threshold;
+  }
+  overdueCount++;
+  const individualRestrictionUntil = _automaticRestrictionExpiry(now, 1);
+  const oneMonthRestriction = individualRestrictionUntil.toISOString();
 
   if (!user) {
     const info = db.prepare(`
       INSERT INTO users (email, name, overdue_count, penalty_count, restricted_until)
-      VALUES (?, ?, ?, ?, '')
-    `).run(email || '', name, overdueCount, penaltyCount);
+      VALUES (?, ?, ?, ?, ?)
+    `).run(email || '', name, overdueCount, penaltyCount, oneMonthRestriction);
     user = { row_id: info.lastInsertRowid };
   } else {
-    // 期限が過ぎているのに値が残っていた場合は空に戻して上書きする
+    // 延滞に対する1カ月の制限を設定し、既存のより長い制限は維持する。
     let keepRestriction = user.restricted_until || '';
     if (keepRestriction && keepRestriction !== 'PERMANENT') {
       const d = new Date(keepRestriction);
       if (!isNaN(d) && d.getTime() < nowTs) keepRestriction = '';
     }
+    if (keepRestriction !== 'PERMANENT' &&
+      (!keepRestriction || new Date(keepRestriction).getTime() < individualRestrictionUntil.getTime())) {
+      keepRestriction = oneMonthRestriction;
+    }
     db.prepare('UPDATE users SET overdue_count = ?, restricted_until = ? WHERE row_id = ?')
       .run(overdueCount, keepRestriction, user.row_id);
   }
 
-  const threshold = settings.blThreshold || 3;
-  if (overdueCount >= threshold) {
+  let globalSuspensionDays = 0;
+  if (settings.overdueGlobalSuspensionEnabled !== false) {
+    globalSuspensionDays = _clampSettingInt(
+      settings.overdueGlobalSuspensionDays,
+      1,
+      365,
+      DEFAULT_SETTINGS.overdueGlobalSuspensionDays
+    );
+    const proposedGlobalUntil = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() + 1 + globalSuspensionDays
+    );
+    const settingsRow = db.prepare('SELECT data_json FROM settings WHERE id = 1').get();
+    const storedSettings = settingsRow ? JSON.parse(settingsRow.data_json) : {};
+    const currentGlobalUntil = Date.parse(storedSettings.overdueLendingSuspendedUntil || '');
+    if (!Number.isFinite(currentGlobalUntil) || currentGlobalUntil < proposedGlobalUntil.getTime()) {
+      storedSettings.overdueLendingSuspendedUntil = proposedGlobalUntil.toISOString();
+      db.prepare(`
+        INSERT INTO settings (id, data_json, updated_at, updated_by) VALUES (1, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json,
+          updated_at = excluded.updated_at, updated_by = excluded.updated_by
+      `).run(
+        JSON.stringify(Object.assign({}, DEFAULT_SETTINGS, storedSettings)),
+        now.toISOString(),
+        '延滞による自動貸出停止'
+      );
+    }
+  }
+
+  let restrictionPeriod = '1か月間';
+  // 延滞回数は累計のまま保持し、しきい値に到達するたびにペナルティを加算する。
+  // 例: しきい値10回なら 10回目で1回目、20回目で2回目のペナルティ。
+  if (overdueCount >= threshold * (penaltyCount + 1)) {
     penaltyCount++;
-    const durationMonths = settings.blDuration || 1;
+    const durationMonths = _clampSettingInt(settings.blDuration, 1, 12, DEFAULT_SETTINGS.blDuration);
     let finalDuration = durationMonths;
     let isPermanent = false;
 
@@ -923,25 +1436,81 @@ function processOverdue(name, email, settings) {
       if (settings.blReoffense === 'permanent') isPermanent = true;
       else finalDuration = durationMonths * 2;
     }
+    restrictionPeriod = isPermanent ? '無期限' : `${finalDuration}か月間`;
 
-    const expiry = new Date();
-    expiry.setMonth(expiry.getMonth() + finalDuration);
+    const expiry = _automaticRestrictionExpiry(now, finalDuration);
     const expiryIso = expiry.toISOString();
 
     db.prepare(`
-      UPDATE users SET overdue_count = 0, penalty_count = ?, restricted_until = ?
+      UPDATE users SET overdue_count = ?, penalty_count = ?, restricted_until = ?
       WHERE row_id = ?
-    `).run(penaltyCount, isPermanent ? 'PERMANENT' : expiryIso, user.row_id);
+    `).run(
+      overdueCount,
+      penaltyCount,
+      isPermanent ? 'PERMANENT' : (new Date(expiryIso).getTime() > Date.parse(oneMonthRestriction) ? expiryIso : oneMonthRestriction),
+      user.row_id
+    );
 
-    addBlacklist({
-      passcode: 'internal',
-      email,
-      name,
-      reason: `無断延滞 ${threshold}回累積による自動登録`,
-      expiry: isPermanent ? 'PERMANENT' : expiryIso,
+    db.prepare(`
+      INSERT INTO blacklist (email, name, reason, created_at, expiry, violations)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      email || '',
+      name || '',
+      `無断延滞 ${overdueCount}回累積による自動登録`,
+      new Date().toISOString(),
+      isPermanent ? 'PERMANENT' : expiryIso,
       penaltyCount
-    });
+    );
   }
+
+  const updatedUser = db.prepare('SELECT restricted_until FROM users WHERE row_id = ?').get(user.row_id);
+  return {
+    restrictedUntil: updatedUser ? updatedUser.restricted_until || '' : '',
+    restrictionPeriod,
+    globalSuspensionDays
+  };
+}
+
+function _getOverdueRestrictionPeriod(user, settings) {
+  if (!user) return '';
+  if (user.restricted_until === 'PERMANENT') return '無期限';
+  const overdueCount = Number(user.overdue_count) || 0;
+  const penaltyCount = Number(user.penalty_count) || 0;
+
+  // ペナルティ未発生なら、延滞1回につき1か月の制限。
+  if (penaltyCount === 0 && overdueCount > 0) return '1か月間';
+
+  const durationMonths = _clampSettingInt(settings.blDuration, 1, 12, DEFAULT_SETTINGS.blDuration);
+  if (penaltyCount > 1 && settings.blReoffense === 'permanent') return '無期限';
+  return `${penaltyCount > 1 ? durationMonths * 2 : durationMonths}か月間`;
+}
+
+function processOverdueLoans(now = new Date()) {
+  const settings = _getSettingsOrThrow();
+  const rows = db.prepare(`
+    SELECT active.*
+    FROM active_loans active
+    INNER JOIN history ON history.id = active.id
+    WHERE active.overdue_processed_at = ''
+  `).all();
+  const dueRows = rows.filter(loan => isOverdueLoan(loan, settings, now));
+  if (!dueRows.length) return { processed: 0 };
+
+  const processedAt = now.toISOString();
+  let processedCount = 0;
+  db.transaction(() => {
+    for (const loan of dueRows) {
+      const current = db.prepare('SELECT overdue_processed_at FROM active_loans WHERE id = ?').get(loan.id);
+      if (!current || current.overdue_processed_at) continue;
+      processOverdue(loan.name, loan.email, settings, now);
+      db.prepare('UPDATE active_loans SET overdue_processed_at = ? WHERE id = ?')
+        .run(processedAt, loan.id);
+      processedCount++;
+    }
+  }).immediate();
+
+  return { processed: processedCount, processedAt };
 }
 
 // 返却期限の算出。ローカルDBの返却記録・貸出状況盤(board-status)-
@@ -980,17 +1549,16 @@ function returnComplete(params = {}) {
   const { loanId } = params;
   if (!loanId) return { success: false, message: '記録IDが不足しています' };
 
-  const loan = db.prepare('SELECT * FROM active_loans WHERE id = ?').get(loanId);
-  if (!loan) return { success: false, message: '貸出記録が見つかりません' };
-
-  const settings = getSettings().settings || DEFAULT_SETTINGS;
+  const settings = _getSettingsOrThrow();
   const now = new Date();
-  if (_isReturnVerificationRequired(loan, settings) && !loan.return_verified_at) {
-    return { success: false, message: '返却前に生年月日による本人確認を完了してください' };
-  }
-  const isLate = isOverdueLoan(loan, settings, now);
 
   const result = db.transaction(() => {
+    const loan = db.prepare('SELECT * FROM active_loans WHERE id = ?').get(loanId);
+    if (!loan) return { success: false, message: '貸出記録が見つかりません' };
+    if (_isReturnVerificationRequired(loan, settings) && !loan.return_verified_at) {
+      return { success: false, message: '返却前に生年月日による本人確認を完了してください' };
+    }
+    const isLate = isOverdueLoan(loan, settings, now);
     const histRow = db.prepare('SELECT rowid FROM history WHERE id = ?').get(loanId);
     if (!histRow) {
       return { success: false, message: '履歴の更新に失敗しました: 履歴シートに対象の行が見つかりません' };
@@ -1001,15 +1569,55 @@ function returnComplete(params = {}) {
 
     db.prepare('DELETE FROM active_loans WHERE id = ?').run(loanId);
 
-    return { success: true, deviceId: loan.device_id, isLate, name: loan.name, email: normalizeEmail(loan.email) };
-  })();
+    let overdueResult = null;
+    if (isLate && (loan.email || loan.name) && !loan.overdue_processed_at) {
+      overdueResult = processOverdue(loan.name, loan.email, settings, now);
+    }
+
+    let restrictedUntil = '';
+    let globalSuspendedUntil = '';
+    let restrictionPeriod = '';
+    let globalSuspensionDays = 0;
+    if (isLate) {
+      const email = normalizeEmail(loan.email);
+      const name = normalizeName(loan.name);
+      const user = (email || name) ? db.prepare('SELECT * FROM users ORDER BY rowid DESC').all().find(row => {
+        const matchesEmail = email && normalizeEmail(row.email) === email;
+        const matchesName = !email && !row.email && name && normalizeName(row.name) === name;
+        return !!(matchesEmail || matchesName);
+      }) : null;
+      restrictedUntil = overdueResult
+        ? overdueResult.restrictedUntil
+        : (user ? user.restricted_until || '' : '');
+      restrictionPeriod = overdueResult
+        ? overdueResult.restrictionPeriod
+        : _getOverdueRestrictionPeriod(user, settings);
+      const currentSettings = _getSettingsOrThrow();
+      globalSuspendedUntil = currentSettings.overdueLendingSuspendedUntil || '';
+      globalSuspensionDays = currentSettings.overdueGlobalSuspensionEnabled === false
+        ? 0
+        : _clampSettingInt(
+          currentSettings.overdueGlobalSuspensionDays,
+          1,
+          365,
+          DEFAULT_SETTINGS.overdueGlobalSuspensionDays
+        );
+    }
+
+    return {
+      success: true,
+      deviceId: loan.device_id,
+      isLate,
+      restrictedUntil,
+      globalSuspendedUntil,
+      restrictionPeriod,
+      globalSuspensionDays,
+      name: loan.name,
+      email: normalizeEmail(loan.email)
+    };
+  }).immediate();
 
   if (!result.success) return result;
-
-  if (isLate && (result.email || result.name)) {
-    try { processOverdue(result.name, result.email, settings); }
-    catch (e) { console.error('[returnComplete] processOverdue エラー: ' + e.message); }
-  }
 
   if (params.isDamaged === true || params.isDamaged === 'true') {
     try { reportFailure({ deviceId: result.deviceId, name: result.name, email: result.email, loanId }); }
@@ -1024,7 +1632,15 @@ function returnComplete(params = {}) {
     isLate: result.isLate
   });
 
-  return { success: true, deviceId: result.deviceId, isLate: result.isLate };
+  return {
+    success: true,
+    deviceId: result.deviceId,
+    isLate: result.isLate,
+    restrictedUntil: result.restrictedUntil,
+    globalSuspendedUntil: result.globalSuspendedUntil,
+    restrictionPeriod: result.restrictionPeriod,
+    globalSuspensionDays: result.globalSuspensionDays
+  };
 }
 
 function getBlacklist() {
@@ -1035,8 +1651,8 @@ function getBlacklist() {
 
   for (const row of rows) {
     if (row.expiry && row.expiry !== 'PERMANENT') {
-      const d = new Date(row.expiry);
-      if (!isNaN(d) && d < now) { expiredIds.push(row.row_id); continue; }
+      const d = _restrictionExpiryDate(row.expiry);
+      if (d && d < now) { expiredIds.push(row.row_id); continue; }
     }
     kept.push(row);
   }
@@ -1174,11 +1790,11 @@ function forceReturnLoan({ id } = {}) {
       `).run(new Date().toISOString(), id);
     } else {
       db.prepare(`
-        INSERT INTO history (id, name, email, device_id, dob, checkout_time, session_id,
+        INSERT INTO history (id, name, grade, class_name, attendance_number, email, device_id, dob, checkout_time, session_id,
           return_time, return_verify_required, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '準備中を管理者が解除')
-      `).run(loan.id, loan.name, loan.email || '', loan.device_id, loan.dob || '',
-        loan.checkout_time, loan.session_id || '', new Date().toISOString(),
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '準備中を管理者が解除')
+      `).run(loan.id, loan.name, loan.grade || '', loan.class_name || '', loan.attendance_number || '',
+        loan.email || '', loan.device_id, loan.dob || '', loan.checkout_time, loan.session_id || '', new Date().toISOString(),
         Number(loan.return_verify_required) === 1 ? 1 : 0);
     }
     db.prepare('DELETE FROM active_loans WHERE id = ?').run(id);
@@ -1190,7 +1806,7 @@ function forceReturnLoan({ id } = {}) {
 
 // 履歴を1件だけ訂正する。誤った氏名・メールアドレス・日時で記録されて
 // しまった場合の修正用。渡されたフィールドだけを更新し、他は変更しない。
-function editHistoryEntry({ id, name, email, deviceId, dob, checkoutTime, returnTime, status } = {}) {
+function editHistoryEntry({ id, name, email, deviceId, dob, grade, className, attendanceNumber, checkoutTime, returnTime, status } = {}) {
   if (!id) return { success: false, message: '記録IDが必要です' };
   if (db.prepare('SELECT 1 FROM active_loans WHERE id = ?').get(id)) {
     return { success: false, message: '貸出中の記録は編集できません。先に返却処理を完了してください' };
@@ -1219,12 +1835,28 @@ function editHistoryEntry({ id, name, email, deviceId, dob, checkoutTime, return
       nextReturnTime = '';
     }
   }
+  let nextAttendanceNumber = row.attendance_number || '';
+  if (attendanceNumber !== undefined) {
+    const rawAttendance = String(attendanceNumber || '').trim();
+    if (!rawAttendance) {
+      nextAttendanceNumber = '';
+    } else {
+      const parsedAttendance = /^\d{1,2}$/.test(rawAttendance) ? Number(rawAttendance) : 0;
+      if (!Number.isInteger(parsedAttendance) || parsedAttendance < 1 || parsedAttendance > 99) {
+        return { success: false, message: '出席番号は1〜99の数字で指定してください' };
+      }
+      nextAttendanceNumber = String(parsedAttendance).padStart(2, '0');
+    }
+  }
 
   const next = {
     name: name !== undefined ? String(name).trim() : row.name,
     email: email !== undefined ? normalizeEmail(email) : row.email,
     device_id: deviceId !== undefined ? String(deviceId).trim() : row.device_id,
     dob: dob !== undefined ? normalizeDob(dob) : row.dob,
+    grade: grade !== undefined ? String(grade).trim() : row.grade || '',
+    class_name: className !== undefined ? String(className).trim() : row.class_name || '',
+    attendance_number: nextAttendanceNumber,
     checkout_time: nextCheckoutTime,
     return_time: nextReturnTime,
     status: status !== undefined ? String(status).trim() : row.status
@@ -1244,10 +1876,11 @@ function editHistoryEntry({ id, name, email, deviceId, dob, checkoutTime, return
   }
 
   db.prepare(`
-    UPDATE history SET name = ?, email = ?, device_id = ?, dob = ?,
+    UPDATE history SET name = ?, email = ?, device_id = ?, dob = ?, grade = ?, class_name = ?, attendance_number = ?,
                         checkout_time = ?, return_time = ?, status = ?
     WHERE id = ?
   `).run(next.name, next.email, next.device_id, next.dob,
+    next.grade, next.class_name, next.attendance_number,
     next.checkout_time, next.return_time, next.status, id);
 
   return { success: true, message: '履歴を更新しました' };
@@ -1348,6 +1981,7 @@ function getEmailQueueStatus() {
 module.exports = {
   ALL_DEVICES,
   DEFAULT_SETTINGS,
+  getCheckoutCutoffMessage,
   verifyPasscodeWithLockout,
   getSettings,
   updateSettings,
@@ -1356,6 +1990,8 @@ module.exports = {
   getFailedDevices,
   getLoans,
   getHistory,
+  getLendingAnalyticsSummary,
+  getGradeClassUsageSummary,
   clearData,
   isBlacklisted,
   checkout,
@@ -1363,9 +1999,11 @@ module.exports = {
   checkoutPrepare,
   checkoutCancel,
   markCheckoutUnlockAuthorized,
+  authorizeReturnUnlock,
   checkoutCommit,
   returnVerify,
   returnComplete,
+  saveUsageRating,
   getLoanDeadline,
   isOverdueLoan,
   getBlacklist,
@@ -1380,5 +2018,6 @@ module.exports = {
   deleteHistoryEntry,
   getUsers,
   updateUser,
-  deleteUser
+  deleteUser,
+  processOverdueLoans
 };

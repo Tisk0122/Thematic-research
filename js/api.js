@@ -1,13 +1,13 @@
 'use strict';
 
-const store = { loans: [], failures: [] };
+const store = { loans: [], failures: [], loansFreshAt: 0 };
 
-// 生徒画面で使う貸出・返却と参照はSQLiteで処理する。
+// 生徒画面で使う貸出・返却と個人情報を除いた参照はSQLiteで処理する。
 // 外部GAS向けクールダウンの対象から分け、GASの4xx応答でローカル操作を止めない。
 const LOCAL_API_ACTIONS = new Set([
-  'getLoans', 'getFailures',
+  'getKioskLoans', 'getKioskFailures',
   'checkoutPrepare', 'checkoutCommit', 'checkoutCancel',
-  'returnVerify', 'returnComplete'
+  'returnVerify', 'returnComplete', 'saveUsageRating'
 ]);
 
 let _gasCooldownUntil = 0;       // この時刻(ms)まで GAS 呼び出しをスキップ
@@ -62,22 +62,57 @@ async function fetchWithRetry(url, options = {}, maxRetries = 3) {
         // 「サーバーにすら届かなかった」のかを正確に区別できる。
         let body = null;
         try { body = await res.clone().json(); } catch (_) { /* JSONでない/読めない場合は無視 */ }
-        const err = new Error((body && body.error) || `HTTP ${res.status}`);
+        const isServerError = res.status >= 500;
+        const err = new Error(!isServerError && body && typeof body.error === 'string'
+          ? body.error
+          : `HTTP ${res.status}`);
         err.status = res.status;
         err.body = body;
+        err.code = body && typeof body.code === 'string' ? body.code : `HTTP_${res.status}`;
         throw err;
       }
       return await res.json();
     } catch (e) {
       lastError = e;
-      if (!retryable && !e.status) {
+      if (!retryable && !(e && e.status)) {
         const uncertainError = new Error('通信結果を確認できませんでした。処理済みの可能性があります。画面を更新して状態を確認してください。');
         uncertainError.cause = e;
         uncertainError.uncertain = true;
         throw uncertainError;
       }
-      if (e.status >= 400 && e.status < 500) throw e; // クライアントエラーはリトライしない
-      if (attempt === maxRetries) throw e;
+      if (e && e.status >= 400 && e.status < 500) throw e; // クライアントエラーはリトライしない
+      if (!retryable || attempt === maxRetries) {
+        if (e && e.name === 'AbortError') {
+          const timeoutError = new Error('サーバーの応答がありません。時間をおいて再度お試しください。');
+          timeoutError.status = 504;
+          timeoutError.code = 'REQUEST_TIMEOUT';
+          timeoutError.cause = e;
+          throw timeoutError;
+        }
+        if (e instanceof SyntaxError) {
+          const responseError = new Error('サーバーから正しい形式の応答を受け取れませんでした。時間をおいて再度お試しください。');
+          responseError.status = 502;
+          responseError.code = 'INVALID_RESPONSE';
+          responseError.cause = e;
+          throw responseError;
+        }
+        if (!e || !e.status) {
+          const networkError = new Error('サーバーに接続できません。ネットワーク接続を確認してください。');
+          networkError.code = 'NETWORK_ERROR';
+          networkError.cause = e;
+          throw networkError;
+        }
+        if (e.status >= 500) {
+          const serviceError = new Error(e.status === 503
+            ? '外部サービスを現在利用できません。しばらくしてから再度お試しください。'
+            : '外部サービスでエラーが発生しました。時間をおいて再度お試しください。');
+          serviceError.status = e.status;
+          serviceError.code = e.code || `HTTP_${e.status}`;
+          serviceError.cause = e;
+          throw serviceError;
+        }
+        throw e;
+      }
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
     }
@@ -149,29 +184,29 @@ async function gasCall(action, params = {}) {
 
 async function localCall(path, options = {}) {
   const url = `${ARDUINO_SERVER}${path}`;
-  const defaultOptions = {
-    method: 'GET',
-    headers: {}
-  };
-
-  // トークンは sessionStorage に統一（localStorage だとキオスク端末に
-  // 管理者権限がタブを閉じても残留してしまうため）。
-  const token = sessionStorage.getItem('admin_token');
-  if (token) {
-    defaultOptions.headers['Authorization'] = `Bearer ${token}`;
-  }
-
-  const mergedOptions = {
-    ...defaultOptions,
-    ...options,
-    headers: { ...defaultOptions.headers, ...options.headers }
-  };
-
-  if (mergedOptions.body && !mergedOptions.headers['Content-Type']) {
-    mergedOptions.headers['Content-Type'] = 'application/json';
-  }
-
   try {
+    const defaultOptions = {
+      method: 'GET',
+      headers: {}
+    };
+
+    // トークンは sessionStorage に統一（localStorage だとキオスク端末に
+    // 管理者権限がタブを閉じても残留してしまうため）。
+    const token = sessionStorage.getItem('admin_token');
+    if (token) {
+      defaultOptions.headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    const mergedOptions = {
+      ...defaultOptions,
+      ...options,
+      headers: { ...defaultOptions.headers, ...options.headers }
+    };
+
+    if (mergedOptions.body && !mergedOptions.headers['Content-Type']) {
+      mergedOptions.headers['Content-Type'] = 'application/json';
+    }
+
     const data = await fetchWithRetry(url, mergedOptions);
     if (typeof _setConnState === 'function') _setConnState('server', true);
     return data;

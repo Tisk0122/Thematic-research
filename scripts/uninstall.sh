@@ -108,6 +108,7 @@ fi
 pkill -f "scripts/board-watch.sh" >/dev/null 2>&1 || true
 pkill -f -- "--user-data-dir=${HOME}/.config/device-lending-board-profile" >/dev/null 2>&1 || true
 rm -rf "${HOME}/.config/device-lending-board-profile" 2>/dev/null || true
+rm -f "${HOME}/.config/device-lending-board-mode" 2>/dev/null || true
 
 AUTOLOGIN_CONF="/etc/lightdm/lightdm.conf.d/60-device-lending-autologin.conf"
 if [ -f "$AUTOLOGIN_CONF" ]; then

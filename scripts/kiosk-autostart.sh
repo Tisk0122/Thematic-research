@@ -1,6 +1,6 @@
 #!/bin/bash
 # ログイン時に自動実行され、サーバーの起動を待ってから
-# ブラウザをキオスク（全画面・操作制限）モードで開く。
+# 生徒画面をメインディスプレイへ配置して全画面で開く。
 # ~/.config/autostart/ の .desktop エントリから呼ばれる想定。
 # 出力はセッションの標準出力へ出る（自動起動時は .desktop 側の
 # StandardOutput、手動実行時は直接ターミナルに表示される）。
@@ -8,6 +8,16 @@ cd "$(dirname "$0")/.."
 PROJECT_DIR="$(pwd)"
 source "${PROJECT_DIR}/scripts/ui-lib.sh"
 ui_header "端末貸出管理システム" "キオスク自動起動"
+
+if command -v systemctl >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then
+  DISPLAY_ENV_VARS=()
+  for _display_env_var in DISPLAY XAUTHORITY XDG_SESSION_TYPE; do
+    [ -n "${!_display_env_var:-}" ] && DISPLAY_ENV_VARS+=("$_display_env_var")
+  done
+  if ! systemctl --user import-environment "${DISPLAY_ENV_VARS[@]}" >/dev/null 2>&1; then
+    warn "X11表示セッションをsystemdユーザー環境へ登録できませんでした。夜間DPMS消灯は利用できない場合があります"
+  fi
+fi
 
 # --- 出力は .desktop 側で logs/kiosk.log にリダイレクトされる
 #（kiosk-autostart.desktop.template の Exec 参照。dls.sh の「ログの表示」
@@ -94,11 +104,27 @@ clear_crash_warning() {
   rm -f "${CRASH_WARNING_FILE}" "${CRASH_EVENTS_FILE}" 2>/dev/null || true
 }
 
-if [ -f "config.env" ]; then
-  set -a
-  source "config.env"
-  set +a
-fi
+normalize_config_env() {
+  local config_file="$1"
+  if [ -f "$config_file" ]; then
+    if grep -q $'\r' "$config_file" 2>/dev/null; then
+      perl -0pi -e 's/\r\n/\n/g; s/\r/\n/g' "$config_file" 2>/dev/null || sed -i 's/\r$//' "$config_file"
+    fi
+    set -a
+    source "$config_file"
+    set +a
+    return 0
+  fi
+
+  if [ -f "${PROJECT_DIR}/config.env.example" ]; then
+    cp "${PROJECT_DIR}/config.env.example" "$config_file"
+    chmod 600 "$config_file"
+    set -a
+    source "$config_file"
+    set +a
+  fi
+}
+normalize_config_env "${PROJECT_DIR}/config.env"
 PORT="${PORT:-3000}"
 URL="http://localhost:${PORT}/"
 
@@ -122,9 +148,22 @@ else
   warn "60秒待ちましたがサーバーの応答が確認できませんでした。キオスク画面は表示を試みます"
 fi
 
-# 画面がスリープ/スクリーンセーバーで消えないようにする
-# （常時掲示するキオスク用途のため）
-xset s off -dpms 2>/dev/null || true
+# 自動スクリーンセーバーを止め、DPMSタイムアウトは無効化する。
+# 夜間に無操作が続いた場合だけ、アプリから明示的にモニターを消灯する。
+xset s off +dpms dpms 0 0 0 2>/dev/null || true
+
+case "${XDG_CURRENT_DESKTOP:-}:${DESKTOP_SESSION:-}" in
+  *Cinnamon*|*cinnamon*)
+    if command -v gsettings >/dev/null 2>&1; then
+      gsettings set org.cinnamon.desktop.screensaver lock-enabled false >> "${KIOSK_LOG_FILE}" 2>&1 || true
+      gsettings set org.cinnamon.desktop.session idle-delay 0 >> "${KIOSK_LOG_FILE}" 2>&1 || true
+      gsettings set org.cinnamon.settings-daemon.plugins.power sleep-display-ac 0 >> "${KIOSK_LOG_FILE}" 2>&1 || true
+      gsettings set org.cinnamon.settings-daemon.plugins.power sleep-display-battery 0 >> "${KIOSK_LOG_FILE}" 2>&1 || true
+    else
+      warn "gsettings が見つからず、Cinnamonの画面電源設定を適用できませんでした"
+    fi
+    ;;
+esac
 
 # デスクトップ環境自体の操作制限は適用しない。パネルや端末、
 # 仮想端末への切り替えは復旧手段として常に利用できる状態にする。
@@ -148,7 +187,7 @@ if [ -z "$BROWSER_BIN" ]; then
   exec bash "${PROJECT_DIR}/scripts/start.sh"
 fi
 
-info "キオスクモードでブラウザを起動しています (${BROWSER_BIN})"
+info "ブラウザをキオスクモードで起動しています (${BROWSER_BIN})"
 
 # キオスク用の起動オプションは lib-kiosk-browser-args.sh に一本化してある
 # （start.sh の手動起動でも同じフラグを使い、挙動がずれないようにするため）。
@@ -186,10 +225,10 @@ esac
 #   - 管理者の終了要求（フラグ） → 再起動せず停止（メンテナンス可能にする）
 # ============================================================================
 launch_browser() {
+  kiosk_launch_browser_on_main "$BROWSER_BIN" "$URL" "DeviceLendingKiosk" >> "${KIOSK_LOG_FILE}" 2>&1
+  local _bpid="$KIOSK_BROWSER_PID"
   # app-guard.sh は「監視対象のキオスクPIDが死ぬと自分も止まる」設計のため、
   # 起動のたびにブラウザの実PIDを渡して新しい監視を立てる。
-  "$BROWSER_BIN" "${KIOSK_CHROME_ARGS[@]}" --app="$URL" &
-  local _bpid=$!
   bash "${PROJECT_DIR}/scripts/app-guard.sh" "$_bpid" >/dev/null 2>&1 &
   echo "キオスク画面を起動しました（PID: ${_bpid}）"
   wait "$_bpid"
@@ -201,10 +240,20 @@ launch_browser() {
 # 検証用の子プロセスは初回起動の直後に1回だけ実行する。
 (
   sleep 3
-  _kiosk_pid="$(pgrep -f -- "app=${URL}" 2>/dev/null | while read -r _p; do
-    _cmdline="$(tr '\0' ' ' < "/proc/${_p}/cmdline" 2>/dev/null)"
-    case "$_cmdline" in *board.html*) continue ;; *) echo "$_p"; break ;; esac
-  done)"
+  for _browser in chromium chromium-browser google-chrome google-chrome-stable firefox; do
+    for _p in $(pgrep -x -- "$_browser" 2>/dev/null || true); do
+      [ -n "$_p" ] || continue
+      [ -r "/proc/${_p}/cmdline" ] || continue
+      _cmdline="$(tr '\0' ' ' < "/proc/${_p}/cmdline" 2>/dev/null || true)"
+      case "$_cmdline" in
+        *board.html*) continue ;;
+      esac
+      if printf '%s' "$_cmdline" | grep -Fq -- "${URL}"; then
+        _kiosk_pid="$_p"
+        break 2
+      fi
+    done
+  done
   if [ -z "$_kiosk_pid" ] || ! kiosk_verify_overscroll_flag "$_kiosk_pid"; then
     echo "  [警告] Chromium に --overscroll-history-navigation=0 が渡っていません。" >&2
     echo "  [警告] 画面の隅をスワイプすると「前のページへ戻る」が動作します。" >&2
@@ -213,6 +262,11 @@ launch_browser() {
 ) >/dev/null 2>&1 &
 
 while :; do
+  if [ -f "${KIOSK_EXIT_FLAG}" ]; then
+    rm -f "${KIOSK_EXIT_FLAG}"
+    info "停止要求を確認したため、キオスク画面を起動しません"
+    break
+  fi
   _SESSION_START=$(date +%s)
   launch_browser
   _SESSION_END=$(date +%s)

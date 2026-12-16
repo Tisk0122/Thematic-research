@@ -15,6 +15,7 @@ const fsp = require('fs').promises;
 const path = require('path');
 const crypto = require('crypto');
 const db = require('./db');
+const { writeJsonAtomically } = require('../lib/atomic-json-file');
 
 const BACKUP_DIR = process.env.LOCAL_DB_BACKUP_DIR || path.join(__dirname, '..', 'data', 'backups');
 const DEFAULT_RETENTION_DAYS = 30;
@@ -23,7 +24,7 @@ const DEFAULT_MAX_BACKUPS = 60; // 日数と件数の両方で上限を掛ける
 // バックアップファイル名の正規表現。
 // - 新形式: 端末貸出バックアップ_自動/手動_2026年09月03日_11時30分00秒.db
 // - 旧形式(互換性維持のため引き続き認識): app-20260903-113000.db
-// このパターンは server.js の /backups/download・/backups のファイル名検証にも
+// このパターンは server.js の /backups のファイル名検証にも
 // 使うため、ここで一元管理し、module.exports で公開する。
 const _JP_BACKUP_RE = /^端末貸出バックアップ_(自動|手動)_\d{4}年\d{2}月\d{2}日_\d{2}時\d{2}分\d{2}秒\.db$/;
 const _OLD_BACKUP_RE = /^app-\d{8}-\d{6}\.db$/;
@@ -66,9 +67,24 @@ function _timestampForFilename(d) {
 // 伴う処理(貸出/返却)と同時に走ると衝突の恐れがある。定期(createBackupJob)と
 // 手動(/backups/run)の両方が連続して起きるのを防ぐ。
 let _backupBusy = false;
-async function runBackup({ kind = 'auto', logger = console } = {}) {
+async function runBackup({ kind = 'auto', logger = console, onResult } = {}) {
+  const reportResult = (outcome) => {
+    if (typeof onResult !== 'function') return;
+    const reportFailure = (error) => {
+      try {
+        logger.warn && logger.warn(`[backup] 分析結果の記録に失敗しました: ${error.message}`);
+      } catch (_) { /* Diagnostics must not affect backup completion. */ }
+    };
+    try {
+      const result = onResult({ kind, outcome });
+      if (result && typeof result.catch === 'function') result.catch(reportFailure);
+    } catch (error) {
+      reportFailure(error);
+    }
+  };
   if (_backupBusy) {
     logger.warn && logger.warn('[backup] バックアップ実行中のため、この呼び出しはスキップしました');
+    reportResult('skipped');
     return { success: false, message: '既にバックアップ実行中のためスキップしました' };
   }
   _backupBusy = true;
@@ -81,15 +97,27 @@ async function runBackup({ kind = 'auto', logger = console } = {}) {
     destPath = path.join(_getBackupsDir(), filename);
 
     await db.backup(destPath);
+    // 作成直後に読み取り専用で開き、SQLite整合性と必須テーブルを確認する。
+    // 容量不足やストレージ異常で「一見成功したが復元できない」バックアップを
+    // 世代として残さないため。
+    _inspectRestoreDatabase(destPath);
 
     logger.info && logger.info(`[backup] DBバックアップを作成しました: ${filename}`);
+    reportResult('success');
     return { success: true, path: destPath, filename };
   } catch (e) {
     // 容量不足などで途中まで書かれた壊れたバックアップを残さない(復元候補や保持件数を汚さないため)
     if (destPath) {
-      try { await fsp.rm(destPath, { force: true }); } catch (_) { /* 削除失敗は無視 */ }
+      try {
+        await fsp.rm(destPath, { force: true });
+      } catch (cleanupError) {
+        if (cleanupError.code !== 'ENOENT') {
+          logger.warn && logger.warn(`[backup] 不完全なバックアップを削除できません: ${destPath} - ${cleanupError.message}`);
+        }
+      }
     }
     logger.warn && logger.warn(`[backup] DBバックアップに失敗しました: ${e.message}`);
+    reportResult('failure');
     return { success: false, message: e.message };
   } finally {
     _backupBusy = false;
@@ -111,7 +139,8 @@ async function _statFilesIn(dir, nameRe) {
   try {
     entries = await fsp.readdir(dir, { withFileTypes: true });
   } catch (e) {
-    return []; // ディレクトリがまだ無い場合は「0件」として扱う
+    if (e.code === 'ENOENT') return []; // ディレクトリがまだ無い場合は「0件」として扱う
+    throw e;
   }
   const files = entries.filter(e => e.isFile() && nameRe.test(e.name));
   const withStats = await Promise.all(files.map(async (e) => {
@@ -120,7 +149,8 @@ async function _statFilesIn(dir, nameRe) {
       const st = await fsp.stat(fullPath);
       return { name: e.name, fullPath, sizeBytes: st.size, mtimeMs: st.mtimeMs, createdAt: new Date(st.mtimeMs).toISOString() };
     } catch (err) {
-      return null;
+      if (err.code === 'ENOENT') return null;
+      throw err;
     }
   }));
   return withStats.filter(Boolean);
@@ -155,15 +185,21 @@ async function _pruneDir(dir, nameRe, { retentionDays, maxBackups, logger, label
     if (idx >= maxBackups || f.mtimeMs < threshold) toDelete.push(f);
   });
 
+  let deleted = 0;
   for (const f of toDelete) {
     try {
       await fsp.unlink(f.fullPath);
+      deleted++;
       logger.info && logger.info(`[backup] 古いバックアップを削除${label ? `(${label})` : ''}: ${f.name}`);
     } catch (e) {
+      if (e.code === 'ENOENT') {
+        deleted++;
+        continue;
+      }
       logger.warn && logger.warn(`[backup] バックアップ削除に失敗${label ? `(${label})` : ''}: ${f.name} - ${e.message}`);
     }
   }
-  return { deleted: toDelete.length, remaining: validStats.length - toDelete.length };
+  return { deleted, remaining: validStats.length - deleted };
 }
 
 // 保持件数・保持日数の両方を超えた古いバックアップを削除する。
@@ -196,19 +232,15 @@ async function pruneOldBackups({ retentionDays = DEFAULT_RETENTION_DAYS, maxBack
 // location:'internal' として一緒に返す(取りこぼしなく、かつどちらの保存先に
 // あるかが管理画面で見分けられるようにするため)。
 async function listBackups() {
-  try {
-    const files = await _statFilesAcross(_getBackupsDir(), BACKUP_DIR, BACKUP_NAME_RE);
-    return files
-      .map(f => {
-        // 新形式のファイル名から自動/手動を抽出。旧形式(app-*.db)では不明扱い。
-        const kindMatch = f.name.match(/^端末貸出バックアップ_(自動|手動)_/);
-        const kind = kindMatch ? (kindMatch[1] === '手動' ? 'manual' : 'auto') : '';
-        return { name: f.name, kind, sizeBytes: f.sizeBytes, createdAt: f.createdAt, location: f.location };
-      })
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  } catch (e) {
-    return [];
-  }
+  const files = await _statFilesAcross(_getBackupsDir(), BACKUP_DIR, BACKUP_NAME_RE);
+  return files
+    .map(f => {
+      // 新形式のファイル名から自動/手動を抽出。旧形式(app-*.db)では不明扱い。
+      const kindMatch = f.name.match(/^端末貸出バックアップ_(自動|手動)_/);
+      const kind = kindMatch ? (kindMatch[1] === '手動' ? 'manual' : 'auto') : '';
+      return { name: f.name, kind, sizeBytes: f.sizeBytes, createdAt: f.createdAt, location: f.location };
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 // name(+location)から実ファイルパスを安全に解決する。
@@ -405,7 +437,7 @@ async function prepareDatabaseRestore(name, location, logger = console) {
 }
 
 // 定期実行ジョブ。書き込みの多い時間帯を避けるため、既定では6時間おき。
-function createBackupJob({ intervalMs = 6 * 60 * 60 * 1000, retentionDays = DEFAULT_RETENTION_DAYS, maxBackups = DEFAULT_MAX_BACKUPS, logger = console } = {}) {
+function createBackupJob({ intervalMs = 6 * 60 * 60 * 1000, retentionDays = DEFAULT_RETENTION_DAYS, maxBackups = DEFAULT_MAX_BACKUPS, logger = console, onResult } = {}) {
   let timer = null;
 
   async function runOnce() {
@@ -413,19 +445,25 @@ function createBackupJob({ intervalMs = 6 * 60 * 60 * 1000, retentionDays = DEFA
     // 同じタイミングで db.backup() が2回走る可能性があった。
     // runBackup 側の実行中ガードがスキップ結果を返すため、ここは素直に
     // 呼び出して失敗時は警告ログだけ出す。
-    const result = await runBackup({ logger });
+    const result = await runBackup({ logger, onResult });
     if (!result.success && result.message === '既にバックアップ実行中のためスキップしました') {
       logger.warn && logger.warn('[backup] 定期バックアップは手動実行と重なったためスキップしました');
     }
     await pruneOldBackups({ retentionDays, maxBackups, logger });
   }
 
+  function runScheduled() {
+    runOnce().catch(e => {
+      logger.error && logger.error(`[backup] 定期処理で予期しないエラーが発生しました: ${e.message}`);
+    });
+  }
+
   function start() {
     if (timer) return;
     // 起動直後は1分待ってから初回実行する(起動処理と競合してディスクI/Oが
     // 重なるのを避けるため)。
-    setTimeout(() => { runOnce(); }, 60 * 1000);
-    timer = setInterval(runOnce, intervalMs);
+    setTimeout(runScheduled, 60 * 1000);
+    timer = setInterval(runScheduled, intervalMs);
     if (timer.unref) timer.unref();
   }
 
@@ -457,13 +495,12 @@ const SETTINGS_BACKUP_NAME_RE = /^設定バックアップ_(自動|手動)_\d{4}
 // kind: 'auto'(設定保存・復元時に自動作成) | 'manual'(管理画面から手動作成)
 async function saveSettingsBackup(data, { kind = 'auto', logger = console } = {}) {
   try {
-    await fsp.mkdir(_getSettingsBackupsDir(), { recursive: true });
     const now = new Date();
     const kindLabel = kind === 'manual' ? '手動' : '自動';
     const filename = `設定バックアップ_${kindLabel}_${_timestampForFilename(now)}.json`;
     const destPath = path.join(_getSettingsBackupsDir(), filename);
 
-    await fsp.writeFile(destPath, JSON.stringify(data, null, 2), 'utf8');
+    await writeJsonAtomically(destPath, data, { logger });
 
     logger.info && logger.info(`[backup] 設定バックアップを作成しました: ${filename}`);
     return { success: true, path: destPath, filename };
@@ -503,23 +540,26 @@ async function pruneOldSettingsBackups({ retentionDays = DEFAULT_SETTINGS_RETENT
 // DBバックアップのlistBackups()と同様、外部ストレージ使用中は内部に残る
 // 移行待ちの設定バックアップも location:'internal' として一緒に返す。
 async function listSettingsBackups() {
-  try {
-    const files = await _statFilesAcross(_getSettingsBackupsDir(), SETTINGS_BACKUP_DIR, SETTINGS_BACKUP_NAME_RE);
-    const withContent = await Promise.all(files.map(async (f) => {
-      const kindMatch = f.name.match(/^設定バックアップ_(自動|手動)_/);
-      const kind = kindMatch ? (kindMatch[1] === '手動' ? 'manual' : 'auto') : '';
-      let content = null;
-      try {
-        content = JSON.parse(await fsp.readFile(f.fullPath, 'utf8'));
-      } catch (parseErr) {
-        content = null; // 壊れているファイルは中身なしとして一覧には出す
-      }
-      return { name: f.name, kind, sizeBytes: f.sizeBytes, createdAt: f.createdAt, location: f.location, content };
-    }));
-    return withContent.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  } catch (e) {
-    return [];
-  }
+  const files = await _statFilesAcross(_getSettingsBackupsDir(), SETTINGS_BACKUP_DIR, SETTINGS_BACKUP_NAME_RE);
+  const withContent = await Promise.all(files.map(async (f) => {
+    const kindMatch = f.name.match(/^設定バックアップ_(自動|手動)_/);
+    const kind = kindMatch ? (kindMatch[1] === '手動' ? 'manual' : 'auto') : '';
+    let raw;
+    try {
+      raw = await fsp.readFile(f.fullPath, 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    let content;
+    try {
+      content = JSON.parse(raw);
+    } catch (_) {
+      content = null; // 壊れているファイルは中身なしとして一覧には出す
+    }
+    return { name: f.name, kind, sizeBytes: f.sizeBytes, createdAt: f.createdAt, location: f.location, content };
+  }));
+  return withContent.filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 // name(+location)から実ファイルパスを安全に解決する。DBバックアップの
@@ -550,5 +590,5 @@ module.exports = {
   setBackupTargetDirs, getBackupDir: _getBackupsDir, getSettingsBackupDir: _getSettingsBackupsDir,
   saveSettingsBackup, pruneOldSettingsBackups, listSettingsBackups, readSettingsBackup, deleteSettingsBackup,
   resolveBackupPath, resolveSettingsBackupPath,
-  SETTINGS_BACKUP_DIR, SETTINGS_BACKUP_NAME_RE
+  SETTINGS_BACKUP_NAME_RE
 };

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://script.google.com https://script.googleusercontent.com; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://script.google.com https://script.googleusercontent.com; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <link rel="icon" href="data:,">
 <title>リモート設定コンソール</title>
@@ -383,6 +383,9 @@ body {
 }
 .field input::placeholder { color: var(--text3); }
 .field .hint { font-size: 11.5px; color: var(--text3); margin-top: 5px; line-height: 1.5; }
+.field-error { display: block; min-height: 0; margin-top: 4px; color: var(--danger); font-size: 11px; line-height: 1.45; }
+.field-error:empty { display: none; }
+.ctrl-wrap [aria-invalid="true"], .structured-field [aria-invalid="true"] { border-color: var(--danger) !important; }
 
 .connect-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 24px; }
 #connect-msg {
@@ -425,6 +428,18 @@ body {
 #pc-banner.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
 #pc-banner.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
 #pc-banner.danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+.live-sync {
+  display: flex; align-items: center; gap: 10px; margin: -8px 0 18px; padding: 10px 13px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface);
+}
+.live-sync-dot { width: 9px; height: 9px; flex: 0 0 9px; border-radius: 50%; background: var(--text3); }
+.live-sync-dot.is-syncing { background: var(--accent); animation: pulse 1.2s ease infinite; }
+.live-sync-dot.is-ok { background: var(--ok); }
+.live-sync-dot.is-error { background: var(--danger); }
+.live-sync-copy { display: grid; gap: 1px; min-width: 0; flex: 1; }
+.live-sync-copy strong { font-size: 12px; font-weight: 700; }
+.live-sync-copy small { color: var(--text3); font-size: 11px; overflow-wrap: anywhere; }
+.live-sync-next { color: var(--text2); font: 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
 .runtime-strip {
   display: flex; align-items: center; gap: 16px; margin: 0 0 26px; padding: 13px 16px;
   border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
@@ -508,6 +523,7 @@ body {
 .section-header {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   margin: 28px 0 14px;
 }
@@ -518,7 +534,7 @@ body {
   letter-spacing: -.02em;
   flex: 1;
 }
-.section-header .section-sub { font-size: 12px; color: var(--text3); font-weight: 500; }
+.section-header .section-sub { font-size: 12px; color: var(--text3); font-weight: 500; white-space: nowrap; }
 
 /* クイック操作グリッド */
 .quick-grid {
@@ -609,6 +625,7 @@ body {
   vertical-align: middle;
   font-size: 13.5px;
 }
+.settings-table td:first-child { white-space: nowrap; }
 .settings-table tr:last-child td { border-bottom: none; }
 .settings-table tr.group-row td {
   background: var(--surface2);
@@ -622,7 +639,8 @@ body {
 .settings-table tr.changed-row td { background: var(--warn-bg); }
 .settings-table tr.changed-row td:first-child { border-left: 3px solid var(--warn); }
 .settings-table .cur-val { color: var(--text2); font-size: 13px; }
-.settings-table .key-label { font-weight: 600; }
+.settings-table .key-label { display: inline-block; font-weight: 600; white-space: nowrap; word-break: keep-all; }
+.settings-table .cur-val { overflow-wrap: anywhere; word-break: normal; }
 
 /* フォームコントロール（テーブル内） */
 .ctrl-wrap select,
@@ -687,6 +705,85 @@ body {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(37,99,235,.12);
 }
+.ctrl-wrap > .structured-source { display: none; }
+.structured-editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; width: 100%; min-width: 0; }
+.structured-help { color: var(--text3); font-size: 11.5px; line-height: 1.5; }
+.pattern-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; width: 100%; min-width: 0; }
+.pattern-card {
+  display: grid; gap: 10px; min-width: 0; padding: 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface2);
+}
+.pattern-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.pattern-card-title { color: var(--text2); font-size: 12px; font-weight: 700; white-space: nowrap; }
+.pattern-fields { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.4fr); gap: 9px 12px; min-width: 0; }
+.structured-field { display: grid; gap: 4px; min-width: 0; }
+.structured-field.template-field { grid-column: 1 / -1; }
+.structured-field > span { color: var(--text2); font-size: 11px; font-weight: 650; white-space: nowrap; }
+.structured-field input,
+.structured-field select {
+  width: 100%; min-width: 0; height: 36px; padding: 0 9px;
+  border: 1px solid var(--border2); border-radius: var(--radius-xs);
+  background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px;
+}
+.structured-field select {
+  position: static; inset: auto; width: 100%; min-width: 0; height: 36px;
+  opacity: 1; pointer-events: auto; appearance: auto; -webkit-appearance: auto;
+}
+.structured-field input:focus,
+.structured-field select:focus {
+  outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-border);
+}
+.ctrl-wrap .structured-field input[type=text],
+.ctrl-wrap .structured-field input[type=number],
+.ctrl-wrap .structured-field select { min-width: 0; max-width: 100%; }
+.structured-field select.admin-select-native {
+  position: absolute; inset: 0; width: 1px; height: 1px; min-width: 0; padding: 0;
+  opacity: 0; pointer-events: none;
+}
+.structured-field .admin-select,
+.structured-field .admin-select-trigger { min-width: 0; }
+.structured-field .admin-select-trigger { height: 36px; background: var(--surface); }
+.pattern-preview { min-height: 18px; color: var(--text3); font-size: 11px; overflow-wrap: anywhere; }
+.duration-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+.duration-field {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  gap: 6px 8px; padding: 9px;
+  border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--surface2);
+}
+.duration-field > label { grid-column: 1 / -1; color: var(--text2); font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+.duration-field input {
+  width: 100%; min-width: 0; height: 38px; padding: 0 10px;
+  border: 1px solid var(--border2); border-radius: 5px; background: var(--surface);
+  color: var(--text); font: inherit; font-size: 14px; font-variant-numeric: tabular-nums;
+  text-align: left; appearance: textfield; -webkit-appearance: none;
+}
+.ctrl-wrap .duration-field input[type=number] { min-width: 0; }
+.duration-field input::-webkit-inner-spin-button,
+.duration-field input::-webkit-outer-spin-button { margin: 0; -webkit-appearance: none; }
+.duration-field input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-border); }
+.duration-field > span { color: var(--text2); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.structured-editor .btn.sm { white-space: nowrap; }
+.special-setting-row > td { padding: 0 !important; border: 0 !important; background: transparent !important; white-space: normal; }
+.settings-table tr.special-setting-row td:first-child { white-space: normal; }
+.special-setting-panel {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; padding: 16px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); box-shadow: var(--shadow-sm);
+}
+.special-setting-row.changed-row .special-setting-panel {
+  border-color: var(--warn-border); background: var(--warn-bg);
+}
+.settings-table tr.invalid-row > td { background: var(--danger-bg); }
+.settings-table tr.special-setting-row.invalid-row .special-setting-panel { border-color: var(--danger-border); background: var(--danger-bg); }
+.edit-feedback { min-width: 0; color: var(--text3); font-size: 11.5px; line-height: 1.5; }
+.edit-feedback.is-error { color: var(--danger); font-weight: 650; }
+.edit-feedback.is-changed { color: var(--warn); font-weight: 650; }
+.special-setting-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
+.special-setting-head > div { min-width: 0; }
+.special-setting-title { color: var(--text); font-size: 14px; font-weight: 750; }
+.special-setting-note { margin-top: 3px; color: var(--text3); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.special-setting-editor { min-width: 0; }
 
 /* 依頼状況テーブル */
 .req-table-wrap {
@@ -738,12 +835,16 @@ body {
 
 /* ── ダイアログ ── */
 dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
   border: 1px solid var(--border);
   border-radius: 18px;
   background: var(--surface);
   color: var(--text);
   padding: 0;
   width: min(560px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
   box-shadow: var(--shadow-lg);
 }
 dialog::backdrop { background: rgba(8,12,20,.6); backdrop-filter: blur(4px); }
@@ -780,6 +881,7 @@ dialog::backdrop { background: rgba(8,12,20,.6); backdrop-filter: blur(4px); }
   gap: 8px;
   flex-wrap: wrap;
 }
+.diff-list li > b { white-space: nowrap; word-break: keep-all; }
 .diff-list .arrow { color: var(--text3); flex-shrink: 0; }
 .diff-list .old { color: var(--text2); text-decoration: line-through; }
 .diff-list .new { color: var(--text); font-weight: 700; }
@@ -891,12 +993,54 @@ footer {
   .toast { max-width: 100%; }
   #top-bar .logo .logo-name { display: none; }
   .runtime-strip { align-items: stretch; flex-direction: column; gap: 10px; }
+  .live-sync { align-items: flex-start; }
+  .live-sync-next { white-space: normal; text-align: right; }
   .runtime-divider { width: auto; height: 1px; }
   .comm-row { grid-template-columns: 58px 55px minmax(0, 1fr); gap: 7px; }
   .comm-result { display: none; }
   .operation-overlay { padding: 12px; }
   .operation-card-head { padding: 16px; }
   .operation-body { padding: 14px 16px 16px; }
+  .pattern-list { grid-template-columns: minmax(0, 1fr); }
+  .pattern-fields { grid-template-columns: minmax(0, 1fr); }
+  .structured-field.template-field { grid-column: 1 / -1; }
+  .duration-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-table-scroll { overflow: visible; }
+  .settings-table,
+  .settings-table tbody { display: block; width: 100%; }
+  .settings-table thead { display: none; }
+  .settings-table tbody { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; padding: 10px; }
+  .settings-table tr.group-row { display: block; }
+  .settings-table tr.group-row td { display: block; }
+  .settings-table tr:not(.group-row) {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--surface); overflow: hidden;
+  }
+  .settings-table tr.changed-row td { background: var(--warn-bg); }
+  .settings-table tr:not(.group-row) td { min-width: 0; padding: 10px; border-bottom: 0; }
+  .settings-table tr:not(.group-row) td:first-child {
+    grid-column: 1 / -1; padding-bottom: 4px; border-bottom: 1px solid var(--border);
+  }
+  .settings-table tr:not(.group-row) td:nth-child(2) { grid-column: 1 / -1; }
+  .settings-table tr.special-setting-row { display: block; width: 100%; min-width: 0; border: 0; background: transparent; overflow: visible; }
+  .settings-table tr.special-setting-row > td { display: block; width: 100%; min-width: 0; padding: 0; }
+  .special-setting-panel { padding: 12px; }
+  .settings-table tr:not(.group-row) td:nth-child(2)::before,
+  .settings-table tr:not(.group-row) td:nth-child(3)::before,
+  .settings-table tr:not(.group-row) td:nth-child(4)::before {
+    display: block; margin-bottom: 4px; color: var(--text3);
+    font-size: 10px; font-weight: 700; white-space: nowrap;
+  }
+  .settings-table tr:not(.group-row) td:nth-child(2)::before { content: '現在の設定'; }
+  .settings-table tr:not(.group-row) td:nth-child(3)::before { content: '変更内容'; }
+  .settings-table tr:not(.group-row) td:nth-child(4)::before { content: '反映方法'; }
+  .duration-field { grid-template-columns: minmax(0, 1fr) auto; }
+}
+@media (max-width: 360px) {
+  #top-bar { gap: 8px; padding-right: 10px; padding-left: 10px; }
+  #top-bar .hdr-right { gap: 6px; }
+  .status-badge { padding-right: 8px; padding-left: 8px; font-size: 11px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
@@ -911,15 +1055,47 @@ footer {
 <body>
 <!-- アイコン(SVG)。絵文字は使わず、ここで定義した線画アイコンを <use href="#i-..."> で表示する -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
-  <symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 2.2L14.6 13.6H1.4z"/><path d="M8 6.6v3.2"/><path d="M8 11.7h.01"/></symbol>
-  <symbol id="i-block" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M3.8 3.8l8.4 8.4"/></symbol>
-  <symbol id="i-check" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M5.2 8.2l2 2 3.6-4"/></symbol>
-  <symbol id="i-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.6V8l2.2 1.4"/></symbol>
-  <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7.4v3.4"/><path d="M8 5.2h.01"/></symbol>
-  <symbol id="i-lock" viewBox="0 0 16 16"><rect x="3.2" y="7" width="9.6" height="6.8" rx="1.4"/><path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/></symbol>
-  <symbol id="i-monitor" viewBox="0 0 16 16"><rect x="1.8" y="2.6" width="12.4" height="8.4" rx="1.2"/><path d="M5.5 14h5M8 11v3"/></symbol>
-  <symbol id="i-activity" viewBox="0 0 16 16"><path d="M1.5 8h3l2-5 3 10 2-5h3"/></symbol>
-  <symbol id="i-radio" viewBox="0 0 16 16"><circle cx="8" cy="8" r="1.5"/><path d="M4.5 4.5a5 5 0 0 0 0 7M11.5 4.5a5 5 0 0 1 0 7M2.5 2.5a8 8 0 0 0 0 11M13.5 2.5a8 8 0 0 1 0 11"/></symbol>
+  <!-- Lucide: triangle-alert -->
+  <symbol id="i-warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/>
+    <path d="M12 9v4"/><path d="M12 17h.01"/>
+  </symbol>
+  <!-- Lucide: ban -->
+  <symbol id="i-block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>
+  </symbol>
+  <!-- Lucide: circle-check -->
+  <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>
+  </symbol>
+  <!-- Lucide: clock -->
+  <symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>
+  </symbol>
+  <!-- Lucide: info -->
+  <symbol id="i-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>
+  </symbol>
+  <!-- Lucide: lock -->
+  <symbol id="i-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <rect width="18" height="11" x="3" y="11" rx="2" ry="2"/>
+    <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+  </symbol>
+  <!-- Lucide: monitor -->
+  <symbol id="i-monitor" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/>
+  </symbol>
+  <!-- Lucide: activity -->
+  <symbol id="i-activity" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>
+  </symbol>
+  <!-- Lucide: wifi (radio waves) -->
+  <symbol id="i-radio" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 20h.01"/>
+    <path d="M8.5 16.5a5 5 0 0 1 7 0"/>
+    <path d="M5 12.5a9 9 0 0 1 14.08 0"/>
+    <path d="M1.42 9a16 16 0 0 1 21.16 0"/>
+  </symbol>
 </svg>
 
 <div id="root">
@@ -951,9 +1127,11 @@ footer {
       </svg>
     </button>
     <button id="lock-btn" class="btn sm ghost hidden" type="button">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-        <rect x="3.5" y="7" width="9" height="7" rx="1.5"/>
-        <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>
+      <svg class="lucide lucide-unplug" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m19 5 3-3" /><path d="m2 22 3-3" />
+        <path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z" />
+        <path d="M7.5 13.5 10 11" /><path d="M10.5 16.5 13 14" />
+        <path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" />
       </svg>
       切断
     </button>
@@ -985,10 +1163,12 @@ footer {
       <div id="drop-zone" class="drop-zone">
         <input id="key-file" type="file" accept=".json,application/json" aria-label="接続設定ファイルを選ぶ">
         <div class="dz-icon">
-          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
-            <path d="M12 2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7z"/>
-            <path d="M12 2v5h5"/>
-            <path d="M8 13h4M10 11v4"/>
+          <!-- Lucide: file-up -->
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/>
+            <path d="M14 2v4a2 2 0 0 0 2 2h4"/>
+            <path d="M12 12v6"/>
+            <path d="m9 15 3-3 3 3"/>
           </svg>
         </div>
         <p id="dz-text"><strong>クリックまたはドラッグ</strong>して<br><span class="mono" style="font-size:12px">remote-settings-key.json</span> を読み込む</p>
@@ -1061,8 +1241,10 @@ footer {
         </div>
       </div>
       <div class="operations-foot">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-          <rect x="3.2" y="7" width="9.6" height="6.8" rx="1.4"/><path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/>
+        <!-- Lucide: shield-check -->
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>
+          <path d="m9 12 2 2 4-4"/>
         </svg>
         <span>操作キー本体はGASに保存されません。切断またはページを閉じると、ブラウザー上のキーを消去します。</span>
       </div>
@@ -1078,6 +1260,14 @@ footer {
         <span class="banner-icon"><svg class="ico" aria-hidden="true"><use href="#i-warn"/></svg></span>
         <span id="pc-banner-text">教室PCと通信しています…</span>
       </div>
+      <section class="live-sync" aria-label="GASデータ取得状況" aria-live="polite">
+        <span id="data-sync-dot" class="live-sync-dot" aria-hidden="true"></span>
+        <span class="live-sync-copy">
+          <strong id="data-sync-label">GASとの接続状態を確認しています</strong>
+          <small id="data-sync-meta">最新データ取得：— ／ 自動更新：15秒ごと</small>
+        </span>
+        <span id="data-sync-next" class="live-sync-next">—</span>
+      </section>
       <section class="runtime-strip" aria-label="処理状況">
         <div class="runtime-item">
           <span class="runtime-mark is-ready"><svg class="ico" aria-hidden="true"><use href="#i-lock"/></svg></span>
@@ -1146,6 +1336,7 @@ footer {
         </div>
         <div class="table-footer">
           <span class="dim" style="font-size:12px">通常は空欄の項目を変更しません（休止終了日は空欄で無期限）</span>
+          <span id="edit-feedback" class="edit-feedback" role="status" aria-live="polite">入力内容を変更すると、ここに確認結果が表示されます。</span>
         </div>
       </div>
 
@@ -1251,13 +1442,21 @@ footer {
   var KEY_RE = /^rsk_[0-9a-f]{64}$/;
   var CONNECT_BUTTON_HTML = '<svg class="ico" aria-hidden="true"><use href="#i-radio"/></svg> 接続して現在の設定を取得';
   var IDLE_LOCK_MS = 10 * 60 * 1000;
-  var REFRESH_MS = 30 * 1000;
+  var REFRESH_MS = 15 * 1000;
   var STALE_CONTACT_MS = 15 * 60 * 1000;
 
   var conn = { url: '', key: '', name: '' };
   var data = null;
   var inputs = {};
+  var structuredInputs = {};
   var refreshTimer = null, idleTimer = null, busy = false;
+  var refreshClockTimer = null;
+  var refreshPromise = null;
+  var lastDataRefreshAt = 0;
+  var nextDataRefreshAt = 0;
+  var dataRefreshState = 'idle';
+  var dataRefreshError = '';
+
   if (window.self !== window.top) $('frame-warning').hidden = false;
   var activeAdminSelect = null;
   var adminSelectSequence = 0;
@@ -1277,9 +1476,49 @@ footer {
     try { localStorage.setItem('admin-theme', theme); } catch (e) {}
   }
 
+  function setDataRefreshStatus(state, message) {
+    dataRefreshState = state;
+    if (state === 'ok') dataRefreshError = '';
+    else if (state === 'error') dataRefreshError = message || '通信に失敗しました';
+    var dot = $('data-sync-dot');
+    if (!dot) return;
+    dot.className = 'live-sync-dot' + (state === 'syncing' ? ' is-syncing' : state === 'ok' ? ' is-ok' : state === 'error' ? ' is-error' : '');
+    $('data-sync-label').textContent = state === 'syncing' ? 'GASから最新データを取得中' :
+      state === 'ok' ? 'GAS接続正常・データ更新済み' :
+      state === 'error' ? '最新データを取得できません' : 'GASとの接続状態を確認しています';
+    updateDataRefreshClock();
+  }
+
+  function updateDataRefreshClock() {
+    if (!$('data-sync-meta')) return;
+    var fetched = lastDataRefreshAt ? clockText(new Date(lastDataRefreshAt)) : '—';
+    var meta = '最新データ取得：' + fetched + ' ／ 自動更新：15秒ごと';
+    if (dataRefreshState === 'error' && dataRefreshError) meta += ' ／ ' + dataRefreshError;
+    $('data-sync-meta').textContent = meta;
+    if (document.hidden) {
+      $('data-sync-next').textContent = 'タブ非表示中';
+    } else if (dataRefreshState === 'syncing') {
+      $('data-sync-next').textContent = '更新中…';
+    } else if (nextDataRefreshAt) {
+      var seconds = Math.max(0, Math.ceil((nextDataRefreshAt - Date.now()) / 1000));
+      $('data-sync-next').textContent = '次回更新まで ' + seconds + '秒';
+    } else {
+      $('data-sync-next').textContent = '自動更新待機中';
+    }
+  }
+
+  function isStatusResponse(value) {
+    return !!value && value.success === true &&
+      value.schema && typeof value.schema === 'object' && !Array.isArray(value.schema) &&
+      value.current && typeof value.current === 'object' && !Array.isArray(value.current) &&
+      Array.isArray(value.requests) &&
+      value.limits && typeof value.limits === 'object' && !Array.isArray(value.limits);
+  }
+
   $('theme-toggle').addEventListener('click', function () {
     applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
   });
+  applyTheme(document.documentElement.getAttribute('data-theme') || 'light');
 
   function closeAdminSelect() {
     if (!activeAdminSelect) return;
@@ -1585,62 +1824,79 @@ footer {
   }
 
   // ── 通信 ──
+  // file:// オリジンの fetch() ではGASの応答をCORSで読み取れないためJSONPを使う。
+  // DNS解決エラーはCORSとは別のネットワーク問題なので、接続先への到達性も必要。
+  var _jsonpSeq = 0;
   function call(action, extra, options) {
     options = options || {};
     var startedAt = Date.now();
-    var communicationFailureLogged = false;
     if (!options.silent) recordCommunication(action, 'active', 'GASへのリクエストを送信しています', '送信中');
-    var ctl = new AbortController();
-    var timer = setTimeout(function () { ctl.abort(); }, 45000);
-    var body = Object.assign({ action: action, key: conn.key }, extra || {});
-    return fetch(conn.url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(body),
-      redirect: 'follow', cache: 'no-store',
-      credentials: 'omit', referrerPolicy: 'no-referrer', signal: ctl.signal
-    }).then(function (res) {
-      if (!options.silent && res.ok) recordCommunication(action, 'active', 'HTTP応答を受信しました', 'HTTP ' + res.status);
-      return res.text().then(function (text) {
-        return { text: text, httpOk: res.ok, status: res.status };
-      });
-    }).then(function (response) {
-      if (!response.httpOk) {
-        communicationFailureLogged = true;
-        var httpMessage = response.status === 404
-          ? 'GASがHTTP 404を返しました。WebアプリURLが正しい /exec URLか、該当GASでWebアプリとしてデプロイ済みか確認してください。コード更新後は「新しいバージョン」をデプロイしてください。'
-          : 'GASがHTTP ' + response.status + 'を返しました。Webアプリの公開設定（全員がアクセス可）とデプロイ状態を確認してください。';
-        if (!options.silent) recordCommunication(action, 'error', 'GAS WebアプリがHTTPエラーを返しました', 'HTTP ' + response.status);
-        throw new Error(httpMessage);
+
+    return new Promise(function (resolve, reject) {
+      var cbName = '_gasCallback' + (++_jsonpSeq);
+      var script = document.createElement('script');
+      var settled = false;
+
+      function cleanup() {
+        delete window[cbName];
+        if (script && script.parentNode) script.parentNode.removeChild(script);
       }
-      var json;
-      try { json = JSON.parse(response.text); } catch (e) {
+
+      function fail(message, logMessage) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanup();
         if (!options.silent) {
-          recordCommunication(action, 'error', '応答をJSONとして解析できませんでした', '解析失敗');
-          communicationFailureLogged = true;
+          recordCommunication(action, 'error', logMessage, ((Date.now() - startedAt) / 1000).toFixed(2) + 's');
         }
-        throw new Error('GASから想定外の応答がありました。WebアプリのURLと公開設定（全員がアクセス可）を確認してください。');
+        reject(new Error(message));
       }
-      if (!options.silent) {
-        var success = response.httpOk && json && json.success === true;
-        var elapsed = ((Date.now() - startedAt) / 1000).toFixed(2) + 's';
-        recordCommunication(action, success ? 'ok' : 'error',
-          success ? 'GASの処理が完了しました' : 'GASが処理を拒否または失敗しました',
-          (response.httpOk ? '完了' : 'HTTP ' + response.status) + ' / ' + elapsed);
-      }
-      return json;
-    }).catch(function (e) {
-      if (!options.silent && !communicationFailureLogged) {
-        var errorMessage = e && e.name === 'AbortError' ? '通信がタイムアウトしました' :
-          e instanceof TypeError ? 'ネットワークまたはGASへの接続に失敗しました' : '通信結果を処理できませんでした';
-        recordCommunication(action, 'error', errorMessage, ((Date.now() - startedAt) / 1000).toFixed(2) + 's');
-        communicationFailureLogged = true;
-      }
-      if (e && e.name === 'AbortError') throw new Error('応答がありませんでした（45秒）。ネットワークを確認してください。');
-      if (e instanceof TypeError) throw new Error('GASに接続できません。ネットワークとURLを確認してください。');
-      throw e;
-    }).then(function (json) { clearTimeout(timer); return json; },
-            function (e) { clearTimeout(timer); throw e; });
+
+      var timer = setTimeout(function () {
+        fail(
+          'GASから応答がありません。ネットワークを確認し、接続できる場合はGASを最新コードで再デプロイしてください。',
+          '45秒以内にJSONP応答がありません（ネットワーク遮断またはGAS未更新）'
+        );
+      }, 45000);
+
+      window[cbName] = function (json) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanup();
+        if (!options.silent) {
+          var success = json && json.success === true;
+          var elapsed = ((Date.now() - startedAt) / 1000).toFixed(2) + 's';
+          recordCommunication(action, success ? 'ok' : 'error',
+            success ? 'GASの処理が完了しました' : 'GASが処理を拒否または失敗しました',
+            '完了 / ' + elapsed);
+        }
+        resolve(json);
+      };
+
+      var body = Object.assign({ action: action, key: conn.key }, extra || {});
+      var qs = 'callback=' + encodeURIComponent(cbName) +
+        '&body=' + encodeURIComponent(JSON.stringify(body)) +
+        '&_=' + Date.now() + '_' + _jsonpSeq;
+      script.referrerPolicy = 'no-referrer';
+      script.src = conn.url + (conn.url.indexOf('?') >= 0 ? '&' : '?') + qs;
+      script.onload = function () {
+        if (!settled) {
+          fail(
+            'GASには接続しましたが、JSONP応答がありません。gas/Code.gs を反映し、Webアプリを新しいバージョンに再デプロイしてください。',
+            'GASの応答にJSONP callbackがありません（Webアプリ未更新の可能性）'
+          );
+        }
+      };
+      script.onerror = function () {
+        fail(
+          'GASの応答を読み込めません。ネットワーク・DNS・プロキシ設定を確認してください。接続できる場合はGASの再デプロイも確認してください。',
+          'GAS応答の読み込みに失敗しました（DNS・ネットワーク・CSPまたはデプロイを確認）'
+        );
+      };
+      document.head.appendChild(script);
+    });
   }
 
   // ── フォーマット ──
@@ -1659,6 +1915,7 @@ footer {
       return Number(v.slice(0, 4)) + '年' + Number(v.slice(5, 7)) + '月' + Number(v.slice(8, 10)) + '日まで';
     }
     if (def.type === 'timeList') return String(v).split(',').join('、');
+    if (def.type === 'stringList') return String(v).split(',').join('、');
     if (def.type === 'emailList') return v ? String(v).split(',').join('、') : '未設定（GASの既定宛先）';
     if (def.type === 'intList') return v.map(function (n, i) { return 'CB-' + ('0' + (i + 1)).slice(-2) + ' ' + n + 'ms'; }).join(' / ');
     if (def.type === 'patternList') {
@@ -1671,6 +1928,13 @@ footer {
   function fmtCurrentVal(key, def) {
     if (data && data.redacted && data.redacted[key]) return '設定済み（値は非表示）';
     return fmtVal(def, data.current[key]);
+  }
+
+  function renderCurrentVal(key, def) {
+    if (data && data.redacted && data.redacted[key]) {
+      return h('span', { class: 'cur-val', text: '設定済み（値は非表示）' });
+    }
+    return h('span', { class: 'cur-val', text: fmtCurrentVal(key, def) });
   }
 
   function stableJson(value) {
@@ -1722,19 +1986,23 @@ footer {
     if (!p) {
       b.className = 'warn';
       setBannerIcon('warn');
-      bt.textContent = '教室PCからまだ連絡がありません。教室PCが起動してネットワークに繋がっているか確認してください（現在値は古い可能性があります）。';
+      bt.textContent = '教室PCとの同期情報がまだありません。教室PCが起動し、ネットワークに接続されているか確認してください。';
     } else if (p.mode === 'off') {
       b.className = 'danger';
       setBannerIcon('block');
       bt.textContent = '教室PCは現在、遠隔からの依頼を受け付けていません（ローカル設定のみで運用中）。依頼しても反映されません。';
+    } else if (!isFinite(Date.parse(p.receivedAt))) {
+      b.className = 'warn';
+      setBannerIcon('warn');
+      bt.textContent = '教室PCの最終同期時刻を確認できません。PCの起動・ネットワーク接続と、GAS側の同期情報を確認してください。';
     } else if (Date.now() - Date.parse(p.receivedAt) > STALE_CONTACT_MS) {
       b.className = 'warn';
       setBannerIcon('warn');
-      bt.textContent = '教室PCからの最後の連絡は ' + fmtTime(p.receivedAt) + '（' + ago(p.receivedAt) + '）です。電源・ネットワークを確認してください。依頼は届き次第、反映されます。';
+      bt.textContent = '教室PCとの最終同期は ' + fmtTime(p.receivedAt) + '（' + ago(p.receivedAt) + '）です。現在、同期が止まっているようです。教室PCの電源・ネットワークを確認してください。同期が再開すると、保留中の依頼が教室PCに届きます。';
     } else {
       b.className = 'ok';
       setBannerIcon('check');
-      bt.textContent = '教室PCと通信できています（最終連絡 ' + ago(p.receivedAt) + '）。' + data.label + ' さんとして接続中。';
+      bt.textContent = '教室PCと同期できています（最終同期 ' + ago(p.receivedAt) + '）。' + String(data.label || conn.name || '利用者') + ' さんとして接続中。';
     }
   }
 
@@ -1745,7 +2013,7 @@ footer {
     var pol = policyOf(key);
     var disabled = pol.kind === 'locked' || pol.kind === 'off';
 
-    return h('div', { class: 'quick-card' }, [
+    return h('div', { class: 'quick-card', 'data-key': key }, [
       h('div', { class: 'qc-head' }, [
         h('span', { class: 'qc-title', text: title })
       ]),
@@ -1790,9 +2058,264 @@ footer {
     ].forEach(function (c) { if (c) g.appendChild(c); });
   }
 
+  function updateQuickDisplays() {
+    if (!data) return;
+    Array.prototype.forEach.call($('quick-grid').querySelectorAll('.quick-card'), function (card) {
+      var key = card.getAttribute('data-key');
+      var def = data.schema[key];
+      if (!def) return;
+      var current = data.current[key];
+      var policy = policyOf(key);
+      var disabled = busy || policy.kind === 'locked' || policy.kind === 'off';
+      var now = card.querySelector('.qc-now');
+      if (now) {
+        clear(now);
+        now.appendChild(document.createTextNode('現在：'));
+        now.appendChild(h('b', { text: fmtVal(def, current) }));
+        now.appendChild(h('span', { class: 'chip ' + policy.cls, text: policy.label }));
+      }
+      var buttons = card.querySelectorAll('.qc-actions button');
+      if (buttons[0]) {
+        buttons[0].disabled = disabled || current === true;
+        buttons[0].className = 'btn ' + (current === true ? '' : 'primary');
+      }
+      if (buttons[1]) {
+        buttons[1].disabled = disabled || current === false;
+        buttons[1].className = 'btn' + (current === false ? ' primary' : '');
+      }
+      var deadline = card.querySelector('input[type="date"]');
+      if (deadline) deadline.min = localDateString();
+    });
+  }
+
+  function updateEditorDisplays() {
+    if (!data) return;
+    Object.keys(data.schema).forEach(function (key) {
+      var def = data.schema[key];
+      var input = inputs[key];
+      if (!input) return;
+      var row = input.closest('tr');
+      if (!row) return;
+      var policy = policyOf(key);
+      if (row.classList.contains('special-setting-row')) {
+        var specialChip = row.querySelector('.special-setting-head .chip');
+        if (specialChip) {
+          specialChip.className = 'chip ' + policy.cls;
+          specialChip.textContent = policy.label;
+        }
+      } else {
+        var currentCell = row.children[1];
+        if (currentCell) {
+          clear(currentCell);
+          currentCell.appendChild(renderCurrentVal(key, def));
+        }
+        var policyCell = row.children[3];
+        if (policyCell) {
+          clear(policyCell);
+          policyCell.appendChild(h('span', { class: 'chip ' + policy.cls, text: policy.label }));
+        }
+      }
+    });
+    $('synced-at').textContent = data.syncedAt ? fmtTime(data.syncedAt) + '（' + ago(data.syncedAt) + '）' : '同期の記録なし';
+    onEdit();
+  }
+
   // ── 設定エディタ ──
+  function createPatternListEditor(def, current, sourceInput) {
+    var patterns = Array.isArray(current) ? current.map(function (pattern) {
+      return {
+        label: pattern.label || '',
+        template: pattern.template || '',
+        length: pattern.length == null ? '' : String(pattern.length),
+        inputType: pattern.inputType || 'digits'
+      };
+    }) : [];
+    if (!patterns.length) patterns.push({ label: '', template: '', length: '4', inputType: 'digits' });
+
+    var list = h('div', { class: 'pattern-list' });
+    var addButton = h('button', {
+      type: 'button',
+      class: 'btn sm',
+      text: '＋ 学年の形式を追加'
+    });
+    var editor = h('div', { class: 'structured-editor' }, [
+      h('p', { class: 'structured-help', text: '学年ごとに入力形式を設定します。メール形式の中の {{input}} が、生徒の入力した番号に置き換わります。最大 ' + def.maxItems + ' 件です。' }),
+      list,
+      addButton
+    ]);
+
+    function sync() {
+      var hasValue = patterns.some(function (pattern) {
+        return pattern.label || pattern.template || pattern.length !== '' || pattern.inputType !== 'digits';
+      });
+      sourceInput.value = hasValue ? JSON.stringify(patterns.map(function (pattern) {
+        return {
+          label: pattern.label.trim(),
+          template: pattern.template.trim(),
+          length: pattern.length === '' ? '' : Number(pattern.length),
+          inputType: pattern.inputType
+        };
+      })) : '';
+      onEdit();
+    }
+
+    function render() {
+      clear(list);
+      patterns.forEach(function (pattern, index) {
+        var label = h('input', {
+          type: 'text', maxlength: '40', autocomplete: 'off',
+          placeholder: '例：1年生', value: pattern.label,
+          'aria-label': '形式 ' + (index + 1) + ' の表示名'
+        });
+        var template = h('input', {
+          type: 'text', maxlength: '254', autocomplete: 'off', spellcheck: 'false',
+          placeholder: '例：2026_6043_{{input}}@school.jp', value: pattern.template,
+          'aria-label': '形式 ' + (index + 1) + ' のメール形式'
+        });
+        var length = h('input', {
+          type: 'number', min: '1', max: '10', step: '1', inputmode: 'numeric',
+          placeholder: '4', value: pattern.length,
+          'aria-label': '形式 ' + (index + 1) + ' の入力文字数'
+        });
+        var inputType = h('select', { 'aria-label': '形式 ' + (index + 1) + ' の入力種別' }, [
+          h('option', { value: 'digits', text: '数字' }),
+          h('option', { value: 'text', text: '文字' })
+        ]);
+        inputType.value = pattern.inputType;
+        var sample = function () {
+          var example = pattern.template.replace('{{input}}', new Array(Math.max(1, Number(pattern.length) || 4) + 1).join(pattern.inputType === 'text' ? 'a' : '1'));
+          preview.textContent = example ? '入力例：' + example : '形式の中に {{input}} を入れてください';
+        };
+        var preview = h('div', { class: 'pattern-preview', 'aria-live': 'polite' });
+        function update() {
+          pattern.label = label.value.trim();
+          pattern.template = template.value.trim();
+          pattern.length = length.value;
+          pattern.inputType = inputType.value;
+          sample();
+          sync();
+        }
+        [label, template, length, inputType].forEach(function (control) {
+          control.addEventListener('input', update);
+          control.addEventListener('change', update);
+        });
+        var remove = h('button', {
+          type: 'button',
+          class: 'btn sm ghost',
+          text: '削除',
+          disabled: patterns.length <= 1,
+          'aria-label': (pattern.label || '形式 ' + (index + 1)) + ' を削除',
+          onclick: function () {
+            if (patterns.length <= 1) return;
+            patterns.splice(index, 1);
+            render();
+            sync();
+          }
+        });
+        var card = h('section', { class: 'pattern-card', 'aria-label': 'メール形式 ' + (index + 1) }, [
+          h('div', { class: 'pattern-card-head' }, [
+            h('span', { class: 'pattern-card-title', text: '形式 ' + (index + 1) }),
+            remove
+          ]),
+          h('div', { class: 'pattern-fields' }, [
+            h('label', { class: 'structured-field' }, [
+              h('span', { text: '表示名・学年' }), label
+            ]),
+            h('label', { class: 'structured-field' }, [
+              h('span', { text: '生徒番号の桁数' }), length
+            ]),
+            h('label', { class: 'structured-field template-field' }, [
+              h('span', { text: 'メールアドレス形式' }), template
+            ]),
+            h('label', { class: 'structured-field' }, [
+              h('span', { text: '番号の入力種別' }), inputType
+            ])
+          ]),
+          preview
+        ]);
+        list.appendChild(card);
+        enhanceAdminSelect(inputType);
+        sample();
+      });
+      addButton.disabled = patterns.length >= def.maxItems;
+    }
+
+    addButton.addEventListener('click', function () {
+      if (patterns.length >= def.maxItems) return;
+      patterns.push({ label: '', template: '', length: '4', inputType: 'digits' });
+      render();
+      sync();
+    });
+    sourceInput.className = 'structured-source';
+    render();
+    return {
+      element: editor,
+      clear: function () {
+        patterns.forEach(function (pattern) {
+          pattern.label = '';
+          pattern.template = '';
+          pattern.length = '';
+          pattern.inputType = 'digits';
+        });
+        render();
+        sourceInput.value = '';
+      }
+    };
+  }
+
+  function createDoorDurationEditor(def, current, sourceInput) {
+    var durations = Array.isArray(current) ? current.slice(0, def.count) : [];
+    while (durations.length < def.count) durations.push('');
+    var fields = [];
+    var grid = h('div', { class: 'duration-grid' });
+    for (var i = 0; i < def.count; i++) {
+      (function (index) {
+        var doorLabel = 'CB-' + ('0' + (index + 1)).slice(-2);
+        var milliseconds = Number(durations[index]);
+        var secondsValue = isFinite(milliseconds) && milliseconds > 0
+          ? String(milliseconds / 1000).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '')
+          : '';
+        var control = h('input', {
+          type: 'number', min: String(def.min / 1000), max: String(def.max / 1000),
+          step: '0.001', inputmode: 'decimal', placeholder: '例：1.2',
+          value: secondsValue, 'aria-label': doorLabel + ' の解錠時間（秒）'
+        });
+        fields.push(control);
+        grid.appendChild(h('div', { class: 'duration-field' }, [
+          h('label', { for: 'door-duration-' + index, text: doorLabel }),
+          control,
+          h('span', { text: '秒' })
+        ]));
+        control.id = 'door-duration-' + index;
+        control.addEventListener('input', sync);
+        control.addEventListener('change', sync);
+      })(i);
+    }
+
+    function sync() {
+      sourceInput.value = fields.map(function (field) {
+        if (field.value.trim() === '') return '';
+        var milliseconds = Number(field.value) * 1000;
+        return isFinite(milliseconds) ? String(Math.round(milliseconds)) : field.value;
+      }).join(',');
+      onEdit();
+    }
+
+    sourceInput.className = 'structured-source';
+    return {
+      element: h('div', { class: 'structured-editor' }, [
+        h('p', { class: 'structured-help', text: '扉ごとに秒で入力します（' + (def.min / 1000) + '〜' + (def.max / 1000) + '秒）。例：1.2秒なら「1.2」と入力します。' }),
+        grid
+      ]),
+      clear: function () {
+        fields.forEach(function (field) { field.value = ''; });
+        sourceInput.value = '';
+      }
+    };
+  }
+
   function renderEditor() {
-    var body = $('edit-body'); clear(body); inputs = {};
+    var body = $('edit-body'); clear(body); inputs = {}; structuredInputs = {};
     var keys = Object.keys(data.schema);
     var lastGroup = null;
     keys.forEach(function (key) {
@@ -1828,23 +2351,23 @@ footer {
           'aria-label': def.label + 'の新しい値'
         });
       } else if (def.type === 'intList') {
-        el = h('input', {
-          type: 'text', inputmode: 'numeric', autocomplete: 'off',
-          placeholder: def.count + '個の値をカンマ区切り（' + def.min + '〜' + def.max + def.unit + '）',
-          title: 'CB-01からCB-' + ('0' + def.count).slice(-2) + 'まで、順番に' + def.count + '個の値を入力してください',
-          'aria-label': def.label + 'の新しい値'
-        });
+        el = h('input', { type: 'text', 'aria-label': def.label + 'の新しい値' });
+        var durationEditor = createDoorDurationEditor(def, data.current[key], el);
+        structuredInputs[key] = durationEditor;
       } else if (def.type === 'patternList') {
-        el = h('textarea', {
-          rows: '4', spellcheck: 'false', autocomplete: 'off',
-          placeholder: '[{"label":"1年生","template":"2026_6043_{{input}}@g.miyazaki-c.ed.jp","length":4,"inputType":"digits"}]',
-          title: '現在の形式をすべて含むJSON配列を入力してください。形式は label, template, length, inputType です。',
-          'aria-label': def.label + 'の新しい値'
-        });
+        el = h('textarea', { 'aria-label': def.label + 'の新しい値' });
+        var patternEditor = createPatternListEditor(def, data.current[key], el);
+        structuredInputs[key] = patternEditor;
       } else if (def.type === 'emailList') {
         el = h('input', {
           type: 'text', inputmode: 'email', autocomplete: 'off',
           placeholder: 'メールアドレス（複数はカンマ区切り。消去は CLEAR）',
+          'aria-label': def.label + 'の新しい値'
+        });
+      } else if (def.type === 'stringList') {
+        el = h('input', {
+          type: 'text', autocomplete: 'off',
+          placeholder: '学級名（複数はカンマ区切り）',
           'aria-label': def.label + 'の新しい値'
         });
       } else {
@@ -1860,16 +2383,39 @@ footer {
       inputs[key] = el;
 
       var pol = policyOf(key);
+      var errorNote = h('small', { class: 'field-error', role: 'status', 'aria-live': 'polite' });
+      el._errorNote = errorNote;
       var ctrl = h('div', { class: 'ctrl-wrap' }, [
         el,
+        structuredInputs[key] ? structuredInputs[key].element : null,
         def.type === 'date' ? h('small', {
           class: 'field-hint',
           text: '空欄にすると無期限で休止します'
-        }) : null
+        }) : null,
+        errorNote
       ]);
+      if (def.type === 'patternList' || def.type === 'intList') {
+        var specialNote = def.type === 'patternList'
+          ? '現在の形式が入力済みです。必要な箇所だけ編集してください。{{input}} は生徒番号に置き換わります。'
+          : '現在の時間が入力済みです。変更する扉だけ秒単位で編集してください（' + (def.min / 1000) + '〜' + (def.max / 1000) + '秒）。';
+        var specialPanel = h('section', { class: 'special-setting-panel', 'aria-labelledby': 'special-setting-' + key }, [
+          h('div', { class: 'special-setting-head' }, [
+            h('div', null, [
+              h('h3', { id: 'special-setting-' + key, class: 'special-setting-title', text: def.label }),
+              h('p', { class: 'special-setting-note', text: specialNote })
+            ]),
+            h('span', { class: 'chip ' + pol.cls, text: pol.label })
+          ]),
+          h('div', { class: 'special-setting-editor' }, [ctrl])
+        ]);
+        body.appendChild(h('tr', { class: 'special-setting-row', 'data-key': key }, [
+          h('td', { colspan: '4' }, [specialPanel])
+        ]));
+        return;
+      }
       var tr = h('tr', { 'data-key': key }, [
         h('td', null, [h('span', { class: 'key-label', text: def.label })]),
-        h('td', null, [h('span', { class: 'cur-val', text: fmtCurrentVal(key, def) })]),
+        h('td', null, [renderCurrentVal(key, def)]),
         h('td', null, [ctrl]),
         h('td', null, [h('span', { class: 'chip ' + pol.cls, text: pol.label })])
       ]);
@@ -1976,22 +2522,52 @@ footer {
         } else {
           v = '';
         }
+      } else if (def.type === 'stringList') {
+        var options = v.split(/[,、\n]+/).map(function (value) { return value.trim(); }).filter(Boolean);
+        var normalizedOptions = options.map(function (value) { return value.toLocaleLowerCase(); });
+        if (!options.length || options.length > def.maxItems || options.some(function (value) { return value.length > 12; }) ||
+            normalizedOptions.some(function (value, index) { return normalizedOptions.indexOf(value) !== index; })) {
+          errors.push(def.label + '：重複のない1〜' + def.maxItems + '件の学級名（各12文字以内）をカンマ区切りで入力してください');
+          return;
+        }
+        v = options.join(',');
       } else if (def.type === 'intList') {
-        var values = v.split(/[,、\s]+/).filter(Boolean).map(Number);
+        var rawValues = v.split(/[,、\s]+/).map(function (value) { return value.trim(); });
+        var values = rawValues.map(Number);
         if (values.length !== def.count || values.some(function (n) {
           return !isFinite(n) || Math.floor(n) !== n || n < def.min || n > def.max;
         })) {
-          errors.push(def.label + '：' + def.count + '個の' + def.min + '〜' + def.max + def.unit + 'の整数を順番に入力してください');
+          errors.push(def.label + '：CB-01〜CB-' + ('0' + def.count).slice(-2) + 'の各時間を' + (def.min / 1000) + '〜' + (def.max / 1000) + '秒で入力してください');
           return;
         }
         v = values;
       } else if (def.type === 'patternList') {
         try { v = JSON.parse(v); } catch (e) {
-          errors.push(def.label + '：JSON配列として入力してください');
+          errors.push(def.label + '：各形式の表示名・メール形式・文字数を入力してください');
           return;
         }
         if (!Array.isArray(v) || v.length < 1 || v.length > def.maxItems) {
-          errors.push(def.label + '：1〜' + def.maxItems + '件の形式を含むJSON配列を入力してください');
+          errors.push(def.label + '：形式は1〜' + def.maxItems + '件で設定してください');
+          return;
+        }
+        var labels = {};
+        var invalidPattern = v.some(function (pattern) {
+          if (!pattern || typeof pattern !== 'object' || Array.isArray(pattern)) return true;
+          var label = String(pattern.label || '').trim();
+          var template = String(pattern.template || '').trim();
+          var length = Number(pattern.length);
+          var type = pattern.inputType;
+          var valid = !!label && label.length <= 40 &&
+            template.length <= 254 && (template.match(/\{\{input\}\}/g) || []).length === 1 &&
+            Number.isInteger(length) && length >= 1 && length <= 10 &&
+            (type === 'digits' || type === 'text') &&
+            /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(template.replace('{{input}}', '1234')) &&
+            !labels[label];
+          if (label) labels[label] = true;
+          return !valid;
+        });
+        if (invalidPattern) {
+          errors.push(def.label + '：表示名は重複不可です。各形式に「{{input}}」を1つ含むメール形式、1〜10文字の入力数、入力種別を設定してください');
           return;
         }
       }
@@ -2016,16 +2592,46 @@ footer {
 
   function onEdit() {
     var c = currentChanges();
+    var errorsByKey = {};
+    c.errors.forEach(function (message) {
+      Object.keys(inputs).some(function (key) {
+        var def = data.schema[key];
+        if (message.indexOf(def.label + '：') === 0) {
+          errorsByKey[key] = message;
+          return true;
+        }
+        return false;
+      });
+    });
     Object.keys(inputs).forEach(function (key) {
-      var tr = inputs[key].closest('tr');
+      var input = inputs[key];
+      var row = input.closest('tr');
       var has = Object.prototype.hasOwnProperty.call(c.changes, key);
-      tr.className = (has && !sameAsCurrent(key, c.changes[key])) ? 'changed-row' : '';
+      var changed = has && !sameAsCurrent(key, c.changes[key]);
+      var message = errorsByKey[key] || '';
+      row.classList.toggle('changed-row', !!changed);
+      row.classList.toggle('invalid-row', !!message);
+      if (message) input.setAttribute('aria-invalid', 'true');
+      else input.removeAttribute('aria-invalid');
+      if (input._errorNote) input._errorNote.textContent = message;
     });
     var n = Object.keys(c.changes).filter(function (k) { return !sameAsCurrent(k, c.changes[k]); }).length;
-    $('review-btn').disabled = n === 0 || busy;
+    $('review-btn').disabled = n === 0 || busy || c.errors.length > 0;
     $('review-btn').innerHTML = n
       ? '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" width="14" height="14"><path d="M2 8h12M10 4l4 4-4 4"/></svg> 変更を確認して依頼… (' + n + '件)'
       : '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" width="14" height="14"><path d="M2 8h12M10 4l4 4-4 4"/></svg> 変更を確認して依頼…';
+    var feedback = $('edit-feedback');
+    if (c.errors.length) {
+      feedback.textContent = c.errors[0] + (c.errors.length > 1 ? ' ほか' + (c.errors.length - 1) + '件あります。' : '');
+      feedback.className = 'edit-feedback is-error';
+    } else if (n) {
+      feedback.textContent = '変更予定：' + n + '件。確認ボタンから内容を確認できます。';
+      feedback.className = 'edit-feedback is-changed';
+    } else {
+      feedback.textContent = busy ? '送信処理中です。' : '変更はありません。';
+      feedback.className = 'edit-feedback';
+    }
+    updateQuickDisplays();
     bump();
   }
 
@@ -2067,7 +2673,7 @@ footer {
   }
 
   // ── 操作 ──
-  function setBusy(b) { busy = b; onEdit(); }
+  function setBusy(b) { busy = b; updateQuickDisplays(); onEdit(); }
 
   function submit(changes, note) {
     setBusy(true);
@@ -2122,10 +2728,18 @@ footer {
     });
   }
 
-  function clearInputs() { Object.keys(inputs).forEach(function (k) { inputs[k].value = ''; }); onEdit(); }
+  function clearInputs() {
+    Object.keys(inputs).forEach(function (key) {
+      if (structuredInputs[key]) structuredInputs[key].clear();
+      else inputs[key].value = '';
+    });
+    onEdit();
+  }
 
   function cancelReq(id) {
+    if (busy) return;
     if (!window.confirm('この依頼を取り消しますか？\n（すでに教室PCで処理済みの場合は取り消せません）')) return;
+    setBusy(true);
     startOperation('依頼の取消を送信', '取消可能かGASで確認し、依頼一覧を更新します。');
     call('remoteSettingsCancel', { id: id }).then(function (res) {
       if (!res.success) throw new Error(res.message);
@@ -2134,26 +2748,52 @@ footer {
     }).then(function (refreshed) {
       finishOperation(true, refreshed === false ? '取消を送信しましたが、一覧の更新に失敗しました。' : '取消処理が完了しました。');
     })
-      .catch(function (e) { toast(e.message, 'error'); finishOperation(false, '取消処理に失敗しました。'); });
+      .catch(function (e) { toast(e.message, 'error'); finishOperation(false, '取消処理に失敗しました。'); })
+      .then(function () { setBusy(false); });
   }
 
   function refresh(full) {
-    return call('remoteSettingsStatus', null, { silent: !full }).then(function (res) {
-      if (!res.success) {
-        if (res.code === 'auth') { lock('操作キーが失効しているため、接続を解除しました。'); return; }
-        throw new Error(res.message || '取得に失敗しました');
+    if (!conn.key) return Promise.resolve(false);
+    if (refreshPromise) {
+      return full ? refreshPromise.then(function () { return conn.key ? refresh(true) : false; }) : refreshPromise;
+    }
+    setDataRefreshStatus('syncing');
+    nextDataRefreshAt = Date.now() + REFRESH_MS;
+    var request = call('remoteSettingsStatus', null, { silent: !full }).then(function (res) {
+      if (!conn.key) return false;
+      if (!res || !res.success) {
+        if (res && res.code === 'auth') {
+          lock('操作キーが失効しているため、接続を解除しました。');
+          return false;
+        }
+        throw new Error(res && res.message ? res.message : '最新データの取得に失敗しました');
+      }
+      if (!isStatusResponse(res)) {
+        throw new Error('GASから受け取ったデータ形式が正しくありません。GASの最新コードとWebアプリのデプロイを確認してください。');
       }
       data = res;
-      renderBanner(); renderRequests();
-      if (full) {
-        var keep = {};
-        Object.keys(inputs).forEach(function (k) { keep[k] = inputs[k].value; });
-        renderQuick(); renderEditor();
-        Object.keys(keep).forEach(function (k) { if (inputs[k]) inputs[k].value = keep[k]; });
-        onEdit();
-      }
+      lastDataRefreshAt = Date.now();
+      nextDataRefreshAt = lastDataRefreshAt + REFRESH_MS;
+      setDataRefreshStatus('ok');
+      renderBanner();
+      updateQuickDisplays();
+      updateEditorDisplays();
+      renderRequests();
+      updateDataRefreshClock();
       return true;
-    }).catch(function (e) { toast(e.message, 'error'); return false; });
+    }).catch(function (e) {
+      if (!conn.key) return false;
+      setDataRefreshStatus('error', e.message);
+      if (full) toast(e.message, 'error');
+      return false;
+    });
+    refreshPromise = request;
+    request.then(function () {
+      if (refreshPromise === request) refreshPromise = null;
+    }, function () {
+      if (refreshPromise === request) refreshPromise = null;
+    });
+    return request;
   }
 
   // ── 接続・切断 ──
@@ -2180,17 +2820,24 @@ footer {
     $('connect-btn').innerHTML = '<span class="spinner"></span> 接続中…';
     var connected = false;
     call('remoteSettingsStatus').then(function (res) {
-      if (!res.success) throw new Error(res.message || '接続できませんでした');
+      if (!res || !res.success) throw new Error(res && res.message ? res.message : '接続できませんでした');
+      if (!isStatusResponse(res)) throw new Error('GASから受け取ったデータ形式が正しくありません。GASの最新コードとWebアプリのデプロイを確認してください。');
       data = res;
+      lastDataRefreshAt = Date.now();
+      nextDataRefreshAt = lastDataRefreshAt + REFRESH_MS;
+      setDataRefreshStatus('ok');
       $('connect-view').style.display = 'none';
       var av = $('app-view');
       av.style.display = 'flex'; av.className = 'visible';
       $('lock-btn').classList.remove('hidden');
       var chip = $('conn-chip');
       chip.className = 'status-badge ok';
-      chip.innerHTML = '<span class="dot"></span><span>接続中：' + res.label + '</span>';
+      clear(chip);
+      chip.appendChild(h('span', { class: 'dot' }));
+      chip.appendChild(h('span', { text: '接続中：' + String(res.label || conn.name || '利用者') }));
       $('op-key').value = ''; $('key-file').value = '';
       renderAll();
+      updateDataRefreshClock();
       startTimers();
       connected = true;
     }).catch(function (e) {
@@ -2204,8 +2851,10 @@ footer {
   }
 
   function lock(reason) {
-    conn = { url: '', key: '', name: '' }; data = null; inputs = {};
-    clearInterval(refreshTimer); clearTimeout(idleTimer);
+    conn = { url: '', key: '', name: '' }; data = null; inputs = {}; structuredInputs = {};
+    clearInterval(refreshTimer); clearInterval(refreshClockTimer); clearTimeout(idleTimer);
+    refreshTimer = null; refreshClockTimer = null; refreshPromise = null;
+    $('op-key').value = ''; $('key-file').value = '';
     var av = $('app-view'); av.style.display = 'none'; av.className = '';
     $('connect-view').style.display = '';
     $('lock-btn').classList.add('hidden');
@@ -2226,8 +2875,21 @@ footer {
   function startTimers() {
     bump();
     clearInterval(refreshTimer);
-    refreshTimer = setInterval(function () { if (!document.hidden && conn.key && !busy) refresh(false); }, REFRESH_MS);
+    clearInterval(refreshClockTimer);
+    refreshTimer = setInterval(function () {
+      if (!document.hidden && conn.key && !busy && !refreshPromise) refresh(false);
+    }, REFRESH_MS);
+    refreshClockTimer = setInterval(updateDataRefreshClock, 1000);
+    updateDataRefreshClock();
   }
+
+  document.addEventListener('visibilitychange', function () {
+    updateDataRefreshClock();
+    if (!document.hidden && conn.key && !busy) refresh(false);
+  });
+  window.addEventListener('online', function () {
+    if (conn.key && !busy) refresh(false);
+  });
 
   // ── ファイルドロップ ──
   var dz = $('drop-zone');
@@ -2238,17 +2900,32 @@ footer {
     rd.onload = function () {
       try {
         var j = JSON.parse(String(rd.result));
-        if (typeof j.gasUrl === 'string') $('gas-url').value = j.gasUrl;
-        if (typeof j.key === 'string') $('op-key').value = j.key;
-        if (typeof j.label === 'string' && !$('op-name').value) $('op-name').value = j.label.slice(0, 40);
-        var ok = GAS_RE.test(j.gasUrl || '');
+        if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('invalid structure');
+        $('gas-url').value = typeof j.gasUrl === 'string' ? j.gasUrl.trim() : '';
+        $('op-key').value = typeof j.key === 'string' ? j.key.trim() : '';
+        if (typeof j.label === 'string' && !$('op-name').value) $('op-name').value = j.label.trim().slice(0, 40);
+        var urlOk = GAS_RE.test($('gas-url').value);
+        var keyOk = KEY_RE.test($('op-key').value);
         dz.classList.add('loaded');
-        $('dz-text').innerHTML = iconSvg('check', 'ico ico-inline') + '<strong>' + f.name + '</strong> を読み込みました' + (ok ? '' : '<br><span style="color:var(--warn)">URLを確認してください</span>');
-        setConnectMsg(ok ? '読み込みました。「接続」を押してください。' : '読み込みましたが、URLが空か正しくありません。URLを入力してください。', ok ? 'info' : 'warn');
-      } catch (e) { setConnectMsg('ファイルを読み込めませんでした（JSON形式ではありません）。', 'error'); }
+        clear($('dz-text'));
+        $('dz-text').appendChild(h('strong', { text: f.name }));
+        $('dz-text').appendChild(document.createTextNode(' を読み込みました'));
+        if (!urlOk || !keyOk) {
+          var detail = h('span', { style: 'color:var(--warn)', text: !urlOk && !keyOk ? 'URLとキーの形式を確認してください' : !urlOk ? 'URLの形式を確認してください' : '操作キーの形式を確認してください' });
+          $('dz-text').appendChild(h('br'));
+          $('dz-text').appendChild(detail);
+          setConnectMsg('ファイルは読み込みましたが、' + (!urlOk && !keyOk ? 'URLと操作キー' : !urlOk ? 'URL' : '操作キー') + 'の形式が正しくありません。内容を確認してください。', 'warn');
+        } else {
+          setConnectMsg('接続設定ファイルを読み込みました。「接続」を押してください。', 'info');
+        }
+      } catch (e) {
+        setConnectMsg('ファイルを読み込めませんでした。JSON形式と gasUrl・key の内容を確認してください。', 'error');
+      }
     };
+    rd.onerror = function () { setConnectMsg('ファイルを読み込めませんでした。別のファイルを選択してください。', 'error'); };
     rd.readAsText(f);
   }
+
   $('key-file').addEventListener('change', function (ev) { loadFile(ev.target.files && ev.target.files[0]); });
   dz.addEventListener('dragover', function (e) { e.preventDefault(); dz.classList.add('over'); });
   dz.addEventListener('dragleave', function () { dz.classList.remove('over'); });
@@ -2270,7 +2947,13 @@ footer {
     });
   });
   ['pointerdown', 'keydown'].forEach(function (ev) { document.addEventListener(ev, bump, true); });
-  window.addEventListener('pagehide', function () { conn.key = ''; });
+  window.addEventListener('pagehide', function () {
+    conn.key = '';
+    $('op-key').value = '';
+    clearInterval(refreshTimer);
+    clearInterval(refreshClockTimer);
+    clearTimeout(idleTimer);
+  });
 
 })();
 </script>

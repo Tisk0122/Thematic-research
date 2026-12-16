@@ -1,0 +1,137 @@
+/* ============================================================
+   管理画面 共通デザインレイヤー
+   画面固有レイアウトは維持し、共通操作部品の振る舞いだけを統一する。
+   ============================================================ */
+
+:where(button, input, select, textarea) { font: inherit; }
+:where(button, input, select, textarea, a, [tabindex]):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+:where(button, input, select, textarea):disabled {
+  cursor: not-allowed;
+}
+
+/* 共通部品のトークンを確実に参照させ、画面ごとの色差を抑える */
+.card,
+.tile,
+.settings-search-result,
+.rs-request-card {
+  border-color: var(--border);
+}
+
+.btn,
+.icon-btn,
+.nav-btn,
+.settings-category-button,
+.docs-copy,
+.filter-date-step {
+  transition-duration: var(--dur-fast);
+  transition-timing-function: var(--ease);
+}
+
+.input,
+.select,
+textarea.input {
+  border-color: var(--border-strong);
+  background-color: var(--surface-sunken);
+  color: var(--text);
+}
+
+.input::placeholder,
+textarea.input::placeholder { color: var(--text-dim); opacity: 1; }
+
+.table-wrap,
+.table-toolbar,
+.pager { border-color: var(--border); }
+.table th.u-text-right,
+.table td.u-text-right { text-align: right; }
+
+/* 一貫したユーティリティ。動的なdisplay/visibility/進捗値はHTML側に残す。 */
+.u-stack-8,
+.u-stack-10,
+.u-stack-12,
+.u-stack-14,
+.u-stack-16 {
+  display: flex;
+  flex-direction: column;
+}
+.u-stack-8 { gap: var(--space-2); }
+.u-stack-10 { gap: var(--space-2-5); }
+.u-stack-12 { gap: var(--space-3); }
+.u-stack-14 { gap: var(--space-3-5); }
+.u-stack-16 { gap: var(--space-4); }
+.u-flex-wrap { flex-wrap: wrap; }
+.u-flex-1 { flex: 1; }
+.u-w-auto { width: auto; }
+.u-text-right { text-align: right; }
+.u-fs-13 { font-size: 13px; }
+.u-fs-16 { font-size: 16px; }
+.u-mt-6 { margin-top: var(--space-1-5); }
+.u-mt-8 { margin-top: var(--space-2); }
+.u-mt-12 { margin-top: var(--space-3); }
+.u-mt-14 { margin-top: var(--space-3-5); }
+.u-mt-16 { margin-top: var(--space-4); }
+.u-mt-20 { margin-top: var(--space-5); }
+.u-mb-8 { margin-bottom: var(--space-2); }
+.u-mb-10 { margin-bottom: var(--space-2-5); }
+.u-mb-14 { margin-bottom: var(--space-3-5); }
+.u-pb-0 { padding-bottom: 0; }
+.u-gap-8 { gap: var(--space-2); }
+.u-max-w-140 { max-width: 140px; }
+.u-max-w-180 { max-width: 180px; }
+.u-max-w-280 { max-width: 280px; }
+.u-max-w-440 { max-width: 440px; }
+.u-width-70 { width: 70px; }
+.u-width-80 { width: 80px; }
+.u-width-86 { width: 86px; }
+.u-width-90 { width: 90px; }
+.u-width-150 { width: 150px; }
+.u-grid-full { grid-column: 1 / -1; }
+.u-inline-wrap-10 { display: flex; align-items: center; gap: var(--space-2-5); flex-wrap: wrap; }
+.u-flex-wrap-gap-14 { display: flex; flex-wrap: wrap; gap: var(--space-3-5); }
+.u-tone-ok { background: var(--ok-dim); color: var(--ok-strong); }
+.u-tone-warn { background: var(--warn-dim); color: var(--warn-strong); }
+.u-tone-danger { background: var(--danger-dim); color: var(--danger-strong); }
+.u-tone-focus { background: var(--focus-dim); color: var(--focus); }
+.u-tone-inuse { background: var(--inuse-dim); color: var(--inuse-strong); }
+.u-tone-neutral { background: var(--surface-sunken); color: var(--text-dim); }
+.u-tone-overdue { background: var(--danger-dim); color: var(--overdue-solid); }
+.u-text-muted { color: var(--text-sub); }
+.u-text-dim { color: var(--text-dim); }
+.u-text-emphasis { font-size: 13px; font-weight: 700; }
+
+/* テーブル列幅は意味を保ったクラスにし、HTMLのインラインCSSから分離 */
+.col-w-8 { width: 8%; }
+.col-w-9 { width: 9%; }
+.col-w-10 { width: 10%; }
+.col-w-11 { width: 11%; }
+.col-w-12 { width: 12%; }
+.col-w-13 { width: 13%; }
+.col-w-14 { width: 14%; }
+.col-w-15 { width: 15%; }
+.col-w-16 { width: 16%; }
+.col-w-17 { width: 17%; }
+.col-w-18 { width: 18%; }
+.col-w-20 { width: 20%; }
+.col-w-21 { width: 21%; }
+.col-w-22 { width: 22%; }
+.col-w-24 { width: 24%; }
+.col-w-27 { width: 27%; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :where(button, input, select, textarea, a, [tabindex]):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}

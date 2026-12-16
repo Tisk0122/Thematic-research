@@ -13,6 +13,7 @@
 #     restart    再起動（停止してから起動）
 #     config     設定の変更（install.sh の設定ウィザードのみ）
 #     status     サーバー／キオスクの状態確認
+#     test       本番端末の安全診断と全自動テスト
 #     logs       ログの表示
 #     uninstall  アンインストール
 #     help       この使い方を表示
@@ -36,6 +37,15 @@ do_setup()    { bash "${PROJECT_DIR}/scripts/install.sh"; }
 do_start()    { bash "${PROJECT_DIR}/scripts/start.sh"; }
 do_stop()     { bash "${PROJECT_DIR}/scripts/stop.sh"; }
 do_config()   { bash "${PROJECT_DIR}/scripts/install.sh" --config-only; }
+do_test() {
+  if ui_is_tty; then
+    if ! ui_yesno "安全診断と全テストを実行しますか？" yes; then
+      info "診断を中止しました"
+      return 0
+    fi
+  fi
+  bash "${PROJECT_DIR}/scripts/production-check.sh"
+}
 do_uninstall(){
   if ui_is_tty; then
     if ui_yesno "本当にアンインストールしますか？（設定とデータは削除されません）" no; then
@@ -156,7 +166,7 @@ do_status() {
 }
 
 # ログ表示の実処理（do_logsから呼ばれる内部関数）
-#   _render_logs <target: server|errwarn|launcher|kiosk|board|systemd|all> <count>
+#   _render_logs <target: server|errwarn|install|launcher|kiosk|board|systemd|all> <count>
 _render_logs() {
   local target="$1" count="${2:-30}"
   local server_log="${PROJECT_DIR}/logs/server.jsonl"
@@ -187,6 +197,7 @@ _render_logs() {
         ui_print_jsonl_tail "$server_log" "$count" "エラー,警告"
       fi
       ;;
+    install) _render_plain_log "${PROJECT_DIR}/logs/install.log" "logs/install.log（セットアップ・npm ci・aptの診断）" "$count" ;;
     launcher) _render_plain_log "${PROJECT_DIR}/logs/launcher.log"    "logs/launcher.log（起動処理の詳細）" "$count" ;;
     kiosk)    _render_plain_log "${PROJECT_DIR}/logs/kiosk.log"       "logs/kiosk.log（キオスク自動起動）" "$count" ;;
     board)    _render_plain_log "${PROJECT_DIR}/logs/board-watch.log" "logs/board-watch.log（サブモニター自動検出）" "$count" ;;
@@ -199,6 +210,7 @@ _render_logs() {
         echo ""
       fi
       for _f in \
+        "${PROJECT_DIR}/logs/install.log|logs/install.log（セットアップ・npm ci・aptの診断）" \
         "${PROJECT_DIR}/logs/launcher.log|logs/launcher.log（起動処理の詳細）" \
         "${PROJECT_DIR}/logs/kiosk.log|logs/kiosk.log（キオスク自動起動）" \
         "${PROJECT_DIR}/logs/board-watch.log|logs/board-watch.log（サブモニター自動検出）" \
@@ -213,7 +225,7 @@ _render_logs() {
   esac
 
   if [ "$_found" -eq 0 ]; then
-    warn "該当するログファイルがまだありません。サーバーを一度起動してください"
+    warn "選択したログファイルはまだありません。セットアップまたはアプリを実行すると、対応するログが作成されます"
   fi
 }
 
@@ -227,6 +239,7 @@ do_logs() {
       ui_clean_opts
       ui_opt "server"   "サーバーログ"                     "起動・貸出・返却・エラー等の動作ログ（logs/server.jsonl）"
       ui_opt "errwarn"  "サーバーログ（エラー・警告のみ）" "動作ログのうち、エラーと警告だけに絞って表示します"
+      ui_opt "install"  "セットアップログ"                 "logs/install.log（apt・npm ci等の失敗原因）"
       ui_opt "launcher" "起動ログ"                         "logs/launcher.log（起動処理の詳細）"
       ui_opt "kiosk"    "キオスクログ"                     "logs/kiosk.log（ログイン時のキオスク自動起動）"
       ui_opt "board"    "サブモニターログ"                 "logs/board-watch.log（拡張ディスプレイの自動検出）"
@@ -235,7 +248,7 @@ do_logs() {
       ui_opt "exit"     "戻る"                             ""
       ui_menu "表示するログを選択してください" "" 0
       case "${UI_RESULT:-}" in
-        server|errwarn|launcher|kiosk|board|systemd|all) _show_target="${UI_RESULT}" ;;
+        server|errwarn|install|launcher|kiosk|board|systemd|all) _show_target="${UI_RESULT}" ;;
         *) return 0 ;;
       esac
 
@@ -273,6 +286,7 @@ do_help() {
   restart    再起動
   config     設定の変更
   status     サーバー／キオスクの状態確認
+  test       本番端末の安全診断と全自動テスト
   logs       ログの表示
   uninstall  アンインストール
   help       この使い方を表示
@@ -294,6 +308,7 @@ case "$CMD" in
   restart)   do_restart; exit 0 ;;
   config)    do_config; exit 0 ;;
   status)    do_status; exit 0 ;;
+  test)      do_test; exit $? ;;
   logs)      do_logs; exit 0 ;;
   uninstall) do_uninstall; exit 0 ;;
   help|-h|--help) do_help; exit 0 ;;
@@ -325,6 +340,7 @@ while :; do
   ui_opt "restart"   "再起動"             "停止してから起動し直します"
   ui_opt "config"    "設定の変更"         "config.env の内容をウィザードで確認・変更します"
   ui_opt "status"    "状態の確認"         "サーバー／キオスク／Arduino の状態を表示します"
+  ui_opt "test"      "安全診断・全テスト" "本番DBやArduinoを変更せず、自動テストと読み取り専用の稼働確認を行います"
   ui_opt "logs"      "ログの表示"         "起動・systemd・キオスクのログを表示します"
   ui_opt "uninstall" "アンインストール"   "システムからアプリを削除します"
   ui_opt "exit"      "終了"               "メニューを終了します"
@@ -336,6 +352,7 @@ while :; do
     restart)   do_restart ;;
     config)    do_config ;;
     status)    do_status ;;
+    test)      do_test ;;
     logs)      do_logs ;;
     uninstall) do_uninstall ;;
     *) break ;;

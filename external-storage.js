@@ -60,7 +60,7 @@ let _lastSelfMountAttemptDev = ''; // 直近で試したデバイス(連打防�
 const _SYSTEM_MOUNTS = new Set([
   '/', '/boot', '/boot/firmware', '/home', '/tmp', '/var', '/usr', '/etc',
   '/proc', '/sys', '/dev', '/run', '/opt', '/sbin', '/bin', '/lib', '/root',
-  '/snap', '/var/run', '/run', '/mnt', '/media'
+  '/snap', '/var/run', '/mnt', '/media'
 ]);
 
 function _isCandidateRoot(mp) {
@@ -196,7 +196,7 @@ async function _lsblkMountpoints({ autoAdopt = false, autoMount = true } = {}) {
   let data;
   try {
     const { stdout } = await execFileP(
-      'lsblk', ['-o', 'NAME,MOUNTPOINTS,TRAN,RM', '-J'], { timeout: 5000 }
+      'lsblk', ['-o', 'NAME,MOUNTPOINTS,TRAN,RM,FSTYPE', '-J'], { timeout: 5000 }
     );
     data = JSON.parse(stdout);
   } catch (e) {
@@ -212,12 +212,13 @@ async function _lsblkMountpoints({ autoAdopt = false, autoMount = true } = {}) {
   // TRAN を見ていたのでは USB/SD のマウントポイントを一切拾えない
   // (sda1 は tran が空のため、そのままでは候補から漏れてしまう)。
   // 親デバイスの TRAN を子へ引き継いで判定する(sda=usb → sda1 も usb 扱い)。
-  function walk(dev, parentTran) {
+  function walk(dev, parentTran, parentRemovable) {
     const tran = ((dev.tran || parentTran) || '').toLowerCase();
+    const removableFlag = dev.rm === true || dev.rm === '1' || parentRemovable;
     const removable = REMOVABLE_TRAN.has(tran)
       // RM(removable flag)が立っているものもリムーバブル扱い。
       // (SDリーダー経由などで tran が取れない環境の保険)
-      || dev.rm === true || dev.rm === '1';
+      || removableFlag;
     const mps = Array.isArray(dev.mountpoints)
       ? dev.mountpoints.filter(Boolean)
       : (dev.mountpoint ? [dev.mountpoint] : []);
@@ -237,9 +238,9 @@ async function _lsblkMountpoints({ autoAdopt = false, autoMount = true } = {}) {
     for (const mp of mps) {
       if (mp && _isCandidateRoot(mp)) out.push({ root: mp, source: 'lsblk' });
     }
-    for (const child of (dev.children || [])) walk(child, tran);
+    for (const child of (dev.children || [])) walk(child, tran, removableFlag);
   }
-  for (const dev of (data.blockdevices || [])) walk(dev, '');
+  for (const dev of (data.blockdevices || [])) walk(dev, '', false);
 
   // --- セルフマウント(OSの自動マウントに頼れない環境向け) ---
   // udisksctl は desktop セッション外でも udisks2 が動いていれば
@@ -252,11 +253,22 @@ async function _lsblkMountpoints({ autoAdopt = false, autoMount = true } = {}) {
       _lastSelfMountAttemptDev = key;
       for (const devPath of unmountedRemovable) {
         try {
-          // --no-block は使わない: マウント完了を待ってから次の検出で
-          // 候補として拾えるようにする。
+          // --no-block は使わない: マウント完了を待ってから候補として拾う。
+          // udisksctl の標準出力は "Mounted ... at <path>." 形式なので、
+          // at 以降をパスとして取り出し、末尾の句点を除く。
           const r = await execFileP('udisksctl', ['mount', '-b', devPath], { timeout: 10000 });
-          const m = /:(.*)$/.exec(String(r.stdout || '').trim());
-          if (m && m[1]) out.push({ root: m[1].trim(), source: 'lsblk' });
+          const m = /\bat\s+(.+)$/.exec(String(r.stdout || '').trim());
+          if (m && m[1]) {
+            const root = m[1].trim().replace(/\.$/, '');
+            if (autoAdopt && _isCandidateRoot(root) && await _isMountPoint(root)) {
+              try {
+                await fsp.writeFile(path.join(root, STORAGE_MARKER), '自動検出対象の管理用媒体です。\n');
+              } catch (e) {
+                // 読み取り専用などでマーカーを設置できない媒体は採用しない。
+              }
+            }
+            out.push({ root, source: 'lsblk' });
+          }
         } catch (e) {
           // udisks2 が無い / polkit で拒否された等。諦めて定期検出に任せる。
         }

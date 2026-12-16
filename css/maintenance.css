@@ -1,51 +1,255 @@
-
-.maintenance-overlay {
+/* 背景は kiosk-background.css の不透明な全画面キャンバスで統一する。
+   キャンバスはアプリ画面より上、各停止オーバーレイより下に重なる。 */
+.system-status-overlay {
   position: fixed;
   inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(20px, 4vw, 56px);
+  background: transparent;
+  line-break: strict;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+.maintenance-overlay {
   z-index: 99999;
-  background: rgba(15, 23, 42, 0.95);
-  backdrop-filter: blur(20px);
+}
+
+.lending-suspended-overlay {
+  z-index: 99998;
+}
+
+.lending-suspended-overlay.no-returnable-loans .system-status-card {
+  grid-template-columns: minmax(0, 1fr);
+  width: min(100%, 760px);
+}
+
+.lending-suspended-overlay.no-returnable-loans .system-status-side {
+  display: none;
+}
+
+.arduino-down-overlay {
+  z-index: 999000;
+}
+
+.system-status-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(330px, .88fr);
+  width: min(100%, 1040px);
+  max-height: min(620px, calc(100dvh - 64px));
+  overflow: auto;
+  border: 1px solid rgba(255, 255, 255, .72);
+  border-radius: 28px;
+  background: var(--surface, #fff);
+  box-shadow: 0 32px 90px rgba(2, 6, 23, .3);
+  text-align: left;
+  animation: status-card-in .28s cubic-bezier(.2, .8, .2, 1) both;
+}
+
+@keyframes status-card-in {
+  from { opacity: 0; transform: translateY(10px) scale(.99); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.system-status-main {
   display: flex;
-  align-items: center;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
   justify-content: center;
-  padding: 24px;
+  padding: clamp(34px, 5vw, 64px);
 }
 
-.maintenance-card {
-  background: var(--surface);
-  border-radius: 32px;
-  padding: 48px 32px;
-  text-align: center;
-  max-width: 480px;
-  width: 100%;
-  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
-  border: 1px solid var(--gray-200);
+.system-status-icon {
+  display: grid;
+  width: 76px;
+  height: 76px;
+  place-items: center;
+  margin-bottom: 32px;
+  border: 1px solid currentColor;
+  border-radius: 22px;
 }
 
-.maintenance-icon {
-  width: 96px;
-  height: 96px;
-  background: var(--amber-bg);
-  color: var(--amber);
-  border-radius: 24px;
-  display: flex;
+.system-status-icon--maintenance {
+  border-color: #f3d9a8;
+  background: #fff7e8;
+  color: #b66b08;
+}
+
+.system-status-icon--suspended {
+  border-color: #f4dfb4;
+  background: #fff8e9;
+  color: #a96305;
+}
+
+.system-status-icon--offline {
+  border-color: #ffd1d1;
+  background: #fff0f0;
+  color: #c33b45;
+}
+
+.system-status-eyebrow {
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  margin: 0 auto 32px;
-}
-
-.maintenance-title {
-  font-size: 24px;
-  font-weight: 800;
-  color: var(--gray-900);
+  gap: 9px;
   margin-bottom: 16px;
+  color: #64748b;
+  font-size: 13px;
+  font-weight: 750;
+  letter-spacing: .045em;
 }
 
-.maintenance-msg {
-  font-size: 16px;
-  color: var(--gray-600);
-  line-height: 1.6;
+.system-status-eyebrow--amber { color: #9a5a08; }
+.system-status-eyebrow--red { color: #a92d3a; }
+
+.system-status-dot {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: #64748b;
+  box-shadow: 0 0 0 4px #eef2f6;
 }
+
+.system-status-eyebrow--amber .system-status-dot {
+  background: #d58a21;
+  box-shadow: 0 0 0 4px #fff3dc;
+}
+
+.system-status-eyebrow--red .system-status-dot {
+  background: #d74a52;
+  box-shadow: 0 0 0 4px #ffeded;
+  animation: status-dot-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes status-dot-pulse {
+  50% { box-shadow: 0 0 0 7px rgba(215, 74, 82, .08); }
+}
+
+.system-status-title {
+  max-width: 590px;
+  margin: 0 0 16px;
+  color: var(--gray-900, #172033);
+  font-size: clamp(27px, 2.4vw, 32px);
+  font-weight: 800;
+  letter-spacing: -.035em;
+  line-height: 1.22;
+  text-wrap: pretty;
+}
+
+.system-status-message {
+  max-width: 570px;
+  margin: 0;
+  color: var(--gray-600, #586579);
+  font-size: 17px;
+  line-height: 1.85;
+  text-wrap: pretty;
+}
+
+/* 文単位で改行する。日本語は語中でも折り返されるため、1366×768 の
+   カード幅で「通常どおり」などが途中で割れないよう、文ごとに行を分ける。 */
+.system-status-line {
+  display: block;
+}
+
+.system-status-detail strong,
+.system-status-detail small,
+.system-status-side-label,
+.system-status-note,
+.lending-suspended-return-btn {
+  line-break: strict;
+  word-break: normal;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-wrap: pretty;
+}
+
+.system-status-side {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 40px;
+  border-left: 1px solid #e8edf3;
+  background: #f8fafc;
+}
+
+.system-status-side--action {
+  background: #f8fbf8;
+}
+
+.system-status-side-label {
+  margin-bottom: 22px;
+  color: #68768a;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: .1em;
+}
+
+.system-status-detail {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.system-status-detail-icon {
+  display: grid;
+  width: 42px;
+  height: 42px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 13px;
+  background: #e9eef5;
+  color: #43536a;
+}
+
+.system-status-detail-icon--green {
+  background: #e6f4eb;
+  color: #23764a;
+}
+
+.system-status-detail-icon--red {
+  background: #ffebeb;
+  color: #bb3944;
+}
+
+.system-status-detail strong,
+.system-status-detail small {
+  display: block;
+}
+
+.system-status-detail strong {
+  padding-top: 2px;
+  color: #202c3d;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.5;
+}
+
+.system-status-detail small {
+  margin-top: 6px;
+  color: #64748b;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.system-status-note {
+  margin-top: 26px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: #eef2f6;
+  color: #586579;
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.system-status-note--alert {
+  background: #fff0ef;
+  color: #9f343d;
+}
+
+.lending-suspended-eyebrow { display: none; }
 
 .action-card.disabled {
   opacity: 0.6;
@@ -55,167 +259,113 @@
 }
 
 .suspended-badge {
+  margin-bottom: 8px;
+  padding: 4px 12px;
+  border-radius: 100px;
   background: var(--red);
   color: white;
   font-size: 12px;
   font-weight: 800;
-  padding: 4px 12px;
-  border-radius: 100px;
-  margin-bottom: 8px;
-}
-
-.lending-suspended-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 99998;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgba(15, 23, 42, 0.92);
-  backdrop-filter: blur(18px);
-}
-
-.lending-suspended-card {
-  width: 100%;
-  max-width: 480px;
-  padding: 40px 32px 32px;
-  border: 1px solid var(--amber-border, var(--gray-200));
-  border-radius: 28px;
-  background: var(--surface);
-  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
-  text-align: center;
-}
-
-.lending-suspended-icon {
-  display: flex;
-  width: 84px;
-  height: 84px;
-  align-items: center;
-  justify-content: center;
-  margin: 0 auto 20px;
-  border-radius: 22px;
-  background: var(--amber-bg);
-  color: var(--amber);
-}
-
-.lending-suspended-eyebrow {
-  margin-bottom: 8px;
-  color: var(--amber);
-  font-size: 12px;
-  font-weight: 800;
-  letter-spacing: 0.12em;
 }
 
 .lending-suspended-return-btn {
-  display: block;
+  display: flex;
   width: 100%;
-  min-height: 50px;
-  margin-top: 24px;
+  min-height: 54px;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 28px;
   border: 0;
   border-radius: 14px;
-  background: var(--primary, #2563eb);
   color: #fff;
   font: inherit;
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 800;
   cursor: pointer;
-}
-
-.lending-suspended-return-btn:focus-visible {
-  outline: 3px solid var(--amber);
-  outline-offset: 3px;
-}
-
-.lending-suspended-note {
-  margin-top: 12px;
-  color: var(--gray-600);
-  font-size: 12px;
-}
-
-/* ============================================================
-   Arduino切断時のシステム停止画面
-   ------------------------------------------------------------
-   施錠装置(Arduino)との通信が切れている間、生徒がそれと気づかずに
-   貸出・返却を試みて中途半端な状態になるのを防ぐため、全画面で
-   操作を止め、原因をはっきり伝える。z-indexはメンテナンス画面より
-   さらに手前（ハードウェア障害は計画メンテナンスより緊急度が高いため）。
-   管理者認証ダイアログ(#admin-pw-dialog)だけは、このオーバーレイの
-   さらに手前に表示されるよう別途 z-index を上げてあるので、
-   「管理者の方はこちら」から常に管理画面へ抜けられる。
-   ============================================================ */
-.arduino-down-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 999000;
-  background: rgba(69, 10, 10, 0.97);
-  backdrop-filter: blur(20px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-
-.arduino-down-card {
-  background: var(--surface);
-  border-radius: 32px;
-  padding: 48px 32px;
-  text-align: center;
-  max-width: 480px;
-  width: 100%;
-  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
-  border: 1px solid var(--red-border);
-}
-
-.arduino-down-icon {
-  width: 96px;
-  height: 96px;
-  background: var(--red-lt);
-  color: var(--red);
-  border-radius: 24px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin: 0 auto 32px;
-  animation: arduino-down-icon-pulse 1.8s ease-in-out infinite;
-}
-
-@keyframes arduino-down-icon-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.55; }
-}
-
-.arduino-down-title {
-  font-size: 24px;
-  font-weight: 800;
-  color: var(--gray-900);
-  margin-bottom: 16px;
-}
-
-.arduino-down-msg {
-  font-size: 16px;
-  color: var(--gray-600);
-  line-height: 1.7;
-}
-
-.arduino-down-admin-btn {
-  margin-top: 32px;
-  width: 100%;
-  height: 48px;
-  border-radius: 14px;
-  background: var(--gray-100);
-  color: var(--gray-700);
-  font-size: 14px;
-  font-weight: 700;
-  border: 1px solid var(--gray-200);
-  cursor: pointer;
-  font-family: inherit;
+  transition: transform .16s ease, box-shadow .16s ease, background .16s ease;
   -webkit-tap-highlight-color: transparent;
 }
 
-.arduino-down-admin-btn:active {
-  background: var(--gray-200);
+.lending-suspended-return-btn {
+  background: #23764a;
+  box-shadow: 0 8px 18px rgba(35, 118, 74, .16);
+}
+
+.lending-suspended-return-btn:active {
+  transform: translateY(1px);
+}
+
+.lending-suspended-return-btn:focus-visible {
+  outline: 3px solid #2563eb;
+  outline-offset: 3px;
+}
+
+.lending-suspended-return-btn:disabled {
+  background: #94a3b8;
+  box-shadow: none;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.lending-suspended-note {
+  margin-top: 14px;
+  color: #68768a;
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
+}
+
+@media (max-width: 760px) {
+  .system-status-overlay {
+    align-items: flex-start;
+    overflow-y: auto;
+    padding: 16px;
+  }
+
+  .system-status-card {
+    grid-template-columns: minmax(0, 1fr);
+    max-height: none;
+    margin: auto 0;
+    border-radius: 22px;
+  }
+
+  .system-status-main {
+    padding: 28px 26px 24px;
+  }
+
+  .system-status-icon {
+    width: 62px;
+    height: 62px;
+    margin-bottom: 24px;
+    border-radius: 18px;
+  }
+
+  .system-status-icon svg { width: 42px; height: 42px; }
+  .system-status-title { font-size: clamp(25px, 7vw, 34px); }
+  .system-status-message { font-size: 15px; }
+
+  .system-status-side {
+    padding: 24px 26px 26px;
+    border-top: 1px solid #e8edf3;
+    border-left: 0;
+  }
+
+  .system-status-side-label { margin-bottom: 16px; }
+  .system-status-note { margin-top: 18px; }
+  .lending-suspended-return-btn { margin-top: 22px; }
+}
+
+@media (max-height: 600px) and (min-width: 761px) {
+  .system-status-overlay { padding: 18px; }
+  .system-status-card { max-height: calc(100dvh - 36px); }
+  .system-status-main { padding: 28px 40px; }
+  .system-status-icon { width: 60px; height: 60px; margin-bottom: 20px; }
+  .system-status-side { padding: 28px; }
+  .system-status-note { margin-top: 16px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .arduino-down-icon { animation: none; }}
+  .system-status-card { animation: none; }
+  .system-status-eyebrow--red .system-status-dot { animation: none; }
+}

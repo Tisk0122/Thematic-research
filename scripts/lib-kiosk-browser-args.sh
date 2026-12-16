@@ -1,11 +1,11 @@
 #!/bin/bash
-# 端末貸出管理システム: Chrome/Chromiumをキオスク（全画面・操作制限）モードで
-# 起動する際の共通オプション。
+# 端末貸出管理システム: Chrome/Chromiumをキオスクモードで起動する際の共通オプション。
 #
 # kiosk-autostart.sh（ログイン時の自動起動）と start.sh（デスクトップアイコン／
 # ターミナルからの手動起動）の両方から source して使う。
-# 2箇所に別々にフラグを書くと片方だけ更新し忘れて挙動がずれる
-# （＝手動起動だけ全画面にならない、等）事故が起きるため、ここに一本化する。
+# ブラウザの起動方法が手動起動と自動起動で異ならないよう、共通の表示オプションを
+# ここに一本化する。キオスクモードで上端スワイプ時の全画面終了UIを抑止し、
+# メイン画面へ配置して表示する。
 # 注意: 以前ここには --use-fake-ui-for-media-stream を含めていたが、これは
 # Chromium側で「危険なコマンドラインフラグ」として明示的に警告対象に
 # 登録されているフラグで、付与すると常に
@@ -39,22 +39,74 @@ KIOSK_CHROME_ARGS=(
   --no-first-run
 )
 
-# --kiosk を除いたもの。board-watch.sh（拡張ディスプレイへの表示）専用。
-# --kiosk は「起動時点でフルスクリーン化」をウィンドウマネージャに要求するが、
-# 環境によってはこの要求が --window-position/--window-size より優先されて
-# しまい、指定した拡張ディスプレイではなくメイン（プライマリ）側でフル
-# スクリーン化されてしまうことがある（＝拡張ディスプレイ自体は正しく拡張
-# 表示になるのに、ボード画面はそこに現れない）。そのため board-watch.sh では
-# 一旦 --kiosk 無しで指定位置・指定サイズのウィンドウとして開き、実際に
-# そのモニター上へ配置されたのを確認してから、xdotoolでF11相当のフル
-# スクリーン切り替えを送ってその場でフルスクリーン化する2段階方式を取る。
-# KIOSK_CHROME_ARGS 本体を直接編集すれば、こちらにも自動的に反映される。
-KIOSK_CHROME_ARGS_NO_KIOSK=()
-for _kiosk_arg in "${KIOSK_CHROME_ARGS[@]}"; do
-  [ "$_kiosk_arg" = "--kiosk" ] && continue
-  KIOSK_CHROME_ARGS_NO_KIOSK+=("$_kiosk_arg")
-done
-unset _kiosk_arg
+# サブ画面のボードは、配置してからウィンドウマネージャ経由で全画面化する。
+# --kiosk は起動直後にメイン画面を占有するため、ボード側では使用しない。
+KIOSK_CHROME_ARGS_NO_KIOSK=(
+  --noerrdialogs
+  --disable-infobars
+  --disable-session-crashed-bubble
+  --disable-pinch
+  --overscroll-history-navigation=0
+  --autoplay-policy=no-user-gesture-required
+  --disable-dev-tools
+  --disable-translate
+  --disable-features=TranslateUI,TouchpadOverscrollHistoryNavigation
+  --disable-component-update
+  --no-first-run
+)
+
+source "$(dirname "${BASH_SOURCE[0]}")/lib-display-mode.sh"
+
+kiosk_launch_browser_on_main() {
+  local browser="$1" url="$2" window_class="${3:-DeviceLendingKiosk}"
+  local outputs main_output geometry width height x y window_id tries
+  outputs="$(list_display_outputs)"
+  main_output="$(pick_main_output "$outputs")"
+  geometry="$(get_output_geometry "$outputs" "$main_output")"
+
+  if [[ "$geometry" =~ ^([0-9]+)x([0-9]+)([+-][0-9]+)([+-][0-9]+)$ ]] &&
+      { command -v xdotool >/dev/null 2>&1 || command -v wmctrl >/dev/null 2>&1; }; then
+    width="${BASH_REMATCH[1]}"
+    height="${BASH_REMATCH[2]}"
+    x="${BASH_REMATCH[3]#+}"
+    y="${BASH_REMATCH[4]#+}"
+    nohup "$browser" "${KIOSK_CHROME_ARGS[@]}" \
+      --class="$window_class" \
+      --window-position="${x},${y}" \
+      --window-size="${width},${height}" \
+      --app="$url" &
+  else
+    printf '  [警告] メイン画面またはウィンドウ配置ツールを確認できません。Chromiumのキオスクモードで起動します\n'
+    nohup "$browser" "${KIOSK_CHROME_ARGS[@]}" --class="$window_class" "$url" &
+  fi
+  KIOSK_BROWSER_PID=$!
+
+  if [[ "$geometry" =~ ^([0-9]+)x([0-9]+)([+-][0-9]+)([+-][0-9]+)$ ]] &&
+      { command -v xdotool >/dev/null 2>&1 || command -v wmctrl >/dev/null 2>&1; }; then
+    window_id=""
+    tries=0
+    while [ "$tries" -lt 30 ]; do
+      window_id="$(find_window_by_class "$window_class" 2>/dev/null || true)"
+      if [ -n "$window_id" ]; then
+        if place_board_window "$window_id" "$geometry"; then
+          printf 'キオスク画面をメイン画面（%s / %s）へ配置しました\n' "$main_output" "$geometry"
+        else
+          if set_window_fullscreen "$window_id"; then
+            printf '  [警告] キオスク画面をメイン画面（%s）へ配置できませんでした。全画面表示を維持します\n' "$main_output"
+          else
+            printf '  [警告] キオスク画面をメイン画面（%s）へ配置・全画面化できませんでした\n' "$main_output"
+          fi
+        fi
+        break
+      fi
+      sleep 0.2
+      tries=$((tries + 1))
+    done
+    if [ -z "$window_id" ]; then
+      printf '  [警告] キオスク画面のウィンドウを特定できませんでした。メイン画面への配置を確認してください\n'
+    fi
+  fi
+}
 
 # ---------------------------------------------------------------------------
 # 起動直前に「画面端スワイプでの履歴ナビ」を念のため二重で封じる

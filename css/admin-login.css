@@ -1,6 +1,59 @@
 /* ============================================================
    ログイン / ロック画面
    ============================================================ */
+#admin-auth-pending {
+  position: fixed;
+  inset: 0;
+  z-index: 1000001;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 14px;
+  padding: 24px;
+  background: var(--bg);
+  color: var(--text-sub);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.6;
+  text-align: center;
+}
+
+.auth-pending-spinner {
+  width: 30px;
+  height: 30px;
+  border: 3px solid var(--border-strong);
+  border-top-color: var(--ok-strong);
+  border-radius: 50%;
+  animation: auth-pending-spin .8s linear infinite;
+}
+
+@keyframes auth-pending-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .auth-pending-spinner {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .auth-pending-spinner {
+    border-color: ButtonText;
+    border-top-color: Highlight;
+  }
+}
+
+body[data-auth-state="checking"] .shell,
+body[data-auth-state="login"] .shell {
+  visibility: hidden;
+}
+
+body[data-auth-state="login"] #admin-auth-pending,
+body[data-auth-state="authenticated"] #admin-auth-pending {
+  display: none;
+}
+
 #login-screen {
   position: fixed;
   inset: 0;
@@ -23,7 +76,7 @@
   display: grid;
   place-items: center;
   padding: 20px;
-  background: rgba(10, 15, 12, 0.76);
+  background: var(--overlay-backdrop);
 }
 
 .initial-password-panel {
@@ -135,53 +188,46 @@
   transition: background .3s ease, border-color .3s ease, transform .25s ease;
 }
 
-/* シャックル（鍵のツル部分）は左下を支点に開閉できるよう分離してある */
+/* シャックル（鍵のツル部分）：ボディ左端・下辺を支点に開閉 */
 .lock-shackle {
   transform-box: fill-box;
-  transform-origin: 4% 100%;
-  transition: transform .45s cubic-bezier(.34, 1.56, .64, 1);
+  transform-origin: 0% 100%;
+  transition: transform .4s cubic-bezier(.34, 1.3, .64, 1);
 }
 
 .lock-check {
   opacity: 0;
-  stroke-dasharray: 11;
-  stroke-dashoffset: 11;
+  stroke-dasharray: 12;
+  stroke-dashoffset: 12;
+  transition: opacity .15s ease, stroke-dashoffset .35s ease .18s;
 }
 
-/* ---- パスワード不一致：本体ごと小さくウィンス ---- */
+/* ---- パスワード不一致：横にガタガタ震えるシェイク ---- */
 .login-mark.is-error {
-  animation: lock-wince .42s ease;
+  animation: lock-shake .4s ease;
   border-color: var(--danger-border);
   color: var(--danger-strong);
 }
 
-@keyframes lock-wince {
-  20% {
-    transform: rotate(-6deg);
-  }
-
-  50% {
-    transform: rotate(5deg);
-  }
-
-  75% {
-    transform: rotate(-3deg);
-  }
-
-  100% {
-    transform: rotate(0);
-  }
+@keyframes lock-shake {
+  0%   { transform: translateX(0); }
+  15%  { transform: translateX(-5px); }
+  35%  { transform: translateX(5px); }
+  55%  { transform: translateX(-4px); }
+  75%  { transform: translateX(3px); }
+  90%  { transform: translateX(-1px); }
+  100% { transform: translateX(0); }
 }
 
-/* ---- 認証成功：鍵が開いてチェックが描かれる ---- */
+/* ---- 認証成功：シャックルが左上に開き、チェックが描かれる ---- */
 .login-mark.is-success {
   background: var(--ok-dim);
   border-color: var(--ok-strong);
-  transform: scale(1.08);
+  transform: scale(1.06);
 }
 
 .login-mark.is-success .lock-shackle {
-  transform: rotate(-38deg) translate(-1.5px, -0.5px);
+  transform: rotate(-28deg) translateY(-2px);
 }
 
 .login-mark.is-success .lock-check {
@@ -214,13 +260,20 @@
     animation: none;
   }
 
+  .lock-shackle {
+    transition-duration: .01ms;
+  }
+
+  .lock-check {
+    transition-duration: .01ms;
+  }
+
   .login-mark.is-success .lock-check {
-  opacity: 1;
-  stroke-dashoffset: 0;
     animation: none;
     opacity: 1;
     stroke-dashoffset: 0;
-  }}
+  }
+}
 
 .login-heading {
   text-align: center;
@@ -240,6 +293,24 @@
 .pin-dots {
   display: flex;
   gap: 9px;
+}
+
+.login-password-input {
+  width: 100%;
+  min-height: 44px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  text-align: center;
+}
+
+.login-password-input:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .pin-dots.is-shake {
@@ -358,8 +429,14 @@
   color: var(--text-sub);
 }
 
-.login-exit-fs {
+.login-board-return {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
   margin-top: -8px;
+  min-height: 44px;
+  padding: 8px 12px;
   background: none;
   border: none;
   font-family: inherit;
@@ -369,4 +446,9 @@
   cursor: pointer;
   text-decoration: underline;
   -webkit-tap-highlight-color: transparent;
+}
+
+.login-board-return:focus-visible {
+  outline: 2px solid var(--ok-strong);
+  outline-offset: 3px;
 }

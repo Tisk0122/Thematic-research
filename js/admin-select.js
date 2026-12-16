@@ -27,6 +27,13 @@
   function enhance(select) {
     if (select.classList.contains('cs-native')) return; // 二重初期化防止
     const uid = 'cs' + (++uidSeq);
+    const associatedLabel = select.labels && select.labels.length
+      ? Array.from(select.labels).map(item => {
+        const clone = item.cloneNode(true);
+        clone.querySelectorAll('select, input, textarea, button').forEach(control => control.remove());
+        return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+      }).filter(Boolean).join(' ')
+      : '';
 
     // --- 元のselectは値の入れ物として残し、見た目だけ隠す ---
     select.classList.add('cs-native');
@@ -42,9 +49,22 @@
     const trigger = document.createElement('button');
     trigger.type = 'button';
     trigger.className = 'cs-trigger';
-    if (select.disabled) trigger.disabled = true;
+    trigger.setAttribute('role', 'combobox');
     trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-autocomplete', 'none');
     trigger.setAttribute('aria-expanded', 'false');
+    if (select.hasAttribute('aria-label')) {
+      trigger.setAttribute('aria-label', select.getAttribute('aria-label'));
+    } else if (select.hasAttribute('aria-labelledby')) {
+      trigger.setAttribute('aria-labelledby', select.getAttribute('aria-labelledby'));
+    } else if (associatedLabel) {
+      trigger.setAttribute('aria-label', associatedLabel);
+    }
+    ['aria-describedby', 'title'].forEach(attr => {
+      if (select.hasAttribute(attr)) trigger.setAttribute(attr, select.getAttribute(attr));
+    });
+    if (select.required) trigger.setAttribute('aria-required', 'true');
+    if (select.getAttribute('aria-invalid') === 'true') trigger.setAttribute('aria-invalid', 'true');
     trigger.innerHTML =
       '<span class="cs-trigger-label"></span>' +
       '<svg class="cs-arrow" width="10" height="6" viewBox="0 0 10 6" fill="none" aria-hidden="true">' +
@@ -62,6 +82,8 @@
     let optionEls = [];
     let activeIndex = -1;
     let isOpen = false;
+    let typeaheadBuffer = '';
+    let typeaheadTimer = null;
 
     // --- select.value への外部からの代入も見た目に反映させる ---
     const nativeValueDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
@@ -82,6 +104,27 @@
       const disabled = select.disabled || opts.length === 0;
       trigger.disabled = disabled;
       trigger.classList.toggle('is-disabled', disabled);
+      trigger.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+      if (select.required) trigger.setAttribute('aria-required', 'true');
+      else trigger.removeAttribute('aria-required');
+      if (select.getAttribute('aria-invalid') === 'true') trigger.setAttribute('aria-invalid', 'true');
+      else trigger.removeAttribute('aria-invalid');
+      const ariaLabel = select.getAttribute('aria-label');
+      const ariaLabelledby = select.getAttribute('aria-labelledby');
+      if (ariaLabel) trigger.setAttribute('aria-label', ariaLabel);
+      else if (ariaLabelledby) {
+        trigger.removeAttribute('aria-label');
+        trigger.setAttribute('aria-labelledby', ariaLabelledby);
+      } else if (associatedLabel) {
+        trigger.removeAttribute('aria-labelledby');
+        trigger.setAttribute('aria-label', associatedLabel);
+      }
+      const describedBy = select.getAttribute('aria-describedby');
+      if (describedBy) trigger.setAttribute('aria-describedby', describedBy);
+      else trigger.removeAttribute('aria-describedby');
+      const title = select.getAttribute('title');
+      if (title) trigger.setAttribute('title', title);
+      else trigger.removeAttribute('title');
     }
 
     function buildPanel() {
@@ -99,9 +142,9 @@
           item.classList.add('is-disabled');
           item.setAttribute('aria-disabled', 'true');
         }
+        item.setAttribute('aria-selected', i === select.selectedIndex ? 'true' : 'false');
         if (i === select.selectedIndex) {
           item.classList.add('is-selected');
-          item.setAttribute('aria-selected', 'true');
           const ns = 'http://www.w3.org/2000/svg';
           const svg = document.createElementNS(ns, 'svg');
           svg.setAttribute('class', 'cs-check');
@@ -140,9 +183,25 @@
       select.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
-    function setActive(i) {
+    function findEnabledIndex(start, delta) {
+      if (!optionEls.length) return -1;
+      const direction = delta < 0 ? -1 : 1;
+      let idx = Math.max(0, Math.min(start, optionEls.length - 1));
+      for (let n = 0; n < optionEls.length; n++) {
+        if (!optionEls[idx].classList.contains('is-disabled')) return idx;
+        idx = (idx + direction + optionEls.length) % optionEls.length;
+      }
+      return -1;
+    }
+
+    function setActive(i, direction = 1) {
       if (!optionEls.length) return;
-      const idx = Math.max(0, Math.min(i, optionEls.length - 1));
+      const idx = findEnabledIndex(i, direction);
+      if (idx < 0) {
+        activeIndex = -1;
+        trigger.removeAttribute('aria-activedescendant');
+        return;
+      }
       activeIndex = idx;
       optionEls.forEach((el, j) => el.classList.toggle('is-active', j === idx));
       trigger.setAttribute('aria-activedescendant', optionEls[idx].id);
@@ -151,12 +210,11 @@
 
     function moveActive(delta) {
       if (!optionEls.length) return;
-      let idx = activeIndex < 0 ? select.selectedIndex : activeIndex;
-      for (let n = 0; n < optionEls.length; n++) {
-        idx = (idx + delta + optionEls.length) % optionEls.length;
-        if (!optionEls[idx].classList.contains('is-disabled')) break;
-      }
-      setActive(idx);
+      const base = activeIndex < 0 ? select.selectedIndex : activeIndex;
+      const start = base < 0 ? (delta > 0 ? 0 : optionEls.length - 1)
+        : (base + delta + optionEls.length) % optionEls.length;
+      const idx = findEnabledIndex(start, delta);
+      if (idx >= 0) setActive(idx);
     }
 
     function place() {
@@ -226,6 +284,8 @@
       window.removeEventListener('resize', onReposition);
       window.removeEventListener('scroll', onReposition, true);
       if (closeActive === close) closeActive = null;
+      if (typeaheadTimer) { clearTimeout(typeaheadTimer); typeaheadTimer = null; }
+      typeaheadBuffer = '';
       setTimeout(() => { if (!isOpen) panel.style.display = 'none'; }, 160);
     }
 
@@ -262,10 +322,33 @@
           if (isOpen) { e.preventDefault(); setActive(0); }
           break;
         case 'End':
-          if (isOpen) { e.preventDefault(); setActive(optionEls.length - 1); }
+          if (isOpen) { e.preventDefault(); setActive(optionEls.length - 1, -1); }
           break;
+        default: {
+          if (e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && !isOpen) open();
+          if (e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && isOpen) {
+            typeaheadBuffer += e.key.toLocaleLowerCase();
+            if (typeaheadTimer) clearTimeout(typeaheadTimer);
+            typeaheadTimer = setTimeout(() => { typeaheadBuffer = ''; typeaheadTimer = null; }, 700);
+            const start = activeIndex >= 0 ? activeIndex + 1 : Math.max(0, select.selectedIndex + 1);
+            for (let offset = 0; offset < optionEls.length; offset++) {
+              const index = (start + offset) % optionEls.length;
+              const optionText = (select.options[index].textContent || '').trim().toLocaleLowerCase();
+              if (!optionEls[index].classList.contains('is-disabled') && optionText.startsWith(typeaheadBuffer)) {
+                e.preventDefault();
+                setActive(index);
+                break;
+              }
+            }
+          }
+          break;
+        }
       }
     });
+
+    // value変更・フォームリセットもトリガー表示へ反映。
+    select.addEventListener('change', syncLabel);
+    if (select.form) select.form.addEventListener('reset', () => requestAnimationFrame(syncLabel));
 
     // select.innerHTML の書き換え（動的な選択肢差し替え）を検知
     const mo = new MutationObserver(() => {
@@ -277,7 +360,12 @@
       syncLabel();
       if (isOpen) buildPanel();
     });
-    mo.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled'] });
+    mo.observe(select, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['disabled', 'selected', 'label', 'required', 'aria-label', 'aria-labelledby', 'aria-describedby', 'aria-invalid', 'title']
+    });
 
     syncLabel();
   }

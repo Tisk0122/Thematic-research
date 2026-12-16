@@ -186,6 +186,22 @@ test('lending: editHistoryEntry は status を許可値に限定する', () => {
 // ------------------------------------------------------------
 const SERVER = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
 
+test('server: startup logger colors initialize before SYNC_TOKEN can report a warning', () => {
+  assert.ok(SERVER.indexOf('const COLORS = {') < SERVER.indexOf('const SYNC_TOKEN ='),
+    'slog の色定数は初期化時の警告コールバックより先に初期化される');
+});
+
+test('server: POST /api/gas rejects malformed JSON and missing actions with 400', () => {
+  const start = SERVER.indexOf("if (method === 'POST' && url.pathname === '/api/gas')");
+  const end = SERVER.indexOf("if (method === 'GET' && url.pathname === '/api/security-status')", start);
+  assert.ok(start !== -1 && end > start, 'POST /api/gas route should exist');
+  const route = SERVER.slice(start, end);
+  assert.match(route, /JSON\.parse\(body\)[\s\S]{0,180}status: 400|return json\(res, 400/);
+  assert.match(route, /Array\.isArray\(parsedBody\)/);
+  assert.match(route, /if \(!action\.trim\(\)\) return json\(res, 400/);
+  assert.doesNotMatch(route, /catch \(_\) \{\s*\}/);
+});
+
 test('server: /api/gas で本物の ADMIN_PASSWORD を GAS へ送らない（固定プロキシパスコード）', () => {
   // プロキシ用パスコード定数が定義され、注入は固定値のみになっていること
   assert.ok(/const GAS_PROXY_PASSCODE\s*=/.test(SERVER), 'GAS_PROXY_PASSCODE 定数が必要');
@@ -227,6 +243,94 @@ test('server: POST /api/gas はローカル未対応（GAS転送）アクショ�
     '非ローカルアクションはセッション必須のガードが必要');
 });
 
+test('privacy: 全件読み取りは GET/POST とも管理者専用で、キオスク読取は明示フィールドだけ', () => {
+  const getStart = SERVER.indexOf('const GAS_SAFE_GET_ACTIONS = new Set([');
+  const getEnd = SERVER.indexOf(']);', getStart);
+  assert.ok(getStart !== -1 && getEnd !== -1, '公開GETアクション一覧が必要');
+  const publicGetActions = SERVER.slice(getStart, getEnd);
+  for (const action of ['getKioskLoans', 'getKioskFailures', 'getAvailableDevice']) {
+    assert.ok(publicGetActions.includes(`'${action}'`), `${action} はキオスク用GETで許可`);
+  }
+  for (const action of ['getLoans', 'getHistory', 'getBlacklist', 'getFailures', 'getUsers']) {
+    assert.ok(!publicGetActions.includes(`'${action}'`), `${action} は未認証GETで拒否`);
+    assert.ok(SERVER.includes(`'${action}'`), `${action} は管理者読取対象に含まれる`);
+  }
+  assert.ok(SERVER.includes('ADMIN_READ_ACTIONS.has(action) && !sessionOk'),
+    '未認証POSTも全件読み取りを拒否');
+
+  const kioskStart = SERVER.indexOf("if (action === 'getKioskLoans')");
+  const kioskEnd = SERVER.indexOf('const fn = LDB[action];', kioskStart);
+  const kioskProjectors = SERVER.slice(kioskStart, kioskEnd);
+  for (const field of ['id: loan.id', 'deviceId: loan.deviceId', "name: loan.name || ''", 'maskedEmail: maskKioskEmail(loan.email)', "checkoutTime: loan.checkoutTime || ''", 'unlockAuthorized:', 'isPrepared:', 'returnVerifyRequired:']) {
+    assert.ok(kioskProjectors.includes(field), `${field} を返却用貸出項目として保持`);
+  }
+  assert.ok(!kioskProjectors.includes('email: loan.email'), '返却一覧APIは完全なメールアドレスを返さない');
+  assert.ok(SERVER.includes('function maskKioskEmail(email)'));
+  assert.ok(kioskProjectors.includes("failure.status === '故障中'"));
+  assert.ok(kioskProjectors.includes("{ deviceId: failure.deviceId, status: '故障中' }"));
+  assert.ok(SERVER.includes("!sessionVerified && action === 'returnVerify'"),
+    '未認証returnVerify応答は個人情報を除去');
+});
+
+test('privacy: 返却一覧と貸出ボードは必要最小限の個人情報だけを表示する', () => {
+  const APP = fs.readFileSync(path.join(__dirname, '..', 'js', 'app.js'), 'utf8');
+  const API = fs.readFileSync(path.join(__dirname, '..', 'js', 'api.js'), 'utf8');
+  const syncStart = APP.indexOf('async function syncLoans()');
+  const syncEnd = APP.indexOf('\nasync function goToCheckout()', syncStart);
+  const sync = APP.slice(syncStart, syncEnd);
+  assert.ok(sync.includes("gasCall('getKioskLoans')"));
+  assert.ok(sync.includes("gasCall('getKioskFailures')"));
+  const localApiStart = API.indexOf('const LOCAL_API_ACTIONS = new Set([');
+  const localApiEnd = API.indexOf(']);', localApiStart);
+  const localApiActions = API.slice(localApiStart, localApiEnd);
+  assert.ok(localApiActions.includes("'getKioskLoans'"));
+  assert.ok(localApiActions.includes("'getKioskFailures'"));
+  assert.ok(!localApiActions.includes("'getLoans'"));
+  assert.ok(!localApiActions.includes("'getFailures'"));
+  assert.ok(sync.includes('_projectKioskLoans(cachedLoans.data)'));
+  assert.ok(sync.includes('_projectKioskFailures(cachedFailures.data)'));
+
+  const projectStart = APP.indexOf('function _projectKioskLoans(');
+  const projectEnd = APP.indexOf('\nasync function syncLoans()', projectStart);
+  const projectors = APP.slice(projectStart, projectEnd);
+  for (const field of ['id: loan.id', 'deviceId: loan.deviceId', 'name:', 'maskedEmail:', 'checkoutTime:', 'unlockAuthorized:', 'isPrepared:', 'returnVerifyRequired:']) {
+    assert.ok(projectors.includes(field), `${field} を返却一覧用キャッシュに保持`);
+  }
+  assert.ok(projectors.includes("typeof loan.maskedEmail === 'string'"));
+  assert.ok(!projectors.includes('email: loan.email'), '完全なメールアドレスをキオスクに保持しない');
+  assert.ok(APP.includes('${escHtml(l.name || \'貸出中\')}'), '返却一覧にエスケープした利用者名を表示する');
+  assert.ok(APP.includes('escHtml(l.maskedEmail)'), '返却一覧にマスク済みメールを表示する');
+  assert.ok(APP.includes('class="loan-checkout-time"'), '返却一覧で貸出日時をメールアドレスの下に表示する');
+  assert.ok(APP.includes('貸出記録の確定待ち（返却時に復旧します）'), '記録未確定の貸出を返却一覧で案内する');
+  assert.ok(APP.includes('_renderReturnListUnavailable(container)'), '取得失敗を貸出なしと誤表示しない');
+  assert.ok(projectors.includes("{ deviceId: failure.deviceId, status: '故障中' }"));
+  const queueStart = APP.indexOf('function _readPendingReturns()');
+  const queueEnd = APP.indexOf('\nfunction _writePendingReturns(queue)', queueStart);
+  const queueProjection = APP.slice(queueStart, queueEnd);
+  assert.ok(queueProjection.includes('id: r.id'));
+  assert.ok(queueProjection.includes('deviceId: typeof r.deviceId'));
+  assert.ok(!queueProjection.includes('...r'), '旧pending_returns内の個人情報を引き継がない');
+
+  const boardStart = SERVER.indexOf("if (method === 'GET' && url.pathname === '/api/board-status')");
+  const boardEnd = SERVER.indexOf("if (method === 'GET' && url.pathname.startsWith('/api/docs/')", boardStart);
+  const board = SERVER.slice(boardStart, boardEnd);
+  assert.ok(!board.includes("name: b.name"), '公開ボードにブラックリスト氏名を含めない');
+  assert.ok(board.includes("name: l.name || ''"), '貸出中端末の利用者名をボードに含める');
+  assert.ok(board.includes("const showStudentDetails = settings.boardShowStudentDetails !== false"), '学年等の表示設定をサーバー側で評価する');
+  assert.ok(board.includes("const showEventTimes = settings.boardShowEventTimes !== false"), '日時表示設定をサーバー側で評価する');
+  assert.ok(board.includes("grade: showStudentDetails ? (l.grade || '') : ''"), '表示時だけ貸出中端末の学年をボードに含める');
+  assert.ok(board.includes("className: showStudentDetails ? (l.className || '') : ''"), '表示時だけ貸出中端末の学級をボードに含める');
+  assert.ok(board.includes("attendanceNumber: showStudentDetails ? (l.attendanceNumber || '') : ''"), '表示時だけ貸出中端末の出席番号をボードに含める');
+  assert.ok(board.includes("borrowerName: loan ? loan.name : ''"), '端末一覧でも貸出者名を関連付ける');
+  assert.ok(board.includes("grade: loan && showStudentDetails ? loan.grade : ''"), '表示時だけ端末一覧の学年を関連付ける');
+  assert.ok(board.includes("className: loan && showStudentDetails ? loan.className : ''"), '表示時だけ端末一覧の学級を関連付ける');
+  assert.ok(board.includes("attendanceNumber: loan && showStudentDetails ? loan.attendanceNumber : ''"), '表示時だけ端末一覧の出席番号を関連付ける');
+  assert.ok(!board.includes("grade: l.grade || ''") && !board.includes("grade: loan ? loan.grade : ''"), '非表示設定でも常に返す旧実装を残さない');
+  assert.ok(!board.includes('email:'));
+  assert.ok(!board.includes('email: l.email'), 'ボードにメールアドレスを含めない');
+  assert.ok(board.includes('blacklistCount,'));
+});
+
 test('server: moveBackupFile は isSettings を尊重し、部分コピーをサイズ照合で検出する', () => {
   const idx = SERVER.indexOf('const moveBackupFile');
   assert.ok(idx !== -1, 'moveBackupFile が存在');
@@ -240,7 +344,7 @@ test('server: moveBackupFile は isSettings を尊重し、部分コピーをサ
 test('server: 録画フォルダ移行も送り先サイズ照合で部分コピーを検出し直しコピーする', () => {
   const idx = SERVER.indexOf('const destFolder = path.join(REC_DIR');
   assert.ok(idx !== -1, '録画フォルダ移行処理が存在');
-  const snippet = SERVER.slice(idx, idx + 900);
+  const snippet = SERVER.slice(idx, idx + 1600);
   assert.ok(snippet.includes('_dirSize(destFolder)'), '送り先ディレクトリのサイズ照合を行うこと');
   assert.ok(snippet.includes('不完全な録画コピーを検出'), '不完全コピーを検出して移行し直すこと');
 });
@@ -279,6 +383,7 @@ test('serial-bridge: ReadlineParser に maxLength を設定する', () => {
 });
 
 const ADMIN_JS = fs.readFileSync(path.join(__dirname, '..', 'js', 'admin.js'), 'utf8');
+const CSP_BINDINGS = fs.readFileSync(path.join(__dirname, '..', 'js', 'csp-bindings.js'), 'utf8');
 test('admin.js: ログアウト・セッション失効・パスワード変更で admin_token も削除する', () => {
   const removeCount = (ADMIN_JS.match(/removeItem\('admin_token'\)/g) || []).length;
   assert.ok(removeCount >= 4,
@@ -289,8 +394,12 @@ test('admin.js: ログアウト・セッション失効・パスワード変更�
 });
 
 test('admin.js: renderUsers の編集・削除ボタンの rowId は escHtml される', () => {
-  assert.ok(ADMIN_JS.includes("openEditUserById('${escHtml(u.rowId)}')"), '編集ボタンのrowIdをescHtmlすること');
-  assert.ok(ADMIN_JS.includes("deleteUserRecordById('${escHtml(u.rowId)}', this)"), '削除ボタンのrowIdをescHtmlすること');
+  assert.ok(ADMIN_JS.includes('data-csp-action="edit-user" data-row-id="${escHtml(u.rowId)}"'),
+    '編集ボタンのrowIdをHTML属性用にescHtmlすること');
+  assert.ok(ADMIN_JS.includes('data-csp-action="delete-user" data-row-id="${escHtml(u.rowId)}"'),
+    '削除ボタンのrowIdをHTML属性用にescHtmlすること');
+  assert.ok(CSP_BINDINGS.includes("'edit-user': { event: 'click', run: element => window.openEditUserById(element.dataset.rowId) }"));
+  assert.ok(CSP_BINDINGS.includes("'delete-user': { event: 'click', run: element => window.deleteUserRecordById(element.dataset.rowId, element) }"));
 });
 
 const UI = fs.readFileSync(path.join(__dirname, '..', 'js', 'ui.js'), 'utf8');

@@ -12,27 +12,14 @@
   <link rel="stylesheet" href="css/components.css">
   <link rel="stylesheet" href="css/pages.css">
   <link rel="stylesheet" href="css/maintenance.css">
+  <link rel="stylesheet" href="css/eco-mode.css">
+  <link rel="stylesheet" href="css/kiosk-background.css">
+  <link rel="stylesheet" href="css/kiosk-inline.css">
 </head>
 
 <body data-page="kiosk">
 
-
-  <div class="arduino-alert-bar" id="arduino-alert-bar" role="alert" aria-live="assertive">
-    <svg class="aab-icon" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-      <line x1="12" y1="9" x2="12" y2="13" />
-      <line x1="12" y1="17" x2="12.01" y2="17" />
-    </svg>
-    <svg class="aab-icon-ok" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M20 6L9 17l-5-5" />
-    </svg>
-    <div class="arduino-alert-bar-text">
-      <strong id="arduino-alert-bar-title">Arduino（施錠装置）が切断されています</strong>
-      <span id="arduino-alert-bar-desc">扉の自動解錠ができないため、貸出を停止しています</span>
-    </div>
-  </div>
+  <canvas class="kiosk-background" id="kiosk-background" aria-hidden="true"></canvas>
 
   <div class="loading-overlay show" id="loading-overlay" role="status" aria-live="polite">
     <div class="loading-card">
@@ -86,9 +73,8 @@
             </div>
           </div>
 
-
           <div class="top-actions">
-            <div class="action-card checkout" id="action-checkout" onclick="goToCheckout()" role="button" tabindex="0"
+            <button type="button" class="action-card checkout" id="action-checkout" data-csp-click-id="static-1"
               aria-label="貸出：端末を借りる">
               <div id="suspended-badge" class="suspended-badge" style="display:none;">貸出休止中</div>
               <div class="action-icon-wrap blue">
@@ -100,8 +86,8 @@
               </div>
               <div class="action-label blue">貸出</div>
               <div class="action-desc">端末を借りる<br>空きを自動割り当て</div>
-            </div>
-            <div class="action-card ret" id="action-return" onclick="goToReturn()" role="button" tabindex="0"
+            </button>
+            <button type="button" class="action-card ret" id="action-return" data-csp-click-id="static-2"
               aria-label="返却：端末を返す">
               <div id="return-suspended-badge" class="suspended-badge" style="display:none;">返却休止中</div>
               <div class="action-icon-wrap green">
@@ -113,7 +99,7 @@
               </div>
               <div class="action-label green">返却</div>
               <div class="action-desc">端末を返す<br>名前を選んで返却</div>
-            </div>
+            </button>
           </div>
 
 
@@ -129,11 +115,10 @@
         </div>
       </div>
 
-
       <div class="page" id="page-checkout">
         <div class="page-inner">
           <div class="page-header">
-            <button class="back-btn" onclick="checkoutGoBack()" aria-label="前のステップに戻る">
+            <button class="back-btn" data-csp-click-id="static-3" aria-label="前のステップに戻る">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 12H5M12 5l-7 7 7 7" />
@@ -153,8 +138,8 @@
               <path d="M15 10l4.553-2.069A1 1 0 0 1 21 8.82v6.36a1 1 0 0 1-1.447.89L15 14" />
               <rect x="2" y="6" width="14" height="12" rx="2" />
             </svg>
-            <span>本人確認のため映像のみ録画中（音声なし）</span>
-            <span class="rec-notice-sub">貸出完了後に自動保存されます</span>
+            <span id="checkout-rec-notice-text">本人確認のため映像のみ録画中（音声なし）</span>
+            <span class="rec-notice-sub" id="checkout-rec-notice-sub">扉が閉まると保存されます</span>
           </div>
 
 
@@ -185,8 +170,38 @@
                 <div class="onkey-pad onkey-pad--kana" id="co-name-keypad" role="group" aria-label="名前入力用キーパッド"></div>
               </div>
               <div class="form-row" id="row-co-grade">
-                <div class="grade-select-grid" id="co-email-patterns" role="group" aria-label="学年を選択">
-
+                <div class="student-info-grid">
+                  <section class="student-info-panel">
+                    <div class="student-info-heading"><span class="student-info-step">1</span><strong>学年</strong></div>
+                    <div class="student-info-help">自分の学年を選んでください</div>
+                    <div class="grade-select-grid student-grade-grid" id="co-email-patterns" role="group" aria-label="学年を選択"></div>
+                  </section>
+                  <section class="student-info-panel">
+                    <div class="student-info-heading"><span class="student-info-step">2</span><strong>学級</strong></div>
+                    <div class="student-info-help">自分の学級を選んでください</div>
+                    <div class="class-select-grid" id="co-class-options" role="group" aria-label="学級を選択"></div>
+                  </section>
+                  <section class="student-info-panel student-attendance-panel">
+                    <div class="student-info-heading"><span class="student-info-step">3</span><strong>出席番号</strong></div>
+                    <div class="student-info-help">1桁は確定時に「01」形式になります</div>
+                    <input class="form-input student-attendance-input" type="text" id="co-attendance-number"
+                      placeholder="— —" aria-label="出席番号" readonly>
+                    <div class="onkey-pad onkey-pad--numeric student-attendance-keypad" id="co-attendance-keypad"
+                      role="group" aria-label="出席番号用キーパッド"></div>
+                  </section>
+                </div>
+              </div>
+              <div class="form-row" id="row-co-dob">
+                <div class="dob-right-label--a">生年月日を入力（例：20130509）</div>
+                <div class="form-hint-standalone">本人確認に使用します。例：2013年5月9日→20130509</div>
+                <div class="dob-input-group" id="co-dob-input-group">
+                  <input class="form-input dob-main-input dob-main-input--a" type="text" id="co-dob-part"
+                    placeholder="YYYYMMDD" autocomplete="off" inputmode="none" pattern="[0-9]*" readonly
+                    aria-label="生年月日（数字8桁）">
+                </div>
+                <div class="dob-keypad-panel">
+                  <div class="onkey-pad onkey-pad--numeric" id="co-dob-keypad" role="group"
+                    aria-label="生年月日用キーパッド"></div>
                 </div>
               </div>
               <div class="form-row" id="row-co-email">
@@ -200,25 +215,11 @@
 
                 <div class="onkey-pad" id="co-email-keypad" role="group" aria-label="専用キーパッド"></div>
               </div>
-              <div class="form-row dob-entry-layout" id="row-co-dob">
-                <div class="dob-entry-panel">
-                  <div class="form-hint-standalone">例：2013年5月9日→20130509</div>
-                  <div class="dob-input-group" id="co-dob-input-group">
-                    <input class="form-input dob-main-input" type="text" id="co-dob-part" placeholder="YYYYMMDD"
-                      autocomplete="off" inputmode="none" pattern="[0-9]*" readonly aria-label="生年月日（数字8桁）">
-                  </div>
-                </div>
-                <div class="dob-keypad-panel">
-                  <div class="dob-keypad-heading">数字を入力</div>
-                  <div class="onkey-pad onkey-pad--numeric" id="co-dob-keypad" role="group" aria-label="生年月日用キーパッド">
-                  </div>
-                </div>
-              </div>
             </div>
           </div>
 
           <div class="btn-area">
-            <button class="primary-btn blue" id="checkout-btn" onclick="doCheckout()">
+            <button class="primary-btn blue" id="checkout-btn" data-csp-click-id="static-4">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <rect x="2" y="3" width="20" height="14" rx="2" />
@@ -235,7 +236,7 @@
       <div class="page" id="page-checkout-confirm">
         <div class="page-inner">
           <div class="page-header">
-            <button class="back-btn" onclick="backFromCheckoutConfirm()" aria-label="入力画面に戻る">
+            <button class="back-btn" data-csp-click-id="static-5" aria-label="入力画面に戻る">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 12H5M12 5l-7 7 7 7" />
@@ -244,8 +245,6 @@
             <div class="page-title">本人確認</div>
           </div>
 
-
-
           <div class="rec-notice" id="confirm-rec-notice">
             <span class="rec-notice-dot"></span>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
@@ -253,37 +252,136 @@
               <path d="M15 10l4.553-2.069A1 1 0 0 1 21 8.82v6.36a1 1 0 0 1-1.447.89L15 14" />
               <rect x="2" y="6" width="14" height="12" rx="2" />
             </svg>
-            <span>映像のみ録画中（音声なし）— 内容確認後に自動保存</span>
-            <span class="rec-notice-sub">貸出確定で保存、キャンセルで削除</span>
+            <span>本人確認のため映像のみ録画中（音声なし）</span>
+            <span class="rec-notice-sub">扉が閉まると保存、キャンセルで削除</span>
           </div>
 
-          <div class="confirm-box">
-            <div class="confirm-avatar" aria-hidden="true">
-              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                stroke-linecap="round" stroke-linejoin="round">
-                <path d="M20 21a8 8 0 1 0-16 0" />
-                <circle cx="12" cy="7" r="4" />
-              </svg>
+          <!-- 案A準拠：左=確認情報のみ、右=質問+ボタン -->
+          <div class="checkout-confirm-layout--a">
+            <div class="checkout-confirm-left--a">
+              <div class="confirm-box confirm-box--co-a">
+                <div class="checkout-identity-row checkout-identity-row--name">
+                  <div class="confirm-name-row--a">
+                    <div class="confirm-avatar confirm-avatar--co-a" aria-hidden="true">
+                      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M20 21a8 8 0 1 0-16 0" />
+                        <circle cx="12" cy="7" r="4" />
+                      </svg>
+                    </div>
+                    <div>
+                      <div class="checkout-identity-label">貸出する人</div>
+                      <div class="confirm-name confirm-name--co-a" id="co-confirm-name">--- さん</div>
+                    </div>
+                  </div>
+                </div>
+                <div class="checkout-identity-row">
+                  <span class="checkout-identity-label">メールアドレス</span>
+                  <strong class="checkout-identity-value" id="co-confirm-email">---</strong>
+                </div>
+                <div class="checkout-identity-row">
+                  <span class="checkout-identity-label">学年・学級・出席番号</span>
+                  <strong class="checkout-identity-value" id="co-confirm-student-info">---</strong>
+                </div>
+              </div>
+              <div class="confirm-info-note--a">
+                左の利用者情報に間違いがないか確認してください。
+              </div>
             </div>
-            <div class="confirm-name" id="co-confirm-name">--- さん</div>
-            <div class="confirm-meta">
-              <span id="co-confirm-email">メールアドレス：---</span><br>
-              <span id="co-confirm-dob">生年月日：---</span>
+            <div class="checkout-confirm-right--a">
+              <section class="checkout-policy-card" aria-labelledby="checkout-policy-title">
+                <h2 class="checkout-policy-title" id="checkout-policy-title">貸出ルール</h2>
+                <div class="checkout-policy-row">
+                  <span>返却期限</span>
+                  <strong id="checkout-policy-deadline">設定を確認しています</strong>
+                </div>
+                <div class="checkout-policy-row checkout-policy-row--detail">
+                  <span>延滞時の本人制限</span>
+                  <strong id="checkout-policy-personal"></strong>
+                </div>
+                <div class="checkout-policy-row checkout-policy-row--detail" id="checkout-policy-global-row"
+                  style="display:none">
+                  <span>全体への影響</span>
+                  <strong id="checkout-policy-global"></strong>
+                </div>
+                <p class="checkout-policy-status" id="checkout-policy-status" role="status" aria-live="polite"
+                  style="display:none"></p>
+              </section>
+              <div class="confirm-question confirm-question--co-a">内容を確認してから進んでください</div>
+              <label class="checkout-policy-consent" for="checkout-policy-consent">
+                <input type="checkbox" id="checkout-policy-consent" data-csp-change-id="static-6" disabled>
+                <span>返却期限と延滞時の貸出制限を確認しました</span>
+              </label>
+              <button class="primary-btn blue" id="checkout-confirm-btn" data-csp-click-id="static-7" disabled>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
+                  stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M20 6L9 17l-5-5" />
+                </svg>
+                確認して扉を開ける
+              </button>
+              <button class="confirm-reselect-btn--a" data-csp-click-id="static-5" type="button">
+                <svg class="lucide lucide-arrow-left" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7" /><path d="M19 12H5" /></svg>
+                入力画面に戻る
+              </button>
             </div>
-            <div class="confirm-divider"></div>
-            <div class="confirm-question">入力内容に間違いありませんか？</div>
           </div>
+        </div>
+      </div>
 
-          <div class="btn-area">
-            <button class="primary-btn blue" id="checkout-confirm-btn" onclick="finalizeCheckout()">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
-                stroke-linecap="round" stroke-linejoin="round">
-                <path d="M20 6L9 17l-5-5" />
+
+      <div class="page" id="page-restriction-notice" aria-labelledby="restriction-notice-title">
+        <div class="page-inner restriction-notice-inner">
+          <main class="restriction-notice-card">
+            <div class="restriction-notice-icon" aria-hidden="true">
+              <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="10" width="16" height="11" rx="2" />
+                <path d="M8 10V7a4 4 0 1 1 8 0v3" />
+                <path d="M12 14v3" />
               </svg>
-              はい、間違いありません
+            </div>
+            <div class="restriction-notice-eyebrow">貸出をお受けできません</div>
+            <h1 class="restriction-notice-title" id="restriction-notice-title">端末を借りることができません</h1>
+            <p class="restriction-notice-lead">登録されている貸出制限について、内容をご確認ください。</p>
+
+            <section class="restriction-notice-section" aria-labelledby="restriction-reason-heading">
+              <h2 class="restriction-notice-section-title" id="restriction-reason-heading">貸出制限の内容</h2>
+              <p class="restriction-notice-reason" id="restriction-notice-reason"></p>
+            </section>
+
+            <section class="restriction-notice-section" aria-labelledby="restriction-student-heading">
+              <h2 class="restriction-notice-section-title" id="restriction-student-heading">今回入力された利用者情報</h2>
+              <dl class="restriction-student-details">
+                <div class="restriction-student-row">
+                  <dt>氏名</dt>
+                  <dd id="restriction-notice-name">—</dd>
+                </div>
+                <div class="restriction-student-row">
+                  <dt>メールアドレス</dt>
+                  <dd id="restriction-notice-email">—</dd>
+                </div>
+                <div class="restriction-student-row">
+                  <dt>学年・学級</dt>
+                  <dd id="restriction-notice-class">—</dd>
+                </div>
+                <div class="restriction-student-row">
+                  <dt>出席番号</dt>
+                  <dd id="restriction-notice-attendance">—</dd>
+                </div>
+              </dl>
+            </section>
+
+            <p class="restriction-notice-help">入力内容に誤りがある場合や心当たりがない場合は、担当の先生にお知らせください。</p>
+            <div class="restriction-notice-timer" role="status" aria-live="polite">
+              <div class="auto-return-bar" aria-hidden="true">
+                <div class="auto-return-bar-fill" id="restriction-notice-progress"></div>
+              </div>
+              <span class="auto-return-label" id="restriction-notice-timer-label">20秒後にトップ画面へ戻ります</span>
+            </div>
+            <button type="button" class="restriction-notice-home-btn" data-csp-click-id="static-8">
+              トップ画面へ戻る
             </button>
-            <button class="secondary-btn" onclick="backFromCheckoutConfirm()">いいえ、戻ります</button>
-          </div>
+          </main>
         </div>
       </div>
 
@@ -294,8 +392,19 @@
             <div class="page-title">貸出手続き完了</div>
           </div>
 
+          <div class="rec-notice" id="checkout-door-rec-notice" style="display:none" role="status" aria-live="polite">
+            <span class="rec-notice-dot"></span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+              stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;">
+              <path d="M15 10l4.553-2.069A1 1 0 0 1 21 8.82v6.36a1 1 0 0 1-1.447.89L15 14" />
+              <rect x="2" y="6" width="14" height="12" rx="2" />
+            </svg>
+            <span>扉が閉まるまで本人確認の映像を録画中（音声なし）</span>
+            <span class="rec-notice-sub">閉扉確認後に保存されます</span>
+          </div>
+
           <div class="door-box">
-            <div class="door-badge">扉が開きます</div>
+            <div class="door-badge" id="checkout-door-badge">扉が開きます</div>
             <div class="door-illust" id="checkout-door-illust" aria-hidden="true">
               <svg class="door-illust__icon door-illust__icon--closed" width="34" height="34" viewBox="0 0 24 24"
                 fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -314,13 +423,13 @@
               <span class="door-illust__device-dot"></span>
             </div>
             <div class="door-device-num" id="door-checkout-num">---</div>
-            <div class="door-desc">番号の扉からChromebookを<br>取り出してください</div>
+            <div class="door-desc" id="checkout-door-desc">番号の扉からChromebookを<br>取り出してください</div>
           </div>
 
           <div class="steps-card">
             <div class="step-row">
               <div class="step-num done">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
+                <svg class="step-check-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5"
                   stroke-linecap="round" stroke-linejoin="round">
                   <path d="M20 6L9 17l-5-5" />
                 </svg>
@@ -328,29 +437,21 @@
               <div>
                 <div class="step-title">貸出を記録しました</div>
                 <div class="step-desc" id="done-checkout-detail"></div>
-                <div class="step-rec-saved">
-                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
-                    stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M15 10l4.553-2.069A1 1 0 0 1 21 8.82v6.36a1 1 0 0 1-1.447.89L15 14" />
-                    <rect x="2" y="6" width="14" height="12" rx="2" />
-                  </svg>
-                  本人確認録画を保存しました
-                </div>
               </div>
             </div>
             <div class="step-row">
-              <div class="step-num active">2</div>
+              <div class="step-num active" id="checkout-door-step2-num">2</div>
               <div>
-                <div class="step-title">扉が開いています</div>
-                <div class="step-desc">Chromebookを取り出してください</div>
+                <div class="step-title" id="checkout-door-step2-title">扉が開いています</div>
+                <div class="step-desc" id="checkout-door-step2-desc">Chromebookを取り出してください</div>
               </div>
             </div>
             <div class="step-row">
               <div class="step-num pending" id="checkout-door-step3-num">3</div>
               <div>
-                <div class="step-title">扉を閉める</div>
-                <div class="step-desc">取り出したら扉を閉めてください<br><span class="door-auto-hint">→ 閉じると自動でトップに戻ります</span></div>
-                <div class="door-close-tip">
+                <div class="step-title" id="checkout-door-step3-title">扉を閉める</div>
+                <div class="step-desc" id="checkout-door-step3-desc">取り出したら扉を閉めてください<br><span class="door-auto-hint">→ 閉じると自動でトップに戻ります</span></div>
+                <div class="door-close-tip" id="checkout-door-close-tip">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                     stroke-linecap="round" stroke-linejoin="round">
                     <circle cx="12" cy="12" r="10" />
@@ -360,8 +461,15 @@
                 </div>
               </div>
             </div>
+            <div class="recording-save-status" id="checkout-recording-save-status" style="display:none" role="status" aria-live="polite">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M15 10l4.553-2.069A1 1 0 0 1 21 8.82v6.36a1 1 0 0 1-1.447.89L15 14" />
+                <rect x="2" y="6" width="14" height="12" rx="2" />
+              </svg>
+              <span>本人確認録画を保存しました</span>
+            </div>
           </div>
-
 
           <div class="door-wait-bar-wrap" id="checkout-door-wait">
             <div class="door-wait-progress-bg">
@@ -379,11 +487,11 @@
             <span class="door-wait-text" id="checkout-door-wait-text">扉が閉まるのを待っています...</span>
           </div>
           <div class="door-open-warning" id="checkout-door-open-warning" style="display:none">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
-              stroke-linecap="round">
-              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-              <line x1="12" y1="9" x2="12" y2="13" />
-              <line x1="12" y1="17" x2="12.01" y2="17" />
+            <svg class="lucide lucide-door-open" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 21H2" /><path d="M10 3H7a2 2 0 0 0-2 2v16" /><path d="M14 12h.01" />
+              <path d="M19 21V5a2 2 0 0 0-1.675-1.974l-6.163-1.013A1 1 0 0 0 10 3v18a1 1 0 0 0 1.124.992z" />
+              <path d="M22 21h-3" />
             </svg>
             <span>扉が開いたままです。早めに閉めてください</span>
           </div>
@@ -392,18 +500,17 @@
 
           <div class="btn-area" id="checkout-manual-btn-area" style="display:none;">
             <div class="door-manual-hint-box">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
-                stroke-linecap="round" stroke-linejoin="round">
-                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-                <line x1="12" y1="9" x2="12" y2="13" />
-                <line x1="12" y1="17" x2="12.01" y2="17" />
+              <svg class="lucide lucide-triangle-alert" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
+                <path d="M12 9v4" /><path d="M12 17h.01" />
               </svg>
               <div>
                 <strong>扉の状態を確認できません</strong><br>
                 <span id="checkout-manual-hint">扉の開閉を確認できません。端末の実物を確認し、管理者に知らせてください。</span>
               </div>
             </div>
-            <button class="primary-btn green" id="checkout-done-btn" onclick="doCheckoutComplete()">
+            <button class="primary-btn green" id="checkout-done-btn" data-csp-click-id="static-9">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M20 6L9 17l-5-5" />
@@ -411,7 +518,7 @@
               手動で貸出を完了する
             </button>
             <p class="door-manual-hint" id="checkout-manual-auto-hint"></p>
-            <button class="secondary-btn" onclick="deferDoorCompletion()">あとで対応する（トップに戻る）</button>
+            <button class="secondary-btn" data-csp-click-id="static-10">あとで対応する（トップに戻る）</button>
           </div>
         </div>
       </div>
@@ -442,7 +549,7 @@
                     <circle cx="12" cy="12" r="9" />
                     <path d="M12 7v5l3.2 2" />
                   </svg>
-                  <span>本日 <b id="warn-deadline-time">16:00</b> までに返却</span>
+                  <span><b id="warn-deadline-time">返却期限を確認しています</b> までに返却</span>
                 </div>
 
                 <p class="warning-body">期限を過ぎた場合、翌日以降の貸出に制限が生じる場合があります。</p>
@@ -453,12 +560,20 @@
                     <circle cx="12" cy="12" r="10" />
                     <line x1="4.93" y1="4.93" x2="19.07" y2="19.07" />
                   </svg>
-                  <span>無断延滞が続くと<strong>ブラックリスト登録</strong>となり、一定期間、端末の貸出ができなくなります。</span>
+                  <span>延滞回数が設定された基準に達すると<strong>ブラックリスト登録</strong>となり、一定期間、端末の貸出ができなくなります。</span>
                 </div>
               </div>
             </div>
 
             <div class="warning-countdown-wrap">
+              <div class="recording-save-status" id="checkout-warning-recording-status" style="display:none" role="status" aria-live="polite">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M15 10l4.553-2.069A1 1 0 0 1 21 8.82v6.36a1 1 0 0 1-1.447.89L15 14" />
+                  <rect x="2" y="6" width="14" height="12" rx="2" />
+                </svg>
+                <span>本人確認録画を保存しています…</span>
+              </div>
               <div class="warning-countdown-row">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                   stroke-linecap="round" stroke-linejoin="round">
@@ -472,7 +587,7 @@
               <div class="warning-timer-label" id="warn-timer-label">12秒後にトップへ戻ります</div>
             </div>
 
-            <button class="primary-btn blue" style="max-width:300px;" onclick="cancelWarnAutoReturn(); goTo('top')">
+            <button class="primary-btn blue" style="max-width:300px;" data-csp-click-id="static-11">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M20 6L9 17l-5-5" />
@@ -487,7 +602,7 @@
       <div class="page" id="page-return-select">
         <div class="page-inner">
           <div class="page-header">
-            <button class="back-btn" onclick="goTo('top')" aria-label="トップに戻る">
+            <button class="back-btn" data-csp-click-id="static-12" aria-label="トップに戻る">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 12H5M12 5l-7 7 7 7" />
@@ -510,7 +625,7 @@
       <div class="page" id="page-return-confirm">
         <div class="page-inner">
           <div class="page-header">
-            <button class="back-btn" onclick="backFromReturnConfirm()" aria-label="一覧に戻る">
+            <button class="back-btn" data-csp-click-id="static-13" aria-label="一覧に戻る">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 12H5M12 5l-7 7 7 7" />
@@ -519,39 +634,121 @@
             <div class="page-title">本人確認</div>
           </div>
 
-
-          <div class="return-confirm-layout">
-            <div class="return-confirm-left">
-              <div class="confirm-box">
-                <div class="confirm-name" id="rc-name"></div>
-                <div class="confirm-meta">メールアドレス：<span id="rc-email"></span></div>
-                <div class="confirm-device-tag" id="rc-device"></div>
-                <div class="confirm-question">本人であることを確認するため、<br>生年月日を入力してください</div>
-              </div>
-              <div class="dob-entry-panel">
-                <div class="form-hint-standalone">例：2013年5月9日→20130509</div>
-                <div class="dob-input-group" id="rc-dob-input-group">
-                  <input class="form-input dob-main-input" type="text" id="rc-dob-part" placeholder="YYYYMMDD"
-                    autocomplete="off" inputmode="none" pattern="[0-9]*" readonly aria-label="生年月日（数字8桁）">
+          <!-- 案A：右パネル完結型 -->
+          <div class="return-confirm-layout return-confirm-layout--a">
+            <!-- 左：人物情報のみ（確認専用） -->
+            <div class="return-confirm-left return-confirm-left--a">
+              <div class="confirm-box confirm-box--a">
+                <div class="confirm-name-row--a">
+                  <div class="confirm-avatar--a" aria-hidden="true">
+                    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                      stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M20 21a8 8 0 1 0-16 0" />
+                      <circle cx="12" cy="7" r="4" />
+                    </svg>
+                  </div>
+                  <div class="confirm-name confirm-name--a" id="rc-name"></div>
                 </div>
+                <div class="confirm-device-tag confirm-device-tag--a" id="rc-device"></div>
+              </div>
+              <div class="confirm-info-note--a">
+                本人確認のため、右のキーパッドで<br>
+                <strong>生年月日（8桁）</strong>を入力してください。
+              </div>
+              <button class="confirm-reselect-btn--a" data-csp-click-id="static-13" type="button">
+                <svg class="lucide lucide-arrow-left" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7" /><path d="M19 12H5" /></svg>
+                違う人の場合は選び直す
+              </button>
+            </div>
+
+            <!-- 右：入力・キーパッド・確定ボタンをひとまとめ -->
+            <div class="return-confirm-right--a">
+              <div class="dob-right-label--a">生年月日を入力（例：20130509）</div>
+              <div class="form-hint-standalone">例：2013年5月9日→20130509</div>
+              <div class="dob-input-group" id="rc-dob-input-group">
+                <input class="form-input dob-main-input dob-main-input--a" type="text" id="rc-dob-part"
+                  placeholder="YYYYMMDD" autocomplete="off" inputmode="none" pattern="[0-9]*" readonly
+                  aria-label="生年月日（数字8桁）">
+              </div>
+              <div class="dob-keypad-panel dob-keypad-panel--a">
+                <div class="onkey-pad onkey-pad--numeric" id="rc-dob-keypad" role="group"
+                  aria-label="生年月日用キーパッド"></div>
+              </div>
+              <button class="primary-btn green" id="return-legacy-confirm-btn" data-csp-click-id="static-14"
+                style="margin-top:8px;">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
+                  stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M20 6L9 17l-5-5" />
+                </svg>
+                確認して返却する
+              </button>
+            </div>
+          </div>
+          <div id="rc-identity-entry" class="return-identity-entry" style="display:none;">
+            <div class="return-auth-summary">
+              <div>
+                <span>貸出者</span>
+                <strong id="rc-auth-name"></strong>
+              </div>
+              <div>
+                <span>貸出端末</span>
+                <strong id="rc-auth-device"></strong>
+              </div>
+              <button type="button" class="confirm-reselect-btn--a" data-csp-click-id="static-13">
+                違う人の場合は選び直す
+              </button>
+            </div>
+            <div class="checkout-step-dots" id="rc-auth-step-dots"></div>
+            <div class="form-card return-auth-form-card">
+              <div id="rc-auth-student-step">
+                <div class="student-info-grid">
+                  <section class="student-info-panel">
+                    <div class="student-info-heading"><span class="student-info-step">1</span><strong>学年</strong></div>
+                    <div class="student-info-help">自分の学年を選んでください</div>
+                    <div class="grade-select-grid student-grade-grid" id="rc-auth-grades" role="group" aria-label="学年を選択"></div>
+                  </section>
+                  <section class="student-info-panel">
+                    <div class="student-info-heading"><span class="student-info-step">2</span><strong>学級</strong></div>
+                    <div class="student-info-help">自分の学級を選んでください</div>
+                    <div class="class-select-grid" id="rc-auth-classes" role="group" aria-label="学級を選択"></div>
+                  </section>
+                  <section class="student-info-panel student-attendance-panel">
+                    <div class="student-info-heading"><span class="student-info-step">3</span><strong>出席番号</strong></div>
+                    <div class="student-info-help">1桁は確認時に「01」形式で照合します</div>
+                    <input class="form-input student-attendance-input" type="text" id="rc-auth-attendance"
+                      placeholder="— —" aria-label="出席番号" readonly>
+                    <div class="onkey-pad onkey-pad--numeric student-attendance-keypad" id="rc-auth-attendance-keypad"
+                      role="group" aria-label="出席番号用キーパッド"></div>
+                  </section>
+                </div>
+                <button type="button" class="primary-btn green" id="rc-auth-next" data-csp-click-id="static-15">
+                  メールアドレス入力へ
+                </button>
+              </div>
+              <div id="rc-auth-email-step" style="display:none;">
+                <div class="dob-right-label--a">貸出時のメールアドレスを入力</div>
+                <div class="email-input-group">
+                  <span class="email-prefix" id="rc-auth-email-prefix"></span>
+                  <input class="form-input email-main-input" type="text" id="rc-auth-email-part"
+                    autocomplete="off" inputmode="none" readonly aria-label="メールアドレス">
+                  <span class="email-suffix" id="rc-auth-email-suffix"></span>
+                </div>
+                <div class="onkey-pad onkey-pad--numeric" id="rc-auth-email-keypad"
+                  role="group" aria-label="メールアドレス入力用キーパッド"></div>
+                <button type="button" class="confirm-reselect-btn--a" data-csp-click-id="static-16">
+                  学年・学級・出席番号に戻る
+                </button>
+                <button class="primary-btn green" id="return-confirm-btn" data-csp-click-id="static-14"
+                  style="margin-top:8px;">
+                  確認して返却する
+                </button>
               </div>
             </div>
-            <div class="dob-keypad-panel">
-              <div class="dob-keypad-heading">数字を入力</div>
-              <div class="onkey-pad onkey-pad--numeric" id="rc-dob-keypad" role="group" aria-label="生年月日用キーパッド"></div>
-            </div>
           </div>
-
-          <div class="btn-area">
-            <button class="primary-btn green" id="return-confirm-btn" onclick="doReturnConfirm()">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
-                stroke-linecap="round" stroke-linejoin="round">
-                <path d="M20 6L9 17l-5-5" />
-              </svg>
-              はい、返却します
-            </button>
-            <button class="secondary-btn" onclick="backFromReturnConfirm()">違います。選び直す</button>
-          </div>
+          <button type="button" class="primary-btn green" id="return-skip-confirm-btn"
+            data-csp-click-id="static-14" style="display:none;">
+            確認して返却する
+          </button>
         </div>
       </div>
 
@@ -578,9 +775,9 @@
 
           <div class="checklist-card">
 
-            <div class="checklist-item checklist-item--camcheck" id="chk-item-1" onclick="toggleCheck(1)" role="checkbox"
+            <div class="checklist-item checklist-item--camcheck" id="chk-item-1" data-csp-click-id="static-17" role="checkbox"
               aria-checked="false" tabindex="0"
-              onkeydown="if(event.key==='Enter'||event.key===' ')event.preventDefault(),toggleCheck(1)">
+              data-csp-keydown-id="static-18">
               <div class="chk-box" id="chk-box-1">
                 <svg class="chk-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="white"
                   stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
@@ -591,7 +788,7 @@
                 <div class="chk-title">ログアウト（サインアウト）しましたか？</div>
                 <div class="chk-desc" id="logout-check-desc">カメラでログアウト画面（アカウント選択画面）を自動確認します。</div>
 
-                <button class="logout-verify-launch-btn" id="logout-verify-launch-btn" onclick="goToLogoutVerify()">
+                <button class="logout-verify-launch-btn" id="logout-verify-launch-btn" data-csp-click-id="static-19">
                   <svg class="logout-verify-launch-icon logout-verify-launch-icon--cam" width="20" height="20"
                     viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"
                     stroke-linejoin="round">
@@ -613,8 +810,8 @@
             </div>
 
 
-            <div class="checklist-item" id="chk-item-2" onclick="toggleCheck(2)" role="checkbox" aria-checked="false"
-              tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' ')event.preventDefault(),toggleCheck(2)">
+            <div class="checklist-item" id="chk-item-2" data-csp-click-id="static-20" role="checkbox" aria-checked="false"
+              tabindex="0" data-csp-keydown-id="static-21">
               <div class="chk-box" id="chk-box-2">
                 <svg class="chk-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="white"
                   stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
@@ -628,8 +825,8 @@
             </div>
 
 
-            <div class="checklist-item" id="chk-item-3" onclick="toggleCheck(3)" role="checkbox" aria-checked="false"
-              tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' ')event.preventDefault(),toggleCheck(3)">
+            <div class="checklist-item" id="chk-item-3" data-csp-click-id="static-22" role="checkbox" aria-checked="false"
+              tabindex="0" data-csp-keydown-id="static-23">
               <div class="chk-box" id="chk-box-3">
                 <svg class="chk-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="white"
                   stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
@@ -648,7 +845,7 @@
                チェックボックスとは別に、常に押せる「壊してしまった生徒はこちら」ボタンを配置する。
                押すと page-damage-report へ遷移し、専用フローで故障の報告→返却を行う。 -->
           <div class="damage-entry-area" id="damage-entry-area">
-            <button class="damage-entry-btn" onclick="goToDamageReport()">
+            <button class="damage-entry-btn" data-csp-click-id="static-24">
               <span class="damage-entry-btn-icon" aria-hidden="true">
                 <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
                   stroke-linecap="round" stroke-linejoin="round">
@@ -668,7 +865,7 @@
 
 
           <div class="damage-continue-area" id="damage-continue-area" style="display:none;">
-            <button class="secondary-btn damage-continue-btn" onclick="proceedToReturnDoor()">
+            <button class="secondary-btn damage-continue-btn" data-csp-click-id="static-25">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M5 12h14M12 5l7 7-7 7" />
@@ -679,7 +876,7 @@
 
 
           <div class="btn-area" id="checklist-ok-area" style="display:none;">
-            <button class="primary-btn green" id="checklist-ok-btn" onclick="playDoorBtnThenProceed(this)">
+            <button class="primary-btn green" id="checklist-ok-btn" data-csp-click-id="static-26">
               確認完了。扉を開ける
             </button>
           </div>
@@ -691,7 +888,7 @@
       <div class="page" id="page-logout-guide">
         <div class="page-inner">
           <div class="page-header">
-            <button class="back-btn" onclick="goTo('return-checklist')" aria-label="チェックリストに戻る">
+            <button class="back-btn" data-csp-click-id="static-27" aria-label="チェックリストに戻る">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 12H5M12 5l-7 7 7 7" />
@@ -714,14 +911,14 @@
             </div>
           </div>
 
-          <button type="button" class="logout-guide-example" onclick="openLogoutExampleModal()"
+          <button type="button" class="logout-guide-example" data-csp-click-id="static-28"
             aria-label="お手本のログアウト画面を拡大表示">
             <img class="logout-guide-example-image" src="img/logout-example.jpg" alt="ログアウト後に表示されるアカウント選択画面のお手本">
             <span class="logout-guide-example-caption">お手本の画面</span>
           </button>
 
           <div class="btn-area logout-guide-actions">
-            <button class="primary-btn green" onclick="startLogoutCameraCheck()">
+            <button class="primary-btn green" data-csp-click-id="static-29">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="m15 10 4.6-2.1a1 1 0 0 1 1.4.9v6.4a1 1 0 0 1-1.4.9L15 14" />
@@ -736,7 +933,7 @@
       <div class="page" id="page-logout-verify">
         <div class="page-inner">
           <div class="page-header">
-            <button class="back-btn" onclick="goTo('logout-guide')" aria-label="案内に戻る">
+            <button class="back-btn" data-csp-click-id="static-30" aria-label="案内に戻る">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 12H5M12 5l-7 7 7 7" />
@@ -755,8 +952,9 @@
               <span class="logout-cam-corner br"></span>
             </div>
 
-            <div class="logout-cam-loading" id="logout-cam-loading" style="display:flex;">
+            <div class="logout-cam-loading" id="logout-cam-loading" style="display:flex;" role="status" aria-live="polite" aria-atomic="true">
               <div class="logout-cam-loading-spinner" aria-hidden="true"></div>
+              <span class="logout-cam-loading-text" id="logout-cam-loading-text">画面認識モデルを読み込んでいます…</span>
             </div>
 
             <div class="logout-cam-badge" id="logout-cam-badge">
@@ -786,18 +984,18 @@
           </div>
 
           <button class="logout-cam-manual-btn logout-cam-manual-btn--full" id="logout-cam-manual-btn"
-            style="display:none;" onclick="confirmLogoutManually()">
+            style="display:none;" data-csp-click-id="static-31">
             うまく認識されない場合はこちら：確認しました
           </button>
         </div>
       </div>
 
       <div class="logout-example-modal" id="logout-example-modal" style="display:none;"
-        onclick="closeLogoutExampleModal(event)">
+        data-csp-click-id="static-32">
         <div class="logout-example-modal-card">
           <div class="logout-example-modal-head">
             <span>こんな画面になればOK（お手本）</span>
-            <button type="button" class="logout-example-modal-close" onclick="closeLogoutExampleModal(event)"
+            <button type="button" class="logout-example-modal-close" data-csp-click-id="static-32"
               aria-label="閉じる">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
@@ -814,7 +1012,7 @@
       <div class="page" id="page-damage-report">
         <div class="page-inner">
           <div class="page-header">
-            <button class="back-btn" onclick="goTo('return-checklist')" aria-label="戻る">
+            <button class="back-btn" data-csp-click-id="static-27" aria-label="戻る">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 12H5M12 5l-7 7 7 7" />
@@ -831,7 +1029,7 @@
                 <line x1="12" y1="17" x2="12.01" y2="17" />
               </svg>
             </div>
-            <div class="damage-guide-title">正直に報告してください</div>
+            <div class="damage-guide-title">報告すると優先的に修理します</div>
             <div class="damage-guide-steps">
               <div class="dg-step">
                 <div class="dg-step-num">1</div>
@@ -843,7 +1041,7 @@
               </div>
             </div>
             <div class="damage-guide-note">
-              隠さずに伝えることが大切です。<br>正直な報告ほど、早く直してもらえます。
+              早めに伝えるほど、早く直してもらえます。<br>隠すより正直に話す方が、みんなのためになります。
             </div>
             <div class="damage-guide-system-note">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
@@ -854,8 +1052,9 @@
               <span>この端末はシステムが自動的に「故障中」として貸出停止にし、管理者に通知します。</span>
             </div>
           </div>
+          <div class="damage-guide-question">今、先生はそばにいますか？</div>
           <div class="btn-area" style="margin-top:8px;">
-            <button class="primary-btn blue" onclick="showDamageTeacherGuide()">
+            <button class="primary-btn blue" data-csp-click-id="static-33">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
@@ -863,15 +1062,15 @@
                 <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
                 <path d="M16 3.13a4 4 0 0 1 0 7.75" />
               </svg>
-              先生がいる場合
+              はい、先生がいます
             </button>
-            <button class="primary-btn damage-report-no-teacher-btn" onclick="showDamageNoTeacherGuide()">
+            <button class="primary-btn damage-report-no-teacher-btn" data-csp-click-id="static-34">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="3" width="18" height="18" rx="2" />
                 <path d="M9 9h6M9 12h6M9 15h4" />
               </svg>
-              先生がいない場合
+              いいえ、いません
             </button>
           </div>
         </div>
@@ -881,7 +1080,7 @@
       <div class="page" id="page-damage-teacher">
         <div class="page-inner">
           <div class="page-header">
-            <button class="back-btn" onclick="goTo('return-checklist')" aria-label="戻る">
+            <button class="back-btn" data-csp-click-id="static-27" aria-label="戻る">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 12H5M12 5l-7 7 7 7" />
@@ -927,14 +1126,14 @@
             </div>
           </div>
           <div class="btn-area" style="margin-top:8px;">
-            <button class="primary-btn green" onclick="proceedWithDamage()">
+            <button class="primary-btn green" data-csp-click-id="static-35">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M20 6L9 17l-5-5" />
               </svg>
               先生に報告しました。返却へ進む
             </button>
-            <button class="secondary-btn" onclick="goTo('return-checklist')">戻る</button>
+            <button class="secondary-btn" data-csp-click-id="static-27">戻る</button>
           </div>
         </div>
       </div>
@@ -943,7 +1142,7 @@
       <div class="page" id="page-damage-no-teacher">
         <div class="page-inner">
           <div class="page-header">
-            <button class="back-btn" onclick="goTo('return-checklist')" aria-label="戻る">
+            <button class="back-btn" data-csp-click-id="static-27" aria-label="戻る">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 12H5M12 5l-7 7 7 7" />
@@ -989,14 +1188,14 @@
             </div>
           </div>
           <div class="btn-area" style="margin-top:8px;">
-            <button class="primary-btn blue" onclick="proceedWithDamageNotReported()">
+            <button class="primary-btn blue" data-csp-click-id="static-36">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M5 12h14M12 5l7 7-7 7" />
               </svg>
               わかりました。後で自分で伝えます
             </button>
-            <button class="secondary-btn" onclick="goTo('return-checklist')">戻る</button>
+            <button class="secondary-btn" data-csp-click-id="static-27">戻る</button>
           </div>
         </div>
       </div>
@@ -1005,12 +1204,12 @@
       <div class="page" id="page-return-door">
         <div class="page-inner">
           <div class="page-header">
-            <div class="page-title">返却手続き</div>
+            <div class="page-title">返却手続き完了</div>
           </div>
 
 
           <div class="door-box">
-            <div class="door-badge">扉が開きます</div>
+            <div class="door-badge" id="return-door-badge">扉が開きます</div>
             <div class="door-illust" id="return-door-illust" aria-hidden="true">
               <svg class="door-illust__icon door-illust__icon--closed" width="34" height="34" viewBox="0 0 24 24"
                 fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1030,13 +1229,13 @@
             </div>
             <div class="door-device-num" id="door-return-num">---</div>
             <div class="door-desc" id="door-return-user"></div>
-            <div class="door-desc">番号の扉にChromebookを<br>入れてください</div>
+            <div class="door-desc" id="return-door-desc">Chromebookを番号の扉に入れてください</div>
           </div>
 
           <div class="steps-card">
             <div class="step-row">
               <div class="step-num done">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
+                <svg class="step-check-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5"
                   stroke-linecap="round" stroke-linejoin="round">
                   <path d="M20 6L9 17l-5-5" />
                 </svg>
@@ -1047,11 +1246,11 @@
               </div>
             </div>
             <div class="step-row">
-              <div class="step-num active">2</div>
+              <div class="step-num active" id="return-door-step2-num">2</div>
               <div>
-                <div class="step-title">扉が開いています</div>
-                <div class="step-desc">Chromebookをケースに入れて扉に置いてください</div>
-                <div class="door-close-tip">
+                <div class="step-title" id="return-door-step2-title">扉が開いています</div>
+                <div class="step-desc" id="return-door-step2-desc">Chromebookをケースに入れて扉に置いてください</div>
+                <div class="door-close-tip" id="return-door-place-tip">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                     stroke-linecap="round" stroke-linejoin="round">
                     <circle cx="12" cy="12" r="10" />
@@ -1064,9 +1263,9 @@
             <div class="step-row">
               <div class="step-num pending" id="return-door-step3-num">3</div>
               <div>
-                <div class="step-title">扉を閉める</div>
-                <div class="step-desc">閉めると自動で返却完了になります<br><span class="door-auto-hint">→ 扉閉じを検知して記録します</span></div>
-                <div class="door-close-tip">
+                <div class="step-title" id="return-door-step3-title">扉を閉める</div>
+                <div class="step-desc" id="return-door-step3-desc">閉めると自動で返却完了になります<br><span class="door-auto-hint">→ 扉閉じを検知して記録します</span></div>
+                <div class="door-close-tip" id="return-door-close-tip">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
                     stroke-linecap="round" stroke-linejoin="round">
                     <circle cx="12" cy="12" r="10" />
@@ -1075,6 +1274,14 @@
                   <span>扉の上の方を押すと閉まりやすいです。ゆっくり押し込んでください。</span>
                 </div>
               </div>
+            </div>
+            <div class="recording-save-status" id="return-recording-save-status" style="display:none" role="status" aria-live="polite">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M15 10l4.553-2.069A1 1 0 0 1 21 8.82v6.36a1 1 0 0 1-1.447.89L15 14" />
+                <rect x="2" y="6" width="14" height="12" rx="2" />
+              </svg>
+              <span>本人確認録画を保存しました</span>
             </div>
           </div>
 
@@ -1095,11 +1302,11 @@
             <span class="door-wait-text" id="return-door-wait-text">扉が閉まるのを待っています...</span>
           </div>
           <div class="door-open-warning" id="return-door-open-warning" style="display:none">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
-              stroke-linecap="round">
-              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-              <line x1="12" y1="9" x2="12" y2="13" />
-              <line x1="12" y1="17" x2="12.01" y2="17" />
+            <svg class="lucide lucide-door-open" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 21H2" /><path d="M10 3H7a2 2 0 0 0-2 2v16" /><path d="M14 12h.01" />
+              <path d="M19 21V5a2 2 0 0 0-1.675-1.974l-6.163-1.013A1 1 0 0 0 10 3v18a1 1 0 0 0 1.124.992z" />
+              <path d="M22 21h-3" />
             </svg>
             <span>扉が開いたままです。早めに閉めてください</span>
           </div>
@@ -1109,18 +1316,17 @@
 
           <div class="btn-area" id="return-manual-btn-area" style="display:none;">
             <div class="door-manual-hint-box">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
-                stroke-linecap="round" stroke-linejoin="round">
-                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-                <line x1="12" y1="9" x2="12" y2="13" />
-                <line x1="12" y1="17" x2="12.01" y2="17" />
+              <svg class="lucide lucide-triangle-alert" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
+                <path d="M12 9v4" /><path d="M12 17h.01" />
               </svg>
               <div>
                 <strong>扉の状態を確認できません</strong><br>
                 <span id="return-manual-hint">扉の開閉を確認できません。端末の実物を確認し、管理者に知らせてください。</span>
               </div>
             </div>
-            <button class="primary-btn green" id="return-done-btn" onclick="doReturnComplete()">
+            <button class="primary-btn green" id="return-done-btn" data-csp-click-id="static-37">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
                 stroke-linecap="round" stroke-linejoin="round">
                 <path d="M20 6L9 17l-5-5" />
@@ -1128,7 +1334,7 @@
               Chromebookを入れました。返却完了
             </button>
             <p class="door-manual-hint" id="return-manual-auto-hint"></p>
-            <button class="secondary-btn" onclick="deferDoorCompletion()">あとで対応する（トップに戻る）</button>
+            <button class="secondary-btn" data-csp-click-id="static-10">あとで対応する（トップに戻る）</button>
           </div>
         </div>
       </div>
@@ -1136,9 +1342,9 @@
 
       <div class="page" id="page-return-done">
         <div class="page-inner">
-          <div class="done-wrapper">
+          <div class="done-wrapper" id="return-done-wrapper">
 
-            <div class="done-card">
+            <div class="done-card" id="return-done-card">
               <div class="done-icon-wrap">
                 <div class="done-ring-pulse"></div>
                 <div class="done-icon">
@@ -1160,9 +1366,9 @@
                       <circle cx="12" cy="8" r="4" />
                       <path d="M4 21c0-4 4-6 8-6s8 2 8 6" />
                     </svg>
-                    利用者
+                    状態
                   </span>
-                  <span class="done-summary-value" id="return-done-name">---</span>
+                  <span class="done-summary-value" id="return-done-status">---</span>
                 </div>
                 <div class="done-summary-divider"></div>
                 <div class="done-summary-row">
@@ -1189,14 +1395,48 @@
                   <span class="done-summary-value" id="return-done-time">---</span>
                 </div>
               </div>
+              <div class="return-overdue-notice" id="return-done-overdue-notice" style="display:none"
+                role="status" aria-live="polite">
+                <div class="return-overdue-heading">延滞に伴う貸出制限</div>
+                <div class="return-overdue-items">
+                  <div class="return-overdue-item" id="return-done-person-restriction">
+                    <span class="return-overdue-label">あなたへの貸出制限</span>
+                    <strong class="return-overdue-period" id="return-done-person-period">---</strong>
+                    <span class="return-overdue-until" id="return-done-person-until">再開予定：---</span>
+                  </div>
+                  <div class="return-overdue-item" id="return-done-global-restriction">
+                    <span class="return-overdue-label">全体の貸出停止</span>
+                    <strong class="return-overdue-period" id="return-done-global-period">---</strong>
+                    <span class="return-overdue-until" id="return-done-global-until">再開予定：---</span>
+                  </div>
+                </div>
+              </div>
+              <div class="recording-save-status" id="return-done-recording-status" style="display:none" role="status" aria-live="polite">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M15 10l4.553-2.069A1 1 0 0 1 21 8.82v6.36a1 1 0 0 1-1.447.89L15 14" />
+                  <rect x="2" y="6" width="14" height="12" rx="2" />
+                </svg>
+                <span>本人確認録画を保存しました</span>
+              </div>
             </div>
+
+            <section class="return-feedback" aria-labelledby="return-feedback-title">
+              <div class="return-feedback-title" id="return-feedback-title">今回の使い心地は？ <span>任意・1タップ</span></div>
+              <div class="return-feedback-options" id="return-feedback-options">
+                <button type="button" data-csp-click-id="static-38">よかった</button>
+                <button type="button" data-csp-click-id="static-39">ふつう</button>
+                <button type="button" data-csp-click-id="static-40">困った</button>
+              </div>
+              <div class="return-feedback-status" id="return-feedback-status" role="status" aria-live="polite"></div>
+            </section>
 
             <div class="done-footer">
               <div class="auto-return-bar">
                 <div class="auto-return-bar-fill" id="auto-return-fill"></div>
               </div>
               <div class="auto-return-label" id="auto-return-label">8秒後に自動でトップへ戻ります</div>
-              <button class="secondary-btn" style="max-width:240px;" onclick="cancelAutoReturn(); goTo('top')">
+              <button class="secondary-btn" style="max-width:240px;" data-csp-click-id="static-41">
                 今すぐトップに戻る
               </button>
             </div>
@@ -1208,66 +1448,158 @@
     </main>
   </div>
 
-
+  <div class="daily-checkout-closed" id="daily-checkout-closed" role="status" aria-live="polite" style="display:none;">
+    <div class="daily-checkout-closed-content">
+      <div class="daily-checkout-closed-icon" aria-hidden="true">
+        <svg viewBox="0 0 48 48" fill="none">
+          <circle cx="24" cy="24" r="21" />
+          <path d="m14 24 7 7 14-15" />
+        </svg>
+      </div>
+      <p class="daily-checkout-closed-eyebrow">本日の受付</p>
+      <h1>本日の貸出・返却は終了しました</h1>
+      <p class="daily-checkout-closed-description">貸出中の端末はありません。返却もすべて完了しています。</p>
+      <p class="daily-checkout-closed-reopen">新しい貸し出しは翌日から再開します</p>
+    </div>
+  </div>
 
   <div id="toast-container" aria-live="polite" aria-atomic="false"></div>
 
+  <section id="eco-mode-overlay" class="eco-mode-overlay" role="region" aria-label="キオスクのエコモード"
+    aria-hidden="true" tabindex="-1" hidden>
+    <div class="eco-mode-screen">
+      <div class="eco-mode-stars" aria-hidden="true"></div>
+      <div class="eco-mode-badge"><span class="eco-mode-dot"></span><span id="eco-mode-badge">エコモード稼働中</span></div>
+
+      <main class="eco-mode-main">
+        <div class="eco-mode-mascot-wrap">
+          <img class="eco-mode-mascot" src="img/Eco_mode_image.png" alt="">
+          <div class="eco-mode-zzz" aria-hidden="true">
+            <span>Z</span>
+            <span>z</span>
+            <span>z</span>
+          </div>
+        </div>
+        <h1 class="eco-mode-title" id="eco-mode-title">ひと休み中</h1>
+        <p class="eco-mode-subtitle" id="eco-mode-subtitle">ECO MODE — 操作待ち</p>
+        <time class="eco-mode-clock" id="eco-mode-clock">--:--:--</time>
+        <p class="eco-mode-date" id="eco-mode-date"></p>
+      </main>
+
+      <footer class="eco-mode-footer">
+        <p class="eco-mode-hint" id="eco-mode-wake-hint">画面をタップすると、すぐに利用を再開できます</p>
+        <p class="eco-mode-power-error" id="eco-mode-power-error" role="alert" hidden></p>
+      </footer>
+    </div>
+  </section>
 
 
-  <div id="maintenance-overlay" class="maintenance-overlay" style="display:none;">
-    <div class="maintenance-card">
-      <div class="maintenance-icon">
-        <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-          stroke-linecap="round" stroke-linejoin="round">
-          <path
-            d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
-        </svg>
-      </div>
-      <div class="maintenance-title" id="maintenance-title">システムメンテナンス中</div>
-      <div class="maintenance-msg" id="maintenance-msg">現在、システムの保守点検を行っております。<br>しばらくお待ちください。</div>
+
+  <div id="maintenance-overlay" class="maintenance-overlay system-status-overlay" style="display:none;"
+    role="alertdialog" aria-modal="true" aria-labelledby="maintenance-title" aria-describedby="maintenance-msg">
+    <div class="maintenance-card system-status-card">
+      <section class="system-status-main">
+        <div class="maintenance-icon system-status-icon system-status-icon--maintenance" aria-hidden="true">
+          <svg class="lucide lucide-wrench" width="56" height="56" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+          </svg>
+        </div>
+        <div class="system-status-eyebrow"><span class="system-status-dot"></span>ただいま利用できません</div>
+        <h1 class="maintenance-title system-status-title" id="maintenance-title">システムメンテナンス中</h1>
+        <p class="maintenance-msg system-status-message" id="maintenance-msg">
+          <span class="system-status-line">現在、システムの保守点検を行っております。</span><span class="system-status-line">しばらくお待ちください。</span>
+        </p>
+      </section>
+      <aside class="system-status-side">
+        <div class="system-status-side-label">ご利用について</div>
+        <div class="system-status-detail">
+          <span class="system-status-detail-icon" aria-hidden="true">
+            <svg class="lucide lucide-lock-keyhole" width="20" height="20" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="16" r="1" /><rect x="3" y="10" width="18" height="12" rx="2" />
+              <path d="M7 10V7a5 5 0 0 1 10 0v3" />
+            </svg>
+          </span>
+          <span><strong>貸出・返却は一時停止中</strong><small>安全のため、すべての操作を停止しています。</small></span>
+        </div>
+        <div class="system-status-note">再開時刻は、学校からのお知らせをご確認ください。</div>
+      </aside>
     </div>
   </div>
 
-  <div id="lending-suspended-overlay" class="lending-suspended-overlay" style="display:none;"
+  <div id="lending-suspended-overlay" class="lending-suspended-overlay system-status-overlay" style="display:none;"
     role="dialog" aria-modal="true" aria-labelledby="lending-suspended-title" aria-describedby="lending-suspended-msg">
-    <div class="lending-suspended-card">
-      <div class="lending-suspended-icon">
-        <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
-          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="5" width="18" height="16" rx="2" />
-          <path d="M16 3v4M8 3v4M3 10h18M8 15h3" />
-        </svg>
-      </div>
-      <div class="lending-suspended-eyebrow">貸出一時休止</div>
-      <div class="maintenance-title" id="lending-suspended-title">ただいま貸出を休止しています</div>
-      <div class="maintenance-msg" id="lending-suspended-msg">
-        貸出の再開予定日までお待ちください。お持ちの端末の返却は通常どおり行えます。
-      </div>
-      <button class="lending-suspended-return-btn" type="button" onclick="goToReturn()">
-        端末を返却する
-      </button>
-      <div class="lending-suspended-note">返却は貸出休止中も利用できます</div>
+    <div class="lending-suspended-card system-status-card">
+      <section class="system-status-main">
+        <div class="lending-suspended-icon system-status-icon system-status-icon--suspended" aria-hidden="true">
+          <svg class="lucide lucide-calendar-days" width="54" height="54" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 2v4M16 2v4M3 10h18" /><rect x="3" y="4" width="18" height="18" rx="2" />
+            <path d="M8 14h.01M12 14h.01M16 14h.01M8 18h.01M12 18h.01" />
+          </svg>
+        </div>
+        <div class="system-status-eyebrow system-status-eyebrow--amber"><span class="system-status-dot"></span>貸出一時休止</div>
+        <h1 class="maintenance-title system-status-title" id="lending-suspended-title">ただいま貸出を休止しています</h1>
+        <p class="maintenance-msg system-status-message" id="lending-suspended-msg">
+          <span class="system-status-line">貸出は一時休止しています。</span><span class="system-status-line">お持ちの端末の返却は通常どおり利用できます。</span>
+        </p>
+      </section>
+      <aside class="system-status-side system-status-side--action" id="lending-suspended-return-panel">
+        <div class="system-status-side-label">返却をご希望の方</div>
+        <div class="system-status-detail">
+          <span class="system-status-detail-icon system-status-detail-icon--green" aria-hidden="true">
+            <svg class="lucide lucide-rotate-ccw" width="21" height="21" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 2v6h6" /><path d="M3 8a9 9 0 1 1-1 5" />
+            </svg>
+          </span>
+          <span><strong>返却はいつもどおり</strong><small>貸出休止中も、端末の返却を受け付けています。</small></span>
+        </div>
+        <button class="lending-suspended-return-btn" type="button" data-csp-click-id="static-2" disabled>
+          <svg class="lucide lucide-arrow-right" width="20" height="20" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 12h14M12 5l7 7-7 7" />
+          </svg>
+          端末を返却する
+        </button>
+        <div class="lending-suspended-note" id="lending-suspended-note">再開予定は、学校からのお知らせをご確認ください。</div>
+      </aside>
     </div>
   </div>
 
 
-  <div id="arduino-down-overlay" class="arduino-down-overlay" style="display:none;" role="alertdialog" aria-modal="true"
+  <div id="arduino-down-overlay" class="arduino-down-overlay system-status-overlay" style="display:none;" role="alertdialog" aria-modal="true"
     aria-live="assertive" aria-labelledby="arduino-down-title" aria-describedby="arduino-down-msg">
-    <div class="arduino-down-card">
-      <div class="arduino-down-icon">
-        <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-          stroke-linecap="round" stroke-linejoin="round">
-          <path d="M9 2v4M15 2v4M6 10h12l-1 5a5 5 0 0 1-10 0l-1-5z" />
-          <path d="M3 3l18 18" />
-        </svg>
-      </div>
-      <div class="arduino-down-title" id="arduino-down-title">システム停止中</div>
-      <div class="arduino-down-msg" id="arduino-down-msg">
-        施錠装置（Arduino）との接続が切れたため、安全のためシステムを停止しています。<br>
-        復旧するまで、貸出・返却はご利用いただけません。<br>
-        近くの先生かサーバー室にお声がけください。
-      </div>
-      <button class="arduino-down-admin-btn" onclick="showAdminPasswordDialog()">管理者の方はこちら</button>
+    <div class="arduino-down-card system-status-card">
+      <section class="system-status-main">
+        <div class="arduino-down-icon system-status-icon system-status-icon--offline" aria-hidden="true">
+          <svg class="lucide lucide-power-off" width="56" height="56" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18.36 6.64a9 9 0 1 1-12.73 0" /><line x1="12" y1="2" x2="12" y2="12" />
+            <line x1="3" y1="3" x2="21" y2="21" />
+          </svg>
+        </div>
+        <div class="system-status-eyebrow system-status-eyebrow--red"><span class="system-status-dot"></span>接続を確認しています</div>
+        <h1 class="arduino-down-title system-status-title" id="arduino-down-title">施錠装置に接続できません</h1>
+        <p class="arduino-down-msg system-status-message" id="arduino-down-msg">
+          <span class="system-status-line">Arduino（施錠装置）との通信が切れています。</span><span class="system-status-line">安全のため、貸出・返却を一時停止しています。</span>
+        </p>
+      </section>
+      <aside class="system-status-side">
+        <div class="system-status-side-label">復旧までのお願い</div>
+        <div class="system-status-detail">
+          <span class="system-status-detail-icon system-status-detail-icon--red" aria-hidden="true">
+            <svg class="lucide lucide-shield-alert" width="21" height="21" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11z" />
+              <path d="M12 8v4M12 16h.01" />
+            </svg>
+          </span>
+          <span><strong>操作せず、そのままお待ちください</strong><small><span class="system-status-line">接続は自動で再確認しています。</span><span class="system-status-line">端末を無理に取り出さないでください。</span></small></span>
+        </div>
+        <div class="system-status-note system-status-note--alert">お急ぎの場合は、近くの先生へお知らせください。</div>
+      </aside>
     </div>
   </div>
 
@@ -1285,19 +1617,25 @@
     </div>
   </div>
 
-  <script src="js/devices.js"></script>
-  <script src="js/config.js"></script>
-  <script src="js/nav-lock.js"></script>
-  <script src="js/fullscreen.js"></script>
-  <script src="js/api.js"></script>
-  <script src="js/camera.js"></script>
-  <script src="js/checkout-form-reset.js"></script>
-  <script src="js/ui.js"></script>
-  <script src="js/vendor/tf.min.js"></script>
-  <script src="js/vendor/teachablemachine-image.min.js"></script>
-  <script src="js/logout-check.js"></script>
-  <script src="js/app.js"></script>
-
+  <!-- すべてのスクリプトを defer で統一する。
+       defer はHTMLパースをブロックせず、DOMContentLoaded前に記述順で実行される。
+       特に tf.min.js (1.5MB) の同期評価による初回遷移の詰まりを解消するため、
+       全スクリプトを defer にして実行順を維持したまま非同期ロードに切り替える。 -->
+  <script src="js/kiosk-background.js" defer></script>
+  <script src="js/devices.js" defer></script>
+  <script src="js/config.js" defer></script>
+  <script src="js/nav-lock.js" defer></script>
+  <script src="js/fullscreen.js" defer></script>
+  <script src="js/api.js" defer></script>
+  <script src="js/camera.js" defer></script>
+  <script src="js/checkout-form-reset.js" defer></script>
+  <script src="js/ui.js" defer></script>
+  <script src="js/eco-mode.js" defer></script>
+  <script src="js/vendor/tf.min.js" defer></script>
+  <script src="js/vendor/teachablemachine-image.min.js" defer></script>
+  <script src="js/logout-check.js" defer></script>
+  <script src="js/app.js" defer></script>
+  <script src="js/csp-bindings.js" defer></script>
 </body>
 
 </html>

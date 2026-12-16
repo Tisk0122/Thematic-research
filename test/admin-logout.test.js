@@ -7,7 +7,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'js', 'admin.js'), 'utf8');
-const start = source.indexOf('async function logoutAdmin() {');
+const start = source.indexOf('async function logoutAdmin(options = {}) {');
 const end = source.indexOf('\n}\n\n// 全画面から抜け出す', start);
 assert.notEqual(start, -1, 'logoutAdmin が見つかりません');
 assert.notEqual(end, -1, 'logoutAdmin の終端が見つかりません');
@@ -37,4 +37,57 @@ test('サーバーログアウト失敗時は管理者セッションを消さ�
   assert.equal(state.removed, false);
   assert.equal(state.loginShown, false);
   assert.match(state.toast, /ログアウトできませんでした/);
+});
+
+test('通常ログアウトは確認後にログイン画面を表示する', async () => {
+  const state = { loginShown: false, redirect: '' };
+  const context = {
+    showConfirm: async () => true,
+    apiFetch: async () => ({ ok: true }),
+    sessionStorage: { removeItem() {} },
+    clearAdminBackgroundTasks() {},
+    showLoginScreen() { state.loginShown = true; },
+    location: { set href(value) { state.redirect = value; } },
+    console: { error() {} }
+  };
+  vm.runInNewContext([
+    `const SESSION_KEY = 'admin_session_token';`,
+    `let sessionToken = 'active-session';`,
+    logoutFunction,
+    'globalThis.runLogout = logoutAdmin;',
+    'globalThis.getSessionToken = () => sessionToken;'
+  ].join('\n\n'), context);
+
+  await context.runLogout();
+  assert.equal(context.getSessionToken(), null);
+  assert.equal(state.loginShown, true);
+  assert.equal(state.redirect, '');
+});
+
+test('貸出状況ボードへ戻るときは確認後に管理者セッションを終了して遷移する', async () => {
+  const state = { confirmation: null, loginShown: false, redirect: '' };
+  const context = {
+    showConfirm: async (...args) => { state.confirmation = args; return true; },
+    apiFetch: async () => ({ ok: true }),
+    sessionStorage: { removeItem() {} },
+    clearAdminBackgroundTasks() {},
+    showLoginScreen() { state.loginShown = true; },
+    location: { set href(value) { state.redirect = value; } },
+    console: { error() {} }
+  };
+  vm.runInNewContext([
+    `const SESSION_KEY = 'admin_session_token';`,
+    `let sessionToken = 'active-session';`,
+    logoutFunction,
+    'globalThis.runLogout = logoutAdmin;',
+    'globalThis.getSessionToken = () => sessionToken;'
+  ].join('\n\n'), context);
+
+  await context.runLogout({ redirectTo: 'board.html' });
+  assert.equal(state.confirmation[0], '貸出状況ボードへ戻る');
+  assert.match(state.confirmation[1], /貸出状況ボードへ戻ります/);
+  assert.equal(state.confirmation[2].okLabel, 'ボードへ戻る');
+  assert.equal(context.getSessionToken(), null);
+  assert.equal(state.redirect, 'board.html');
+  assert.equal(state.loginShown, false);
 });

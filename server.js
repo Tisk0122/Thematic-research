@@ -1,14 +1,140 @@
 'use strict';
 
 const http = require('http');
+const os = require('os');
 const fs = require('fs');
 const fsp = require('fs').promises;
+const readline = require('readline');
 const path = require('path');
 const crypto = require('crypto');
 const child_process = require('child_process');
 const { safeDecodePath } = require('./lib/safe-decode');
+const { setContentSecurityPolicy } = require('./lib/csp-policy');
+const { validatePasswordConfirmation } = require('./lib/password-validation');
+const { normalizeEmail } = require('./local-db/normalize');
+const { createTestModeInstance } = require('./local-db/test-mode-instance');
+const TestModeScenarios = require('./local-db/test-mode-scenarios');
+const { writeConfigEnvValue: writeConfigEnvFileValue } = require('./lib/config-env');
+const {
+  createAnalyticsLog,
+  DEFAULT_LOCAL_SPOOL_BYTES,
+  LOCAL_RETENTION_DAYS
+} = require('./lib/analytics-log');
+const {
+  encodeCommand,
+  encodeLegacyCommand,
+  findPendingReplyIndex,
+  parseTaggedReply
+} = require('./lib/serial-protocol');
+const { handleAnalyticsSummaryRequest } = require('./lib/analytics-summary-api');
+const { handleAnalyticsLogListRequest } = require('./lib/analytics-log-list-api');
+const {
+  handleGradeClassUsageRequest,
+  writeGradeClassUsageSnapshots
+} = require('./lib/grade-class-usage-api');
+const { handleAuditWriteRequest } = require('./lib/audit-write-api');
+const { createBoardAnalyticsApi } = require('./lib/board-analytics-api');
+const { buildBoardTodayActivities } = require('./lib/board-today-activities');
+const { suspendDisplay } = require('./lib/display-power');
 const LDB = require('./local-db/lending');
-const { createSyncJob, getSyncStatus, resetEmptyGuard } = require('./local-db/sync');
+const TEST_MODE_DIR = path.join(__dirname, 'data', 'test-mode');
+const TEST_MODE_DB_PATH = path.join(TEST_MODE_DIR, 'app.db');
+const TEST_MODE_RECORDINGS_DIR = path.join(TEST_MODE_DIR, 'recordings');
+let _testModeInstance = null;
+
+function isTestModeEnabled() {
+  const result = LDB.getSettings();
+  if (!result.success || !result.settings) {
+    throw new Error(result.message || '保存済み設定の読み込みに失敗しました');
+  }
+  return result.settings.testMode === true;
+}
+
+function refreshTestModeSettings(instance) {
+  const saved = LDB.getSettings();
+  if (!saved.success || !saved.settings) {
+    throw new Error(saved.message || '保存済み設定の読み込みに失敗しました');
+  }
+  const settings = { ...saved.settings, testMode: true };
+  const current = instance.db.prepare('SELECT data_json FROM settings WHERE id = 1').get();
+  const dataJson = JSON.stringify(settings);
+  if (!current || current.data_json !== dataJson) {
+    instance.db.prepare(`
+      INSERT INTO settings (id, data_json, updated_at, updated_by) VALUES (1, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json,
+        updated_at = excluded.updated_at, updated_by = excluded.updated_by
+    `).run(dataJson, saved.updatedAt || new Date().toISOString(), saved.updatedBy || 'テストモード');
+  }
+}
+
+function assertTestModeStorageIsSafe() {
+  if (fs.existsSync(TEST_MODE_DIR) && fs.lstatSync(TEST_MODE_DIR).isSymbolicLink()) {
+    throw new Error('テストデータ保存先がシンボリックリンクのため、安全のため操作を中止しました');
+  }
+}
+
+function initializeTestModeStorage({ fresh = false } = {}) {
+  assertTestModeStorageIsSafe();
+  if (fresh) removeTestModeStorage();
+  let created = false;
+  if (!_testModeInstance) {
+    fs.mkdirSync(TEST_MODE_DIR, { recursive: true });
+    _testModeInstance = createTestModeInstance(TEST_MODE_DB_PATH);
+    created = true;
+  }
+  TestModeScenarios.ensureScenarioTable(_testModeInstance.db);
+  refreshTestModeSettings(_testModeInstance);
+  if (created) {
+    const failures = (LDB.getFailures().failures || []).filter(failure => failure.status === '故障中');
+    const insertFailure = _testModeInstance.db.prepare(`
+      INSERT INTO failures (device_id, reported_at, name, email, resolved_at, status, loan_id)
+      VALUES (?, ?, ?, ?, '', '故障中', ?)
+    `);
+    for (const failure of failures) {
+      const exists = _testModeInstance.db.prepare(
+        `SELECT 1 FROM failures WHERE device_id = ? AND status = '故障中'`
+      ).get(failure.deviceId);
+      if (!exists) insertFailure.run(
+        failure.deviceId,
+        failure.reportedAt || new Date().toISOString(),
+        failure.name || '',
+        failure.email || '',
+        failure.loanId || ''
+      );
+    }
+  }
+  return _testModeInstance;
+}
+
+function removeTestModeStorage() {
+  assertTestModeStorageIsSafe();
+  if (_testModeInstance) {
+    _testModeInstance.db.close();
+    _testModeInstance = null;
+  }
+  fs.rmSync(TEST_MODE_DIR, { recursive: true, force: true });
+}
+
+function getOperationalLDB() {
+  if (!isTestModeEnabled()) return LDB;
+  return initializeTestModeStorage().lending;
+}
+
+function getTestModeScenarioState() {
+  if (!isTestModeEnabled()) return { scenario: 'none', pageId: '', loanId: '' };
+  const instance = initializeTestModeStorage();
+  return TestModeScenarios.readScenario(instance.db);
+}
+
+function getPublicTestModeScenario() {
+  const { scenario, pageId } = getTestModeScenarioState();
+  return { scenario, pageId };
+}
+// データ整合性の確認・修復(/api/integrity)。dbインスタンス自体は lending.js 経由でも
+// 読み込まれているが、整合性チェックは引数で受け取る実装のため明示的に取得する。
+const db = require('./local-db/db');
+const { runIntegrityCheck, runIntegrityRepair } = require('./local-db/integrity');
+const { createSyncJob, getSyncStatus } = require('./local-db/sync');
 const { createEmailQueueWorker } = require('./local-db/email_queue');
 const { createRemoteSettingsJob } = require('./local-db/remote_settings_job');
 const { createRemoteSettingsApi } = require('./local-db/remote_settings_api');
@@ -21,48 +147,38 @@ const {
 } = require('./local-db/backup');
 const externalStorage = require('./external-storage');
 const ALL_DEVICES = require('./js/devices');
-const { parseGasUrl } = require('./lib/gas-url');
-const gasUrlConfig = parseGasUrl(process.env.GAS_URL);
+const { createDoorHealthTracker } = require('./door-health');
+const { createDoorEventRecorder } = require('./lib/door-events');
+const { parseGasUrl, resolveGasUrlSetting } = require('./lib/gas-url');
+const { ensureSyncToken } = require('./lib/sync-token');
+const { isTemporaryAssetName, writeRequestBodyToFile } = require('./lib/asset-upload');
+const { writeJsonAtomically } = require('./lib/atomic-json-file');
+const {
+  applySettingsTransaction,
+  isSettingsTransactionActive,
+  validateLocalSettings,
+  withSettingsTransactionLock
+} = require('./lib/settings-transaction');
+const gasUrlConfig = parseGasUrl(resolveGasUrlSetting(process.env.GAS_URL, __dirname));
 const GAS_URL = gasUrlConfig.url;
 const GAS_URL_ERROR = gasUrlConfig.error;
+const COLORS = {
+  reset: "\x1b[0m", green: "\x1b[32m", yellow: "\x1b[33m",
+  red: "\x1b[31m", cyan: "\x1b[36m", gray: "\x1b[90m",
+};
 
 // ---------------------------------------------------------------------------
 // スプレッドシート同期(syncFromLocal)用の認証トークン
 // ---------------------------------------------------------------------------
 // GAS_URLが設定されている場合のみトークンを生成し、config.envに保存する。
 // GAS側は初回リクエストを信用しないため、導入時に管理者が同じ値を
-// スクリプトプロパティへ事前登録する。URLが未設定なら固定の既定URLを使う。
-function _ensureSyncToken() {
-  if (process.env.SYNC_TOKEN) return process.env.SYNC_TOKEN;
-
-  const configPath = path.join(__dirname, 'config.env');
-  let token = '';
-  try {
-    if (fs.existsSync(configPath)) {
-      const already = fs.readFileSync(configPath, 'utf8');
-      const m = already.match(/^SYNC_TOKEN=(\S+)/m);
-      if (m && m[1]) token = m[1];
-    }
-  } catch (e) {
-    slog('WARN', `SYNC_TOKENをconfig.envから読み込めませんでした: ${e.message}`);
-  }
-  if (!token) {
-    token = crypto.randomBytes(16).toString('hex');
-    try {
-      if (fs.existsSync(configPath)) {
-        const already = fs.readFileSync(configPath, 'utf8');
-        if (!/^SYNC_TOKEN=/m.test(already)) {
-          fs.appendFileSync(configPath, `\n# スプレッドシート同期のペアリング用トークン（自動生成・変更不要）\nSYNC_TOKEN=${token}\n`);
-        }
-      }
-    } catch (e) {
-      slog('WARN', `SYNC_TOKENをconfig.envへ保存できませんでした（次回起動時に再生成されます）: ${e.message}`);
-    }
-  }
-  process.env.SYNC_TOKEN = token;
-  return token;
-}
-const SYNC_TOKEN = GAS_URL ? _ensureSyncToken() : '';
+// スクリプトプロパティへ事前登録する。
+const SYNC_TOKEN = GAS_URL ? ensureSyncToken({
+  environmentValue: process.env.SYNC_TOKEN,
+  configPath: path.join(__dirname, 'config.env'),
+  onWarning: (message) => slog('WARN', message)
+}) : '';
+if (SYNC_TOKEN) process.env.SYNC_TOKEN = SYNC_TOKEN;
 
 // これらのアクションはローカルSQLiteで処理する(GASには転送しない)。
 // 貸出・返却・解錠可否といった「今すぐ動く必要がある」処理は、
@@ -70,11 +186,16 @@ const SYNC_TOKEN = GAS_URL ? _ensureSyncToken() : '';
 // GASへは scheduleSync() が別途バックグラウンドでミラーを反映する。
 const LOCAL_READ_ACTIONS = new Set([
   'getLoans', 'getHistory', 'getBlacklist', 'getFailures',
-  'getSettings', 'getAvailableDevice', 'getUsers'
+  'getSettings', 'getAvailableDevice', 'getUsers',
+  'getKioskLoans', 'getKioskFailures'
+]);
+const ADMIN_READ_ACTIONS = new Set([
+  'getLoans', 'getHistory', 'getBlacklist', 'getFailures', 'getSettings', 'getUsers',
+  'getEmailVerifications'
 ]);
 const LOCAL_WRITE_ACTIONS = new Set([
   'checkoutPrepare', 'checkoutCancel', 'checkoutCommit', 'checkout', 'checkoutAuto',
-  'returnVerify', 'returnComplete',
+  'returnVerify', 'returnComplete', 'saveUsageRating',
   'addBlacklist', 'removeBlacklist', 'clearData', 'updateSettings',
   'forceReturnLoan', 'editHistoryEntry', 'deleteHistoryEntry',
   'updateUser', 'deleteUser',
@@ -88,6 +209,10 @@ const LOCAL_WRITE_ACTIONS = new Set([
   'addFailure', 'resolveFailure'
 ]);
 const LOCAL_ACTIONS = new Set([...LOCAL_READ_ACTIONS, ...LOCAL_WRITE_ACTIONS]);
+const GRADE_CLASS_USAGE_REFRESH_ACTIONS = new Set([
+  'checkoutCommit', 'checkout', 'checkoutAuto', 'returnComplete',
+  'forceReturnLoan', 'editHistoryEntry', 'deleteHistoryEntry', 'clearData'
+]);
 
 // このアクションが呼ばれた後は、ミラー(スプレッドシート)を
 // 早めに追いつかせたいもの。
@@ -98,17 +223,10 @@ const SYNC_TRIGGER_ACTIONS = new Set([
   'updateUser', 'deleteUser', 'addFailure', 'resolveFailure'
 ]);
 function scheduleSync(action) {
-  if (SYNC_TRIGGER_ACTIONS.has(action)) {
+  if (!isTestModeEnabled() && SYNC_TRIGGER_ACTIONS.has(action)) {
     syncJob.requestSync();
   }
 }
-
-const syncJob = createSyncJob({
-  gasUrl: GAS_URL,
-  token: SYNC_TOKEN,
-  intervalMs: Number(process.env.SYNC_INTERVAL_MS) || 3 * 60 * 1000,
-  logger: { warn: (msg) => slog('WARN', msg) }
-});
 
 // リモート設定（GASの「郵便受け」に登録された設定変更の依頼）。
 // 外向きHTTPSで取りに行くだけで、受け取った依頼は「承認待ち」として保管する。
@@ -120,14 +238,32 @@ const remoteSettingsJob = createRemoteSettingsJob({
   logger: { info: (msg) => slog('INFO', msg), warn: (msg) => slog('WARN', msg) },
   // 自動適用(既定: メンテナンスモード・貸出の一時休止)に使う。承認が必要な項目はここを通らない。
   deps: {
-    applySettings: (partial, by) => { pushSettingsLocal(partial, by); snapshotSettingsBackup('auto'); },
+    applySettings: (partial, by) => {
+      if (isSettingsTransactionActive()) throw new Error('設定の保存中です。次回の同期で再試行します。');
+      pushSettingsLocal(partial, by);
+      snapshotSettingsBackup('auto');
+    },
     snapshotBefore: () => snapshotSettingsBackup('auto'),
     audit: (action, detail, target) => writeAuditLog(action, detail, target)
   }
 });
+
+// GAS呼び出しのレート制限対策:
+// remoteSettingsJob の相乗りデリゲートを syncJob に渡すことで、
+// syncFromLocal と remoteSettingsSync を 1 回の HTTP 呼び出しにまとめる。
+// (syncJob が動く間は remoteSettingsJob の独自タイマーは重複スキップされる)
+const syncJob = createSyncJob({
+  gasUrl: GAS_URL,
+  token: SYNC_TOKEN,
+  intervalMs: Number(process.env.SYNC_INTERVAL_MS) || 3 * 60 * 1000,
+  logger: { warn: (msg) => slog('WARN', msg) },
+  onResult: ({ trigger, outcome }) => analyticsLog.record('sync_completed', { trigger, outcome }),
+  rsSyncDelegate: (GAS_URL && SYNC_TOKEN) ? remoteSettingsJob.createDelegate() : undefined
+});
 const remoteSettingsApi = createRemoteSettingsApi({
   getSettings: () => LDB.getSettings(),
   applySettings: (partial, by) => {
+    if (isSettingsTransactionActive()) throw new Error('設定の保存中です。時間をおいて再度お試しください。');
     pushSettingsLocal(partial, by);
     snapshotSettingsBackup('auto');
   },
@@ -148,7 +284,6 @@ const remoteSettingsApi = createRemoteSettingsApi({
 const emailQueueWorker = createEmailQueueWorker({
   gasUrl: GAS_URL,
   token: SYNC_TOKEN,
-  pollIntervalMs: Number(process.env.EMAIL_QUEUE_POLL_INTERVAL_MS) || 10 * 1000,
   logger: {
     info: (msg) => slog('INFO', msg),
     warn: (msg) => slog('WARN', msg),
@@ -163,11 +298,146 @@ const backupJob = createBackupJob({
   intervalMs: Number(process.env.BACKUP_INTERVAL_MS) || 6 * 60 * 60 * 1000,
   retentionDays: Number(process.env.BACKUP_RETENTION_DAYS) || 30,
   maxBackups: Number(process.env.BACKUP_MAX_COUNT) || 60,
-  logger: { info: (msg) => slog('INFO', msg), warn: (msg) => slog('WARN', msg) }
+  logger: { info: (msg) => slog('INFO', msg), warn: (msg) => slog('WARN', msg) },
+  onResult: ({ kind, outcome }) => analyticsLog.record('backup_completed', { kind, outcome })
 });
 
+function maskKioskEmail(email) {
+  const value = typeof email === 'string' ? email.trim() : '';
+  const at = value.indexOf('@');
+  if (at <= 0) return '';
+  return `${value.slice(0, Math.min(2, at))}***${value.slice(at)}`;
+}
+
+// 管理画面側が postAudit で独自に記録している操作。二重記録を避けるため、
+// 管理者セッション付きの /api/gas 経由ではサーバー側の自動記録をしない。
+const CLIENT_AUDITED_ADMIN_ACTIONS = new Set([
+  'checkoutCommit', 'forceReturnLoan', 'editHistoryEntry', 'deleteHistoryEntry',
+  'clearData', 'updateSettings', 'updateUser', 'deleteUser',
+  'addFailure', 'resolveFailure', 'addBlacklist', 'removeBlacklist'
+]);
+
+// 返却・貸出確定の後では貸出中の記録が消えているため、実行者と端末を監査ログへ
+// 残せるよう、操作前に対象貸出を控えておく。
+function _lookupAuditLoan(params) {
+  const loanId = params && (params.loanId || params.id);
+  if (!loanId) return null;
+  try {
+    const loans = (getOperationalLDB().getLoans().loans) || [];
+    return loans.find(loan => String(loan.id) === String(loanId)) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// キオスクからの貸出・返却など、これまで監査ログに残っていなかった操作を記録する。
+// 失敗も理由付きで残し、あとから「誰が・いつ・何を」を追えるようにする。
+function _auditLocalAction(action, params, result, actor, loan) {
+  if (!LOCAL_WRITE_ACTIONS.has(action)) return;
+  const p = params || {};
+  const r = result && typeof result === 'object' ? result : {};
+  const success = r.success !== false;
+  const deviceId = p.deviceId || r.deviceId || (loan && loan.deviceId) || '';
+  const name = p.name || r.name || (loan && loan.name) || '';
+  const person = name ? `（${name}）` : '';
+  const reason = success ? '' : `：${String(r.message || '失敗').slice(0, 160)}`;
+  const target = deviceId || '';
+
+  switch (action) {
+    case 'checkoutPrepare':
+      _audit(success ? '貸出開始' : '貸出失敗', `${deviceId || '端末未定'} の貸出を開始${person}${reason}`, target);
+      return;
+    case 'checkoutCancel':
+      _audit('貸出キャンセル', `${deviceId || '端末未定'} の貸出をキャンセル${person}`, target);
+      return;
+    case 'checkoutCommit':
+    case 'checkout':
+    case 'checkoutAuto':
+      _audit(success ? '貸出' : '貸出失敗', `${deviceId || '端末未定'} を貸出${person}${reason}`, target);
+      return;
+    case 'returnVerify':
+      _audit(success ? '返却本人確認' : '返却本人確認失敗', `${deviceId || '端末'} の返却本人確認${person}${reason}`, target);
+      return;
+    case 'returnComplete':
+      _audit(success ? '返却' : '返却失敗', `${deviceId || '端末'} を返却${person}${reason}`, target);
+      return;
+    case 'saveUsageRating':
+      _audit('利用評価', `${deviceId || '端末'} の利用評価を保存${person}${reason}`, target);
+      return;
+    case 'forceReturnLoan':
+      _audit('強制返却', `${deviceId || '端末'}${person} を強制的に返却${reason}`, target);
+      return;
+    case 'editHistoryEntry':
+      _audit('履歴編集', `${p.id || '履歴'} を編集${reason}`, p.id ? String(p.id) : '');
+      return;
+    case 'deleteHistoryEntry':
+      _audit('履歴削除', `${p.id || '履歴'} を削除${reason}`, p.id ? String(p.id) : '');
+      return;
+    case 'clearData':
+      _audit('データ初期化', `対象: ${p.target || 'all'}${reason}`);
+      return;
+    case 'updateSettings':
+      _audit('設定変更', `${actor}から運用設定を更新${reason}`);
+      return;
+    case 'addBlacklist':
+      _audit('BL追加', `${p.name || ''}${p.email ? ` (${p.email})` : ''}${reason}`);
+      return;
+    case 'removeBlacklist':
+      _audit('BL削除', `${p.name || ''}${p.email ? ` (${p.email})` : ''}${reason}`);
+      return;
+    case 'addFailure':
+      _audit('故障登録', `${p.deviceId || deviceId} を故障として登録${reason}`, p.deviceId || deviceId);
+      return;
+    case 'resolveFailure':
+      _audit('故障解除', `${p.deviceId || deviceId} の故障を解除${reason}`, p.deviceId || deviceId);
+      return;
+    case 'updateUser':
+      _audit('延滞情報編集', `${p.rowId || '利用者'} の延滞情報を更新${reason}`);
+      return;
+    case 'deleteUser':
+      _audit('延滞情報削除', `${p.rowId || '利用者'} の延滞情報を削除${reason}`);
+      return;
+    default:
+      _audit(action, `${actor}による操作${reason}`, target);
+  }
+}
+
 function callLocalAction(action, params, { sessionVerified } = {}) {
-  const fn = LDB[action];
+  const actionDb = ['getSettings', 'updateSettings'].includes(action) ? LDB : getOperationalLDB();
+  if (action === 'getKioskLoans') {
+    getCurrentSettings();
+    const result = actionDb.getLoans();
+    return {
+      success: result.success,
+      settingsUpdatedAt: _settingsUpdatedAt,
+      // 返却する人が自分の貸出を識別できるよう氏名を渡し、メールは先頭2文字だけにする。
+      loans: (result.loans || []).map((loan) => ({
+        id: loan.id,
+        deviceId: loan.deviceId,
+        name: loan.name || '',
+        maskedEmail: maskKioskEmail(loan.email),
+        checkoutTime: loan.checkoutTime || '',
+        dueTime: loan.dueTime || '',
+        overdue: loan.overdue === true,
+        isTestScenarioLoan: loan.id.startsWith(TestModeScenarios.OVERDUE_LOAN_ID_PREFIX),
+        unlockAuthorized: loan.unlockAuthorized === true,
+        isPrepared: loan.isPrepared === true,
+        returnVerifyRequired: loan.returnVerifyRequired === true,
+        returnIdentityAvailable: loan.returnIdentityAvailable === true
+      }))
+    };
+  }
+  if (action === 'getKioskFailures') {
+    const result = actionDb.getFailures();
+    return {
+      success: result.success,
+      failures: (result.failures || [])
+        .filter((failure) => failure.status === '故障中')
+        .map((failure) => ({ deviceId: failure.deviceId, status: '故障中' }))
+    };
+  }
+
+  const fn = actionDb[action];
   if (typeof fn !== 'function') {
     return { success: false, message: '不明なアクション: ' + action };
   }
@@ -177,13 +447,28 @@ function callLocalAction(action, params, { sessionVerified } = {}) {
   if (LDB.DEFAULT_SETTINGS && ['addBlacklist', 'removeBlacklist', 'clearData', 'updateSettings'].includes(action)) {
     params = Object.assign({}, params, { passcode: sessionVerified ? 'authenticated' : '' });
   }
-  const result = fn(params || {});
-  if (action === 'clearData' && result && result.success) {
-    // 管理者が意図的にデータを初期化した場合は、直後の同期が
-    // 「空になった＝事故」と誤判定されてブロックされないようにする。
-    try { resetEmptyGuard(); } catch (_) { /* 基準値のリセットに失敗しても同期自体は継続してよい */ }
+  const auditLoan = !isTestModeEnabled()
+    && ['checkoutCommit', 'checkout', 'returnVerify', 'returnComplete'].includes(action)
+    ? _lookupAuditLoan(params) : null;
+  let result = fn(params || {});
+  if (!isTestModeEnabled()
+    && !(sessionVerified && CLIENT_AUDITED_ADMIN_ACTIONS.has(action))) {
+    _auditLocalAction(action, params, result, sessionVerified ? '管理画面' : 'キオスク', auditLoan);
   }
-  scheduleSync(action);
+  if (action === 'updateSettings' && result && result.success) {
+    getCurrentSettings();
+    _broadcastSse(_getOperatingModeSsePayload());
+  }
+  if (!sessionVerified && action === 'returnVerify' && result && result.loan) {
+    result = {
+      ...result,
+      loan: { id: result.loan.id, deviceId: result.loan.deviceId }
+    };
+  }
+  if (result && result.success && GRADE_CLASS_USAGE_REFRESH_ACTIONS.has(action) && !isTestModeEnabled()) {
+    scheduleGradeClassUsageRefresh();
+  }
+  if (!isTestModeEnabled()) scheduleSync(action);
   return result;
 }
 
@@ -199,6 +484,9 @@ const SERIAL_PORT_ARG = getArg('--serial', null);
 // あることが分かるようにしておく(実際の検出は serial-bridge.js が行う)。
 let SERIAL_PORT = SERIAL_PORT_ARG || '(自動検出)';
 const SERIAL_BAUD = parseInt(getArg('--baud', '9600'), 10);
+// 旧バージョンの初期パスワード。設定漏れの判定にのみ使用し、認証には使わない。
+// この値は config.env.example や過去のドキュメントに記載されていたため、
+// これを知る第三者が管理者セッションを取得できてしまう。
 const _DEFAULT_ADMIN_PASSWORD = '735657';
 
 // --- config.env の読み書き ---
@@ -208,41 +496,11 @@ const _DEFAULT_ADMIN_PASSWORD = '735657';
 // サーバー再起動(PC再起動・電源復旧を含む)後も変更が引き継がれるようにする。
 const CONFIG_ENV_PATH = path.join(__dirname, 'config.env');
 
-function readConfigEnvRaw() {
-  try {
-    return fs.readFileSync(CONFIG_ENV_PATH, 'utf8');
-  } catch (e) {
-    return null; // config.env がまだ存在しない場合(初回起動前など)
-  }
-}
-
 // KEY=VALUE 形式の1行を安全に更新する。該当キーの行が既にあれば置き換え、
 // なければ末尾に追記する。コメント行や他のキーはそのまま保持する。
 function writeConfigEnvValue(key, value) {
   try {
-    let content = readConfigEnvRaw();
-    if (content === null) {
-      content = `# このファイルはサーバーによって自動生成されました\n`;
-    }
-    const lines = content.split('\n');
-    const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const linePattern = new RegExp(`^${escapedKey}=`);
-    let found = false;
-    const newLines = lines.map((line) => {
-      if (linePattern.test(line)) {
-        found = true;
-        return `${key}=${value}`;
-      }
-      return line;
-    });
-    if (!found) {
-      // 末尾が空行でない場合は改行してから追記する
-      if (newLines.length > 0 && newLines[newLines.length - 1] !== '') {
-        newLines.push('');
-      }
-      newLines.push(`${key}=${value}`);
-    }
-    fs.writeFileSync(CONFIG_ENV_PATH, newLines.join('\n'), { mode: 0o600 });
+    writeConfigEnvFileValue(CONFIG_ENV_PATH, key, value);
     return true;
   } catch (e) {
     slog('WARN', `config.env への書き込みに失敗しました(${key}): ${e.message}`);
@@ -254,6 +512,14 @@ function writeConfigEnvValue(key, value) {
 // (start.sh が環境変数として渡している)を優先する。それも無ければ
 // デフォルトパスワードを使う。
 let ADMIN_PASSWORD = getArg('--admin-pw', null) || process.env.ADMIN_PW || _DEFAULT_ADMIN_PASSWORD;
+
+function hasConfiguredAdminPassword() {
+  return typeof ADMIN_PASSWORD === 'string' && ADMIN_PASSWORD.length > 0 && ADMIN_PASSWORD !== _DEFAULT_ADMIN_PASSWORD;
+}
+
+// 管理者がまだ自分のパスワードを設定していない状態かどうか。
+// この間は管理APIを制限し、初期パスワードの変更だけを許可する。
+let ADMIN_PASSWORD_IS_INITIAL = !hasConfiguredAdminPassword();
 
 // GASへプロキシ転送する際の「認証済みの証」用パスコード(固定値)。
 // GAS側(verifyPasscodeWithLockout)は「非空であること」しか検証しないため、
@@ -288,10 +554,81 @@ function checkFFmpegSync() {
 const INTERNAL_REC_DIR = path.join(__dirname, 'recordings');
 const INTERNAL_BACKUPS_DIR = path.join(__dirname, 'data', 'backups');
 const INTERNAL_SETTINGS_BACKUPS_DIR = path.join(__dirname, 'data', 'settings-backups');
+const analyticsLog = createAnalyticsLog({
+  internalDir: path.join(__dirname, 'data', 'analytics-spool'),
+  localOnly: true,
+  retentionDays: LOCAL_RETENTION_DAYS,
+  maxLocalSpoolBytes: DEFAULT_LOCAL_SPOOL_BYTES,
+  onError: (code) => {
+    try { slog('WARN', `分析ログの保存に失敗しました: ${code}`); } catch (_) { /* Startup logging may not be initialized yet. */ }
+  }
+});
+const boardAnalyticsApi = createBoardAnalyticsApi({
+  lendingAnalytics: {
+    summarize: (from, to) => getOperationalLDB().getLendingAnalyticsSummary(from, to)
+  },
+  onError: error => slog('ERROR', `ボード用貸出実績の集計に失敗しました: ${error.message}`)
+});
 
 let EXTERNAL_ROOT = null; // 現在の外部ストレージのルート（null = 内部ストレージ）
 let REC_DIR = INTERNAL_REC_DIR; // 録画の現在の保存先
 let _usingSdCard = false; // 外部ストレージ使用中か
+let _gradeClassUsageRefreshTimer = null;
+let _gradeClassUsageRefreshInFlight = null;
+let _gradeClassUsageRefreshPending = false;
+let _gradeClassUsageDailyTimer = null;
+
+function scheduleGradeClassUsageRefresh() {
+  if (_gradeClassUsageRefreshTimer) clearTimeout(_gradeClassUsageRefreshTimer);
+  _gradeClassUsageRefreshTimer = setTimeout(() => {
+    _gradeClassUsageRefreshTimer = null;
+    refreshGradeClassUsageCsv().catch(error =>
+      slog('ERROR', `学年・学級別利用状況CSVの自動更新に失敗しました: ${error.message}`)
+    );
+  }, 1000);
+  _gradeClassUsageRefreshTimer.unref();
+}
+
+function refreshGradeClassUsageCsv() {
+  if (_gradeClassUsageRefreshInFlight) {
+    _gradeClassUsageRefreshPending = true;
+    return _gradeClassUsageRefreshInFlight;
+  }
+  const task = (async () => {
+    do {
+      _gradeClassUsageRefreshPending = false;
+      const externalRoot = EXTERNAL_ROOT;
+      if (!externalRoot || isTestModeEnabled()) return;
+      await writeGradeClassUsageSnapshots({
+        externalRoot,
+        lendingAnalytics: {
+          summarizeByGradeClass: (from, to) => getOperationalLDB().getGradeClassUsageSummary(from, to)
+        }
+      });
+      if (EXTERNAL_ROOT !== externalRoot && EXTERNAL_ROOT) _gradeClassUsageRefreshPending = true;
+    } while (_gradeClassUsageRefreshPending);
+  })();
+  _gradeClassUsageRefreshInFlight = task;
+  return task.finally(() => {
+    if (_gradeClassUsageRefreshInFlight !== task) return;
+    _gradeClassUsageRefreshInFlight = null;
+    if (_gradeClassUsageRefreshPending && EXTERNAL_ROOT) {
+      _gradeClassUsageRefreshPending = false;
+      scheduleGradeClassUsageRefresh();
+    }
+  });
+}
+
+function scheduleDailyGradeClassUsageRefresh() {
+  const now = new Date();
+  const nextRun = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 5);
+  _gradeClassUsageDailyTimer = setTimeout(() => {
+    _gradeClassUsageDailyTimer = null;
+    scheduleGradeClassUsageRefresh();
+    scheduleDailyGradeClassUsageRefresh();
+  }, nextRun.getTime() - now.getTime());
+  _gradeClassUsageDailyTimer.unref();
+}
 
 // 起動直後: lsblkを使わない高速同期検出で初期保存先を決める
 try {
@@ -304,13 +641,14 @@ try {
       settingsBackupsDir: path.join(EXTERNAL_ROOT, 'settings-backups'),
     });
   }
-} catch (e) { }
+} catch (e) {
+  console.warn(`[WARN] 起動時の外部ストレージ検出に失敗しました: ${e.message || e}`);
+}
 if (!EXTERNAL_ROOT) {
   REC_DIR = INTERNAL_REC_DIR;
 } else {
   REC_DIR = path.join(EXTERNAL_ROOT, 'recordings');
 }
-
 // 外部ストレージが検出されなかったときに、その理由を特定して WARN する。
 // detect() は候補を黙ってスキップするため、そのままでは「USBを挿したのに
 // 認識されない」ときの手がかりが何も残らない。ここでは候補ごとの判定
@@ -389,7 +727,9 @@ async function _refreshStorageTargetCore(initial) {
   const nextRoot = det.found ? det.root : null;
   if (!nextRoot) {
     // 検出されなかった場合は、採用しなかった理由をログに残す
-    _storageDiagWarn().catch(() => {});
+    _storageDiagWarn().catch(e =>
+      slog('WARN', `外部ストレージ診断に失敗しました: ${e.message}`)
+    );
   }
   if (nextRoot === EXTERNAL_ROOT) return false; // 変化なし
 
@@ -417,35 +757,48 @@ async function _refreshStorageTargetCore(initial) {
     await fsp.mkdir(getSettingsBackupDir(), { recursive: true });
   } catch (e) {
     slog('ERROR', `保存先ディレクトリの作成に失敗しました: ${e.message}`);
-    if (nextRoot) {
-      // 外部として採択したのに作成できなかった → 内部へ戻す
-      slog('ERROR', '外部ストレージへの書き込みに失敗したため、内部ストレージへ戻します');
-      EXTERNAL_ROOT = null;
-      _usingSdCard = false;
-      REC_DIR = INTERNAL_REC_DIR;
-      setBackupTargetDirs({
-        backupsDir: INTERNAL_BACKUPS_DIR,
-        settingsBackupsDir: INTERNAL_SETTINGS_BACKUPS_DIR,
-      });
-      try { await fsp.mkdir(REC_DIR, { recursive: true }); } catch (_) { }
+    if (!nextRoot) throw e;
+
+    // 外部として採択したのに作成できなかった → 内部へ戻す
+    slog('ERROR', '外部ストレージへの書き込みに失敗したため、内部ストレージへ戻します');
+    EXTERNAL_ROOT = null;
+    _usingSdCard = false;
+    REC_DIR = INTERNAL_REC_DIR;
+    setBackupTargetDirs({
+      backupsDir: INTERNAL_BACKUPS_DIR,
+      settingsBackupsDir: INTERNAL_SETTINGS_BACKUPS_DIR,
+    });
+    try {
+      await fsp.mkdir(REC_DIR, { recursive: true });
+      await fsp.mkdir(getBackupDir(), { recursive: true });
+      await fsp.mkdir(getSettingsBackupDir(), { recursive: true });
+    } catch (fallbackError) {
+      slog('ERROR', `内部ストレージへのフォールバックにも失敗しました: ${fallbackError.message}`);
+      throw fallbackError;
     }
+  }
+
+  const targetChanged = prevRoot !== EXTERNAL_ROOT;
+  if (targetChanged) {
+    analyticsLog.record('storage_target_changed', { target: EXTERNAL_ROOT ? 'external' : 'internal' });
   }
 
   // 内部(フォールバック) → 外部 への切り替え時は、内部に退避されていた
   // データ（録画・バックアップ）を外部ストレージへ移行する
-  if (!prevRoot && nextRoot) {
+  if (!prevRoot && EXTERNAL_ROOT) {
     await _migrateInternalToExternal();
   }
 
-  if (!initial) {
-    slog('INFO', `保存先ストレージの状態が変化しました: ${prevRoot ? prevRoot + '（外部）' : '内部'} → ${nextRoot ? nextRoot + '（外部）' : '内部'}`);
+  if (!initial && targetChanged) {
+    slog('INFO', `保存先ストレージの状態が変化しました: ${prevRoot ? prevRoot + '（外部）' : '内部'} → ${EXTERNAL_ROOT ? EXTERNAL_ROOT + '（外部）' : '内部'}`);
     // 管理画面が開いていれば、次の定期ポーリングを待たずに即座に
     // 再取得させる（詳細な値は流さず「変化した」という合図のみ。
     // /arduino/stream は現状セッション認証をかけていないため、パスや
     // 空き容量など内部情報そのものは載せない）。
     _broadcastSse({ type: 'storage_status' });
   }
-  return true;
+  if (EXTERNAL_ROOT && targetChanged) scheduleGradeClassUsageRefresh();
+  return targetChanged;
 }
 
 // USB/SDの抜き差しをudev経由で即座に検知したときの処理。
@@ -465,27 +818,74 @@ const LOG_DIR = path.join(__dirname, 'logs');
 const DATA_DIR = path.join(__dirname, 'data');
 const ASSETS_DIR = path.join(DATA_DIR, 'assets');
 const LOG_FILE = path.join(LOG_DIR, 'server.jsonl');
+const DOOR_HEALTH_FILE = path.join(LOG_DIR, 'door-health.json');
 const LOCAL_CONFIG_FILE = path.join(DATA_DIR, 'local-config.json');
 const AUDIT_FILE = path.join(LOG_DIR, 'audit.jsonl');
 const MAX_LOG_SIZE = 5 * 1024 * 1024; // 5MB
+const MAX_LOG_GENERATIONS = 3;
+
+async function _readRecentLogEntries(filePath, from, to) {
+  if (!fs.existsSync(filePath)) return [];
+  const entries = [];
+  // from/to は端末のローカル日付で渡される。ファイルはUTCのISO時刻で書かれる
+  // ため、日付境界のずれ（日本時間なら9時間）を取りこぼさないよう前後1日を
+  // 余分に読み、正確な期間の絞り込みは呼び出し側へ任せる。
+  const dayMs = 24 * 60 * 60 * 1000;
+  const fromMs = Date.parse(`${from}T00:00:00.000Z`) - dayMs;
+  const toMs = Date.parse(`${to}T23:59:59.999Z`) + dayMs;
+  const input = fs.createReadStream(filePath, { encoding: 'utf8' });
+  const lines = readline.createInterface({ input, crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (!line) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch (_) { continue; }
+    const timestamp = entry && (entry.ts || entry.timestamp || entry.createdAt);
+    const time = Date.parse(timestamp || '');
+    if (!Number.isFinite(time) || time < fromMs || time > toMs) continue;
+    entries.push(entry);
+  }
+  return entries;
+}
+
+async function _readRecentRotatedLogs(filePath, from, to) {
+  const files = Array.from({ length: MAX_LOG_GENERATIONS + 1 }, (_, index) =>
+    index === 0 ? filePath : `${filePath}.${index}`
+  );
+  const results = await Promise.all(files.map(file => _readRecentLogEntries(file, from, to)));
+  return results.flat();
+}
 
 // 監査ログ(audit.jsonl)へ1行追記する。
-// 管理画面からの POST /api/audit と、サーバー側で自動的に記録する事象
-// (隠しタップ順の失敗・ロック)が同じ形式を保つようにする。
-async function writeAuditLog(action, detail, target) {
+// 管理画面からの POST /api/audit と、サーバー側の自動記録を同じ形式にする。
+// options.force: テストモード中でも記録する。物理的な扉の開閉や管理者の認証・
+// 設定変更など、テスト用データとは無関係の事実を証跡として残すために使う。
+async function writeAuditLog(action, detail, target, options = {}) {
+  if (options.force !== true && isTestModeEnabled()) return false;
   const entry = { ts: new Date().toISOString(), action, detail: detail || '', target: target || '' };
   await fsp.appendFile(AUDIT_FILE, JSON.stringify(entry) + '\n');
+  return true;
 }
+
+// 監査ログの失敗で本来の処理を止めない。失敗自体はサーバーログに残す。
+function _audit(action, detail, target, options = {}) {
+  void writeAuditLog(action, detail, target, options).catch((error) => {
+    slog('WARN', `監査ログの書き込みに失敗しました (${action}): ${error.message || error}`);
+  });
+}
+
+// 扉の開閉・解錠を監査ログへ残す。解錠指示のない開放は「物理解錠」として
+// 区別し、鍵による手動解錠を見落とさないようにする。
+const _doorEvents = createDoorEventRecorder({
+  audit: (action, detail, target) => _audit(action, detail, target, { force: true })
+});
 
 // 5MBを超えたログの世代保持数(.1 〜 .N)。現行ファイルと合わせて最大で
 // (MAX_LOG_GENERATIONS + 1) × 5MB を保持する。
-const MAX_LOG_GENERATIONS = 3;
-
 // 5MBを超えたログを世代ファイルへ退避する。
 //
 // 以前は「後半の行だけを残して圧縮」していたため、server.jsonl / audit.jsonl が
-// 5MBを超えるたびに前半が丸ごと消えていた。audit.jsonl は貸出・返却・設定変更・
-// 隠しタップ順の到達といった操作の証跡であり、証拠記録が欠落するのは困る。
+// 5MBを超えるたびに前半が丸ごと消えていた。audit.jsonl は貸出・返却・設定変更などの
+// 操作の証跡であり、証拠記録が欠落するのは困る。
 // そこで世代ファイル(.1 〜 .N)へローテーションする方式に変更した。
 // 書き込み側(slog / writeAuditLog)は都度 open して close するため、rename と
 // 競合してもデータは失われず、現行と世代のどちらかに必ず入る。
@@ -506,6 +906,7 @@ async function _pruneLogFile(filePath) {
     await fsp.writeFile(filePath, '', 'utf8');
     slog('INFO', `ログファイルをローテートしました: ${path.basename(filePath)} → ${path.basename(filePath)}.1 (保持: ${MAX_LOG_GENERATIONS}世代 + 現行)`);
   } catch (e) {
+    slog('ERROR', `ログローテーションに失敗しました (${path.basename(filePath)}): ${e.message || e}`);
   }
 }
 const MAX_VIDEO_SIZE = 300 * 1024 * 1024;
@@ -524,26 +925,6 @@ const _adminSessions = new Map();
 const _loginAttempts = new Map();
 
 // ---------------------------------------------------------------------------
-// 隠しタップ順(トップ画面の端末タイルを指定順にタップして管理ログイン画面へ
-// 進む操作)。順序・進行状態・失敗検知・一時ロックをすべてこのサーバーで持つ。
-//
-// 順序をクライアントの JS に置くと、配信されるソースを読めば知られてしまう。
-// そこで順序はここにのみ置き、クライアントは「どのタイルを押したか」だけを
-// POST /api/admin-trigger に送る。進行状態もサーバー側で保持しているため、
-// クライアントは成功の正当性を自己判断できず、このサーバーが許可しないと
-// 管理ログイン画面は開かない。ページを再読み込みしても進行・ロックは残る。
-//
-// タイルは生徒が自由に触れるため総当たりは可能(期待約2.6万タップ)だが、
-// 連続失敗でロックし監査ログに残すことで、事実上不可能かつ検知可能にする。
-// ロック中は「成功」の判定も拒否する(総当たりで偶然当たるのも防ぐため)。
-// 状態はメモリ上のみで、サーバー再起動でリセットされる(セッション管理と同じ)。
-const ADMIN_DEVICE_SEQUENCE = ['CB-04', 'CB-11', 'CB-02', 'CB-09']; // 順序(サーバーのみ)
-const ADMIN_TAP_TIMEOUT_MS = 4000;                  // 4秒間タップが無ければ進行をリセット
-const ADMIN_TRIGGER_MAX_FAILURES = 10;              // 連続失敗でロック
-const ADMIN_TRIGGER_BASE_LOCK_MS = 5 * 60 * 1000;   // 初回は5分
-const ADMIN_TRIGGER_LOCK_GROWTH = 3;                // ロックごとに3倍
-const ADMIN_TRIGGER_MAX_LOCK_MS = 60 * 60 * 1000;   // 上限は60分
-const _adminTriggerState = { progress: 0, lastTapAt: 0, failures: 0, lockCount: 0, lockedUntil: 0 };
 setInterval(() => {
   const now = new Date();
   for (const [ip, entry] of _loginAttempts) {
@@ -563,16 +944,13 @@ setInterval(() => {
 const SESSION_TTL = 30 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
 const LOCKOUT_MS = 30 * 1000;
+const GAS_PROXY_TIMEOUT_MS = 75 * 1000;
 
 const _activeFFmpegTasks = new Set();
 
 const _sseClients = new Set();
 let _cameraStatus = { state: 'unknown', message: '', updatedAt: null };
-
-const COLORS = {
-  reset: "\x1b[0m", green: "\x1b[32m", yellow: "\x1b[33m",
-  red: "\x1b[31m", cyan: "\x1b[36m", gray: "\x1b[90m",
-};
+const _recordingChunkResults = new Map();
 
 function slog(level, ...args) {
   if (level === 'DEBUG' && !_enableDebugLogs) return;
@@ -587,7 +965,7 @@ function slog(level, ...args) {
   else if (level === 'ERROR') color = COLORS.red;
   else if (level === 'DEBUG') color = COLORS.cyan;
   process.stdout.write(`${COLORS.gray}[${ts}]${COLORS.reset} ${color}[${displayLevel.padEnd(4)}]${COLORS.reset} ${msg}\n`);
-  // 起動初期化中（_ensureSyncToken()等、LOG_FILE の const 初期化より前）にも
+  // 起動初期化中（ensureSyncToken()等、LOG_FILE の const 初期化より前）にも
   // slog が呼ばれる可能性がある。その状態で LOG_FILE を参照すると TDZ の
   // ReferenceError でサーバーが起動できなくなるため、ここは try/catch で
   // 保護する（stdout への出力は済んでいるので、ファイル出力の失敗は許容する）。
@@ -596,6 +974,22 @@ function slog(level, ...args) {
   } catch (e) {
     // ログファイルが未初期化、または logs/ ディレクトリが無い場合は黙って諦める
   }
+}
+
+// 同じ種類の警告が短時間に大量発生しても、ログを埋め尽くさないようにする。
+// キーは呼び出し側で固定文字列（または限られた種類の値）を渡すこと。
+// 抑制した件数は次に実際へ出力するときにまとめて添える。
+const _logThrottleState = new Map();
+function slogThrottled(level, key, message, intervalMs = 60 * 1000) {
+  const now = Date.now();
+  const prev = _logThrottleState.get(key);
+  if (prev && now - prev.at < intervalMs) {
+    prev.suppressed += 1;
+    return;
+  }
+  const suppressed = prev ? prev.suppressed : 0;
+  _logThrottleState.set(key, { at: now, suppressed: 0 });
+  slog(level, suppressed > 0 ? `${message}（同種のログを${suppressed}件抑制しました）` : message);
 }
 
 let _settingsCache = null;
@@ -607,7 +1001,11 @@ function getCurrentSettings(force = false) {
   // 同期関数だが呼び出し側は await getCurrentSettings() のままで問題ない
   // (Promiseでなくても await は値をそのまま通す)。
   const data = LDB.getSettings();
-  _settingsCache = (data && data.settings) || LDB.DEFAULT_SETTINGS;
+  if (!data || data.success !== true || !data.settings ||
+      typeof data.settings !== 'object' || Array.isArray(data.settings)) {
+    throw new Error((data && data.message) || '保存済み設定の読み込みに失敗しました');
+  }
+  _settingsCache = data.settings;
   _settingsUpdatedAt = (data && data.updatedAt) || null;
   _settingsUpdatedBy = (data && data.updatedBy) || '';
   _enableDebugLogs = _settingsCache.enableDebugLogs === true;
@@ -624,17 +1022,24 @@ function pushSettingsLocal(partialSettings, updatedBy) {
     data: JSON.stringify(merged),
     updatedBy: updatedBy || '教室PC'
   });
-  if (!result.success) throw new Error(result.message || '設定の保存に失敗しました');
+  if (!result.success) {
+    const error = new Error(result.message || '設定の保存に失敗しました');
+    error.code = result.code || 'SETTINGS_PERSISTENCE_FAILED';
+    throw error;
+  }
 
   _settingsCache = result.settings || merged;
   _settingsUpdatedAt = result.updatedAt || new Date().toISOString();
   _settingsUpdatedBy = updatedBy || '教室PC';
   _enableDebugLogs = _settingsCache.enableDebugLogs === true;
 
+  _broadcastSse(_getOperatingModeSsePayload());
   scheduleSync('updateSettings');
 
   // 扉別解錠時間が変わった場合はArduinoへ即時反映（未接続なら接続時に再送される）
-  pushDoorUnlockDurationsToArduino().catch(() => { });
+  pushDoorUnlockDurationsToArduino().catch(e =>
+    slog('WARN', `扉別解錠時間の反映中に予期しないエラーが発生しました: ${e.message}`)
+  );
 
   return { settings: _settingsCache, updatedAt: _settingsUpdatedAt };
 }
@@ -661,7 +1066,7 @@ function getDoorUnlockDurations() {
 
 // 扉別解錠時間を Arduino へ送信する（'u<ms1>,<ms2>,...' 形式）。
 // シリアルキュー経由なので、前後の解錠コマンドと直列化され順序が保たれる。
-async function pushDoorUnlockDurationsToArduino({ allowNotReady = false } = {}) {
+async function pushDoorUnlockDurationsToArduino({ allowNotReady = false, retries = 2 } = {}) {
   if (!_serialReady && !allowNotReady) {
     slog('DEBUG', 'Arduino未接続のため扉別解錠時間の送信をスキップしました（接続時に再送されます）');
     return false;
@@ -669,37 +1074,63 @@ async function pushDoorUnlockDurationsToArduino({ allowNotReady = false } = {}) 
   const cmd = 'u' + getDoorUnlockDurations().join(',');
   slog('DEBUG', `扉別解錠時間をArduinoへ送信: ${cmd}`);
   try {
-    const reply = await serialSendRecv(cmd, 2000, 2, { allowNotReady });
+    const reply = await serialSendRecv(cmd, 15000, retries, { allowNotReady });
     if (reply !== 'ok') {
-      slog('WARN', `扉別解錠時間の反映を確認できませんでした: "${reply}"`);
+      slogThrottled('WARN', 'door-unlock-duration-reply',
+        `扉別解錠時間の反映を確認できませんでした: "${reply}"`, 5 * 60 * 1000);
       return false;
     }
     slog('DEBUG', '扉別解錠時間をArduinoへ反映しました');
     return true;
   } catch (e) {
-    slog('WARN', `扉別解錠時間の送信に失敗しました: ${e.message}`);
+    slogThrottled('WARN', 'door-unlock-duration-send',
+      `扉別解錠時間の送信に失敗しました: ${e.message}`, 5 * 60 * 1000);
     return false;
   }
 }
 
 async function readLocalConfig() {
+  let contents;
   try {
-    if (fs.existsSync(LOCAL_CONFIG_FILE)) {
-      return JSON.parse(await fsp.readFile(LOCAL_CONFIG_FILE, 'utf8'));
-    }
+    contents = await fsp.readFile(LOCAL_CONFIG_FILE, 'utf8');
   } catch (e) {
-    slog('WARN', 'ローカル設定の読み込みに失敗しました', e.message);
+    if (e.code === 'ENOENT') return { assetConfig: {} };
+    slog('ERROR', 'ローカル設定の読み込みに失敗しました', e.message);
+    throw e;
   }
-  return { assetConfig: {} };
+
+  try {
+    const config = JSON.parse(contents);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      throw new Error('ローカル設定の形式が不正です');
+    }
+    const validationError = validateLocalSettings({
+      assetConfig: config.assetConfig,
+      captureDeviceId: config.captureDeviceId
+    });
+    if (validationError) throw new Error(validationError);
+    return config;
+  } catch (e) {
+    slog('ERROR', 'ローカル設定の解析に失敗しました', e.message);
+    throw e;
+  }
 }
 
 async function writeLocalConfig(cfg) {
-  await fsp.mkdir(DATA_DIR, { recursive: true });
-  await fsp.writeFile(LOCAL_CONFIG_FILE, JSON.stringify(cfg, null, 2));
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+    throw new TypeError('ローカル設定はオブジェクトで指定してください');
+  }
+  const validationError = validateLocalSettings({
+    assetConfig: cfg.assetConfig,
+    captureDeviceId: cfg.captureDeviceId
+  });
+  if (validationError) throw new TypeError(validationError);
+  await writeJsonAtomically(LOCAL_CONFIG_FILE, cfg, {
+    logger: { error: m => slog('ERROR', m) }
+  });
 }
 
-// /api/settings/export のダウンロード内容と、設定バックアップ(自動保存分)の
-// 中身を同じ形式にそろえるための共通ヘルパー。
+// 設定バックアップのスナップショットと復元データを同じ形式にそろえる。
 async function buildSettingsExportData() {
   const settings = await getCurrentSettings(true);
   const local = await readLocalConfig();
@@ -708,14 +1139,27 @@ async function buildSettingsExportData() {
 
 // 設定が変わるたびに自動でスナップショットを保存しておく。
 // バックアップ復元をファイル選択なしの「一覧から選ぶ」形式にするための土台。
-// 失敗しても設定保存そのものは失敗させたくないので例外は握りつぶす。
+// 失敗しても設定保存そのものは失敗させず、成否は戻り値と警告ログで知らせる。
 async function snapshotSettingsBackup(kind) {
   try {
     const data = await buildSettingsExportData();
-    await saveSettingsBackup(data, { kind, logger: { info: (m) => slog('INFO', m), warn: (m) => slog('WARN', m) } });
-    await pruneOldSettingsBackups({ logger: { info: (m) => slog('INFO', m), warn: (m) => slog('WARN', m) } });
+    const backup = await saveSettingsBackup(data, {
+      kind,
+      logger: { info: (m) => slog('INFO', m), warn: (m) => slog('WARN', m) }
+    });
+    if (!backup || backup.success !== true) {
+      return backup || { success: false, message: 'バックアップ作成結果がありません' };
+    }
+    const prune = await pruneOldSettingsBackups({
+      logger: { info: (m) => slog('INFO', m), warn: (m) => slog('WARN', m) }
+    });
+    if (!prune.success) {
+      slog('WARN', '設定バックアップの古い世代を整理できませんでした', prune.message);
+    }
+    return { ...backup, pruneSucceeded: prune.success };
   } catch (e) {
     slog('WARN', '設定バックアップの自動保存に失敗しました', e.message);
+    return { success: false, message: e.message };
   }
 }
 
@@ -775,6 +1219,7 @@ function parseSessionTimestamp(sessionId) {
 function getRecordingFolder(sessionId, deviceId, userName, meta) {
   const devicePart = sanitizeFolderName(deviceId || '_pending');
   const recordingGroup = 'recordings';
+  const recordingRoot = getRecordingStorageDir();
   if (meta) {
     const ts = parseSessionTimestamp(sessionId);
     const typeLabel = getRecordingTypeLabel(meta);
@@ -782,25 +1227,35 @@ function getRecordingFolder(sessionId, deviceId, userName, meta) {
     const label = ts
       ? `${ts.date}_${typeLabel}_${ts.time}-${shortId}`
       : `${typeLabel}_${sessionId}`;
-    return path.join(REC_DIR, devicePart, recordingGroup, sanitizeFolderName(label));
+    return path.join(recordingRoot, devicePart, recordingGroup, sanitizeFolderName(label));
   }
-  return path.join(REC_DIR, devicePart, recordingGroup, sessionId);
+  return path.join(recordingRoot, devicePart, recordingGroup, sessionId);
 }
 
-async function findRecordingFolder(sessionId) {
+function getRecordingStorageDir() {
+  return isTestModeEnabled() ? TEST_MODE_RECORDINGS_DIR : REC_DIR;
+}
+
+async function findRecordingFolder(sessionId, root = getRecordingStorageDir()) {
   async function walk(dir, depth) {
     if (depth > 5) return null;
     let entries;
     try {
       entries = await fsp.readdir(dir, { withFileTypes: true });
     } catch (e) {
-      return null;
+      if (e.code === 'ENOENT') return null;
+      throw e;
     }
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
       const fp = path.join(dir, ent.name);
       let files;
-      try { files = await fsp.readdir(fp); } catch (e) { continue; }
+      try {
+        files = await fsp.readdir(fp);
+      } catch (e) {
+        if (e.code === 'ENOENT') continue;
+        throw e;
+      }
       const hasSession = files.some(f =>
         f === `rec_${sessionId}_cam.webm` ||
         f === `rec_${sessionId}_cam.mp4` ||
@@ -812,7 +1267,7 @@ async function findRecordingFolder(sessionId) {
     }
     return null;
   }
-  let found = await walk(REC_DIR, 0);
+  let found =   await walk(root, 0);
   if (found) return found;
   // 外部ストレージ使用中でも、切替前に内部で録画したデータへアクセスできるようにする
   if (_usingSdCard && INTERNAL_REC_DIR !== REC_DIR) {
@@ -860,7 +1315,8 @@ function _isServableStaticPath(p) {
   if (!_SERVABLE_STATIC_EXTS.has(ext)) return false;
   if (ext === '.html') {
     return /^\/[a-zA-Z0-9_\-\.]+\.html$/.test(normalized)
-      || normalized === '/usb/make-key.html';
+      || normalized === '/usb/make-key.html'
+      || normalized === '/usb/manage-keys.html';
   }
   if (ext === '.json' || ext === '.bin') {
     return /^\/model\//.test(normalized) || /^\/assets\//.test(normalized);
@@ -868,148 +1324,179 @@ function _isServableStaticPath(p) {
   return /^\/(css|js|img|fonts)\//.test(normalized);
 }
 
-function normalizeDate(dob) {
-  if (!dob) return '';
-  const s = String(dob).trim();
-  const m = s.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})/);
-  if (m) {
-    return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
-  }
-  return s;
-}
+// 小さいJSONしか受け付けないAPI用の上限（未認証のCSPレポート等）。
+// 既定は 10MB。呼び出し側は readBody(req, { limit }) で狭められる。
+// テストが parseCsv〜readBody を部分抽出するため、この定数はその範囲の外に置く。
+const SMALL_JSON_BODY_LIMIT = 64 * 1024;
 
-// RFC4180相当の最低限のCSVパーサ。
-// これまでの単純な split(',') では、Excel/Googleスプレッドシートから
-// エクスポートした際に生じる「ダブルクォートで囲まれた、カンマや改行を含む値」
-// (例: 氏名が "山田, 太郎" のように書き出された場合)を正しく扱えず、
-// 列がずれて誤った氏名・メールとして読み込まれてしまう問題があった。
-// ここでは1文字ずつ状態を追いながら、引用符の中のカンマ・改行・
-// エスケープされた引用符("") を正しく1つのフィールドとして扱う。
-// 改行コードは \r\n / \r / \n のいずれにも対応する。
 function parseCsv(content) {
   const rows = [];
   let row = [];
   let field = '';
   let inQuotes = false;
-  let i = 0;
-  const len = content.length;
 
-  while (i < len) {
+  for (let i = 0; i < content.length; i++) {
     const ch = content[i];
-
     if (inQuotes) {
       if (ch === '"') {
         if (content[i + 1] === '"') {
           field += '"';
-          i += 2;
-          continue;
+          i++;
+        } else {
+          inQuotes = false;
         }
-        inQuotes = false;
-        i++;
-        continue;
+      } else {
+        field += ch;
       }
-      field += ch;
-      i++;
       continue;
     }
 
     if (ch === '"') {
       inQuotes = true;
-      i++;
-      continue;
-    }
-    if (ch === ',') {
+    } else if (ch === ',') {
       row.push(field);
       field = '';
-      i++;
-      continue;
-    }
-    if (ch === '\r' || ch === '\n') {
+    } else if (ch === '\r' || ch === '\n') {
       row.push(field);
       rows.push(row);
       field = '';
       row = [];
-      if (ch === '\r' && content[i + 1] === '\n') i += 2;
-      else i++;
-      continue;
+      if (ch === '\r' && content[i + 1] === '\n') i++;
+    } else {
+      field += ch;
     }
-    field += ch;
-    i++;
   }
 
-  // 末尾に改行が無いままファイルが終わった場合の、最後の1行を回収する
   if (field !== '' || row.length > 0) {
     row.push(field);
     rows.push(row);
   }
-
   return rows;
+}
+
+function findStudentByEmail(students, email) {
+  const wanted = normalizeEmail(email);
+  return students.find(student => normalizeEmail(student.email) === wanted) || null;
 }
 
 async function loadStudentData() {
   const csvPath = path.join(DATA_DIR, 'students.csv');
+  if (!fs.existsSync(csvPath)) return null;
 
-  if (fs.existsSync(csvPath)) {
-    try {
-      const content = (await fsp.readFile(csvPath, 'utf8')).replace(/^\uFEFF/, '');
-      const rows = parseCsv(content);
-      const students = [];
-      for (let i = 1; i < rows.length; i++) {
-        const parts = rows[i].map(s => s.trim());
-        const email = parts[0];
-        const name = parts[1];
-        if (email && name) {
-          students.push({ email, name });
-        }
-      }
-      return students;
-    } catch (e) {
-      slog('ERROR', 'students.csv の読み込みに失敗しました', e.message);
-    }
+  try {
+    const content = (await fsp.readFile(csvPath, 'utf8')).replace(/^\uFEFF/, '');
+    return parseCsv(content).slice(1)
+      .map(parts => parts.map(value => value.trim()))
+      .filter(([email, name]) => email && name)
+      .map(([email, name]) => ({ email, name }));
+  } catch (e) {
+    slog('ERROR', 'students.csv の読み込みに失敗しました', e.message);
+    return null;
   }
-
-  return null;
 }
 
-function readBody(req) {
+function readBody(req, options = {}) {
+  const limit = Number(options.limit) > 0 ? Number(options.limit) : 10 * 1024 * 1024;
   return new Promise((resolve, reject) => {
-    let body = '';
+    // チャンクごとに文字列連結すると、UTF-8 のマルチバイト文字が
+    // チャンク境界で分割されたときに U+FFFD (文字化け) へ置換され、
+    // さらに毎回 Buffer.byteLength() で全体を数え直すため O(n^2) になる。
+    // バイト列のまま蓄積し、受信完了後に一度だけ UTF-8 としてデコードする。
+    const chunks = [];
+    let receivedBytes = 0;
     let settled = false;
-    const limit = 10 * 1024 * 1024;
-    req.on('data', c => {
+
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.removeListener('aborted', rejectAborted);
+    };
+    const fail = (error, { drain = false } = {}) => {
       if (settled) return;
-      body += c;
-      if (Buffer.byteLength(body, 'utf8') > limit) {
-        settled = true;
-        req.destroy(new Error('Request body too large'));
-        reject(new Error('リクエストボディが大きすぎます'));
+      settled = true;
+      cleanup();
+      // 超過分は読み捨てて接続を使い続けられるようにする。
+      if (drain) req.resume();
+      reject(error);
+    };
+    const rejectAborted = () => {
+      const error = new Error('リクエストの受信が中断されました');
+      error.code = 'REQUEST_ABORTED';
+      fail(error);
+    };
+    function onData(chunk) {
+      if (settled) return;
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      receivedBytes += buffer.length;
+      if (receivedBytes > limit) {
+        const error = new Error('リクエストボディが大きすぎます');
+        error.status = 413;
+        error.code = 'PAYLOAD_TOO_LARGE';
+        fail(error, { drain: true });
+        return;
       }
-    });
-    req.on('end', () => { if (!settled) { settled = true; resolve(body); } });
-    req.on('error', (e) => { if (!settled) { settled = true; reject(e); } });
+      chunks.push(buffer);
+    }
+    function onEnd() {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks, receivedBytes).toString('utf8'));
+    }
+    function onError(error) {
+      fail(error);
+    }
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.once('aborted', rejectAborted);
   });
 }
 
-function setCors(res) {
+function setCors(res, pathname) {
   res.setHeader('Access-Control-Allow-Origin', `http://localhost:${PORT}`);
   res.setHeader('Access-Control-Allow-Methods', 'POST, DELETE, GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Session-Id, X-Stream-Type, X-File-Ext, X-Meta, X-Filename, Authorization');
+  setContentSecurityPolicy(res, pathname, PORT, process.env.CSP_MODE === 'report-only');
   // 多層防御用の最低限のセキュリティヘッダー。
   // このアプリはページをiframeで埋め込む使い方を一切しないため、
   // X-Frame-Options: DENY はクリックジャッキング対策として機能に
   // 影響なく付けられる。X-Content-Type-Options: nosniff は、ブラウザが
   // レスポンスの中身からContent-Typeを勝手に推測して実行してしまう
   // (MIME スニッフィング)ことを防ぐ。
-  // 注意: Content-Security-Policy は今回あえて付けていない。
-  // 全リソース(フォント・marked.js・TMモデル)はローカル配信に統一しているが、
-  // js/admin.js が動的生成HTML内で onclick="..." 形式のインラインハンドラを
-  // 多用しているため、安全に導入するには許可リストの整備とインラインハンドラの
-  // 置き換えを伴う、もう少し大きめの見直しが必要。
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
 }
 
+const _cspReportLogTimes = new Map();
+function _safeCspReportValue(value, { keepPath = false } = {}) {
+  const raw = String(value || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 500);
+  if (!/^https?:/i.test(raw)) return raw;
+  try {
+    const parsed = new URL(raw);
+    return keepPath ? `${parsed.origin}${parsed.pathname}` : parsed.origin;
+  } catch (_) {
+    return '';
+  }
+}
+
+function logCspReport(report) {
+  if (!report || typeof report !== 'object') return;
+  const directive = _safeCspReportValue(report['effective-directive'] || report['violated-directive']);
+  const blocked = _safeCspReportValue(report['blocked-uri']);
+  const documentUri = _safeCspReportValue(report['document-uri'], { keepPath: true });
+  const key = `${directive}|${blocked}|${documentUri}`;
+  const now = Date.now();
+  if (_cspReportLogTimes.get(key) && now - _cspReportLogTimes.get(key) < 60 * 1000) return;
+  _cspReportLogTimes.set(key, now);
+  if (_cspReportLogTimes.size > 200) _cspReportLogTimes.delete(_cspReportLogTimes.keys().next().value);
+  slog('WARN', `[CSP report-only] directive=${directive || 'unknown'} blocked=${blocked || 'unknown'} document=${documentUri || 'unknown'}`);
+}
+
 async function proxyToGas(req, res, targetUrl, bodyText) {
+  const controller = new AbortController();
   const t0 = Date.now();
 
   // GAS 側は全アクションを同期トークンで認証する(Code.gs の doGet / doPost)。
@@ -1034,16 +1521,32 @@ async function proxyToGas(req, res, targetUrl, bodyText) {
     headers['Content-Type'] = 'application/json';
   }
 
-  const response = await fetch(target.toString(), {
-    method: req.method,
-    headers,
-    body: sendBody,
-    redirect: 'follow'
-  });
+  let response;
+  let raw;
+  const timeout = setTimeout(() => controller.abort(), GAS_PROXY_TIMEOUT_MS);
+  try {
+    response = await fetch(target.toString(), {
+      method: req.method,
+      headers,
+      body: sendBody,
+      redirect: 'follow',
+      signal: controller.signal
+    });
+    raw = await response.text();
+  } catch (e) {
+    if (controller.signal.aborted) {
+      const error = new Error(`GASへのプロキシが${GAS_PROXY_TIMEOUT_MS / 1000}秒でタイムアウトしました`);
+      error.status = 504;
+      error.code = 'GAS_PROXY_TIMEOUT';
+      throw error;
+    }
+    throw e;
+  } finally {
+    clearTimeout(timeout);
+  }
 
-  const raw = await response.text();
   const elapsed = Date.now() - t0;
-  if (elapsed > 3000) slog('WARN', `GAS応答が遅延しました: ${elapsed}ms`);
+  if (elapsed > 3000) slogThrottled('WARN', 'gas-delay', `GAS応答が遅延しました: ${elapsed}ms`, 60 * 1000);
   else slog('DEBUG', `GAS応答: ${elapsed}ms`);
 
   const contentType = response.headers.get('content-type') || 'application/json';
@@ -1055,8 +1558,11 @@ async function proxyToGas(req, res, targetUrl, bodyText) {
 }
 
 function json(res, status, obj) {
-  if (res.writableEnded) return;
-  setCors(res);
+  if (res.writableEnded || res.destroyed) return;
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
   res.writeHead(status, {
     'Content-Type': 'application/json',
     'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
@@ -1070,9 +1576,35 @@ let _serial = null;
 let _serialReady = false;
 let _lastDoorStatus = null;
 let _doorCache = {};
+// 扉ごとの「最後に開いた時刻」。一瞬の開閉はポーリング（最大1秒キャッシュ）で
+// 取り逃すことがあるため、開いた事実そのものをサーバー側で保持して
+// クライアントの返却・貸出確定判定に使えるようにする。
+const _doorOpenedAt = Object.create(null);
 let _pendingCallbacks = [];
 let _serialQueue = [];
 let _isProcessingQueue = false;
+let _directDoorStatusRefreshPromise = null;
+let _lastDirectDoorStatusRefreshAt = 0;
+
+// 同じ通信エラーの再試行ログでログが埋まらないよう、同一内容は一定時間だけ抑制する。
+// 抑制した件数は次回の出力に含めるため、情報自体は失わない。
+const SERIAL_RETRY_LOG_INTERVAL_MS = 60 * 1000;
+let _serialRetryLog = { key: '', at: 0, suppressed: 0 };
+
+function _logSerialRetry(command, attempt, retries, error) {
+  const kind = String(command || '').charAt(0) || '?';
+  const detail = error && error.message ? error.message : String(error);
+  const key = `${kind}|${detail}`;
+  const now = Date.now();
+  if (_serialRetryLog.key === key && now - _serialRetryLog.at < SERIAL_RETRY_LOG_INTERVAL_MS) {
+    _serialRetryLog.suppressed++;
+    return;
+  }
+  const suppressed = _serialRetryLog.key === key ? _serialRetryLog.suppressed : 0;
+  _serialRetryLog = { key, at: now, suppressed: 0 };
+  const suffix = suppressed > 0 ? `（同種の警告を${suppressed}件抑制しました）` : '';
+  slog('WARN', `Arduino通信リトライ (${attempt}/${retries}) [${kind}]: ${detail}${suffix}`);
+}
 
 const _unlockAuthorizations = new Map();
 const UNLOCK_AUTH_TTL_MS = 60 * 1000;
@@ -1100,7 +1632,44 @@ let _serialGeneration = 0;
 let _reconnecting = false;
 let _reconnectTimer = null;
 let _queueRunId = 0;
+let _serialStartupReadyWaiter = null;
+let _serialProtocolMode = 'tagged';
+let _serialControlFile = null;
 const RECONNECT_DELAY_MS = 8000;
+const SERIAL_STARTUP_TIMEOUT_MS = 15000;
+const ADMIN_DEVICE_SEQUENCE = ['CB-04', 'CB-11', 'CB-02', 'CB-09'];
+const ADMIN_TRIGGER_MAX_FAILURES = 10;
+const ADMIN_TRIGGER_LOCK_MS = 60 * 1000;
+const ADMIN_TRIGGER_TIMEOUT_MS = 10 * 1000;
+const _adminTriggerState = {
+  progress: 0,
+  failures: 0,
+  lockedUntil: 0,
+  updatedAt: 0
+};
+
+function _settleSerialStartupReady(generation, ready) {
+  const waiter = _serialStartupReadyWaiter;
+  if (!waiter || waiter.generation !== generation) return;
+  if (waiter.timer) clearTimeout(waiter.timer);
+  _serialStartupReadyWaiter = null;
+  waiter.resolve(ready);
+}
+
+function _armSerialStartupTimeout(generation) {
+  const waiter = _serialStartupReadyWaiter;
+  if (!waiter || waiter.generation !== generation || waiter.timer) return;
+  waiter.timer = setTimeout(() => {
+    if (_serialStartupReadyWaiter !== waiter) return;
+    _settleSerialStartupReady(generation, false);
+    slogThrottled('ERROR', 'arduino-ready-timeout',
+      'シリアルポートを開きましたがArduinoのREADY信号を確認できません。接続を再試行します。',
+      5 * 60 * 1000);
+    _broadcastSse({ type: 'arduino_status', connected: false });
+    _scheduleReconnect(generation);
+  }, SERIAL_STARTUP_TIMEOUT_MS);
+  if (waiter.timer && typeof waiter.timer.unref === 'function') waiter.timer.unref();
+}
 
 function _broadcastSse(payload) {
   const msg = JSON.stringify(payload);
@@ -1109,8 +1678,91 @@ function _broadcastSse(payload) {
   });
 }
 
+function _readDoorHealthIssues() {
+  if (!fs.existsSync(DOOR_HEALTH_FILE)) return [];
+  try {
+    const stored = JSON.parse(fs.readFileSync(DOOR_HEALTH_FILE, 'utf8'));
+    if (!Array.isArray(stored)) throw new Error('状態ファイルの形式が配列ではありません');
+    return stored.filter(issue =>
+      issue && ALL_DEVICES.includes(issue.deviceId)
+      && typeof issue.reason === 'string' && issue.reason
+      && Number.isFinite(Date.parse(issue.detectedAt))
+    );
+  } catch (e) {
+    slog('WARN', `扉の異常状態を復元できませんでした: ${e.message}`);
+    return [];
+  }
+}
+
+function _persistDoorHealthIssues(issues) {
+  const temporary = `${DOOR_HEALTH_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify(issues), { mode: 0o600 });
+  fs.renameSync(temporary, DOOR_HEALTH_FILE);
+}
+
+function _updateDoorCache(doors) {
+  const previousDoors = _doorCache || {};
+  _doorCache = doors;
+  Object.entries(doors).forEach(([deviceId, state]) => {
+    const previous = previousDoors[deviceId];
+    if (state === 'open' && previous !== 'open') {
+      _doorOpenedAt[deviceId] = Date.now();
+    }
+    // ポーリングでも扉の変化を監査ログへ残す（シリアルの[SENSOR]行との
+    // 二重記録は createDoorEventRecorder が同一状態を無視して防ぐ）。
+    _doorEvents.observe(deviceId, state, {
+      openedAt: _doorOpenedAt[deviceId],
+      initial: previous === undefined || previous === null
+    });
+  });
+  const anyOpen = ALL_DEVICES.some(deviceId => doors[deviceId] === 'open');
+  const allClosed = ALL_DEVICES.every(deviceId => doors[deviceId] === 'closed');
+  _lastDoorStatus = anyOpen ? 'open' : allClosed ? 'closed' : 'unknown';
+  Object.entries(doors).forEach(([deviceId, state]) => {
+    _doorHealth.observeDoorState(deviceId, state);
+  });
+}
+
+const _doorHealth = createDoorHealthTracker({
+  readDoorState: async deviceId => {
+    const status = await getAllDoorStatus();
+    if (!status || !status.doors) throw new Error('扉状態を取得できませんでした');
+    _updateDoorCache(status.doors);
+    return status.doors[deviceId] || null;
+  },
+  onChange: issues => {
+    try {
+      _persistDoorHealthIssues(issues);
+    } catch (e) {
+      slog('ERROR', `扉の異常状態を保存できませんでした: ${e.message}`);
+    }
+    _broadcastSse({ type: 'door_health_status' });
+  },
+  initialIssues: _readDoorHealthIssues()
+});
+
+function _getOperatingModeSsePayload() {
+  const settings = getCurrentSettings();
+  return {
+    type: 'settings_changed',
+    settingsUpdatedAt: _settingsUpdatedAt,
+    maintenanceMode: settings.maintenanceMode === true,
+    lendingSuspended: settings.lendingSuspended === true,
+    testMode: settings.testMode === true,
+    lendingSuspendedUntil: typeof settings.lendingSuspendedUntil === 'string'
+      ? settings.lendingSuspendedUntil
+      : '',
+    overdueLendingSuspendedUntil: typeof settings.overdueLendingSuspendedUntil === 'string'
+      ? settings.overdueLendingSuspendedUntil
+      : '',
+    testScenario: getPublicTestModeScenario()
+  };
+}
+
 function _flushPendingSerialState(reason) {
   const err = new Error(reason || 'Arduino接続がリセットされました');
+  // 再接続後は抑制状態を引き継がない（新しい接続の警告は必ず出す）。
+  _serialRetryLog = { key: '', at: 0, suppressed: 0 };
   const pending = _pendingCallbacks.splice(0, _pendingCallbacks.length);
   pending.forEach(cb => {
     try { cb.reject ? cb.reject(err) : null; } catch (_) { }
@@ -1130,6 +1782,14 @@ function _flushPendingSerialState(reason) {
 // 詳細は serial-bridge.js 冒頭のコメントを参照。
 
 function _teardownSerial(oldChild) {
+  if (_serialControlFile) {
+    try { fs.unlinkSync(_serialControlFile); } catch (_) { }
+    _serialControlFile = null;
+  }
+  return _teardownSerialChild(oldChild);
+}
+
+function _teardownSerialChild(oldChild) {
   if (!oldChild) return Promise.resolve();
   try { oldChild.removeAllListeners(); } catch (_) { }
   return new Promise(resolve => {
@@ -1165,15 +1825,24 @@ async function initSerial() {
 
   const myGeneration = ++_serialGeneration;
   const isCurrentGeneration = () => myGeneration === _serialGeneration;
+  _serialProtocolMode = 'tagged';
+  const startupReady = new Promise(resolve => {
+    _serialStartupReadyWaiter = { generation: myGeneration, resolve };
+  });
+
+  const controlFile = path.join(os.tmpdir(), `device-lending-${process.pid}-${myGeneration}.control`);
+  fs.writeFileSync(controlFile, '');
+  _serialControlFile = controlFile;
 
   let child;
   try {
-    child = child_process.fork(
-      path.join(__dirname, 'serial-bridge.js'),
-      [SERIAL_PORT_ARG || '', String(SERIAL_BAUD)],
-      { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }
+    child = child_process.spawn(
+      process.execPath,
+      [path.join(__dirname, 'serial-bridge.js'), SERIAL_PORT_ARG || '', String(SERIAL_BAUD), controlFile],
+      { stdio: ['ignore', 'ignore', 'pipe'] }
     );
   } catch (e) {
+    _settleSerialStartupReady(myGeneration, false);
     _reconnecting = false;
     slog('WARN', `シリアル通信プロセスの起動に失敗しました。Arduino機能は無効です: ${e.message}`);
     return;
@@ -1181,20 +1850,67 @@ async function initSerial() {
 
   _serial = child;
 
+  child.send = message => {
+    try {
+      if (!_serialControlFile) return false;
+      fs.appendFileSync(_serialControlFile, JSON.stringify(message) + '\n');
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  let stderrBuffer = '';
+  child.stderr.on('data', data => {
+    stderrBuffer += String(data || '');
+    let newline;
+    while ((newline = stderrBuffer.indexOf('\n')) >= 0) {
+      const line = stderrBuffer.slice(0, newline).trim();
+      stderrBuffer = stderrBuffer.slice(newline + 1);
+      if (!line) continue;
+      if (line.startsWith('@serial-bridge-json:')) {
+        try {
+          child.emit('message', JSON.parse(line.slice('@serial-bridge-json:'.length)));
+        } catch (_) {
+          slog('WARN', `serial-bridgeから不正なJSONを受信しました: ${line}`);
+        }
+        continue;
+      }
+      slog('WARN', `serial-bridge: ${line}`);
+    }
+  });
+
+  child.stderr.on('end', () => {
+    if (stderrBuffer.trim()) {
+      try {
+        const line = stderrBuffer.trim();
+        if (line.startsWith('@serial-bridge-json:')) {
+          child.emit('message', JSON.parse(line.slice('@serial-bridge-json:'.length)));
+        } else {
+          slog('WARN', `serial-bridge: ${line}`);
+        }
+      } catch (_) {
+        slog('WARN', `serial-bridgeから不正なJSONを受信しました: ${line}`);
+      }
+    }
+  });
+
   child.on('message', async (msg) => {
     if (!isCurrentGeneration() || !msg || typeof msg !== 'object') return;
 
     switch (msg.type) {
       case 'unavailable':
+        _settleSerialStartupReady(myGeneration, false);
         _reconnecting = false;
-        slog('WARN', `serialport モジュールが見つかりません。Arduino機能は無効です: ${msg.message || ''}`);
-        slog('WARN', `有効化するには: npm install serialport`);
+        slogThrottled('WARN', 'arduino-module-missing', `serialport モジュールが見つかりません。Arduino機能は無効です: ${msg.message || ''}`, 60 * 60 * 1000);
+        slogThrottled('WARN', 'arduino-module-install', `有効化するには: npm install serialport`, 60 * 60 * 1000);
         break;
 
       case 'not_found':
+        _settleSerialStartupReady(myGeneration, false);
         _reconnecting = false;
-        slog('WARN', `Arduinoポートが見つかりません（未接続の可能性）: ${msg.message || ''}`);
-        slog('INFO', 'シリアルポートがあるのに開けない場合は dialout グループへの登録が必要です: sudo usermod -aG dialout $(whoami)');
+        slogThrottled('WARN', 'arduino-port-not-found', `Arduinoポートが見つかりません（未接続の可能性）: ${msg.message || ''}`, 5 * 60 * 1000);
+        slogThrottled('INFO', 'arduino-dialout-hint', 'シリアルポートがあるのに開けない場合は dialout グループへの登録が必要です: sudo usermod -aG dialout $(whoami)', 60 * 60 * 1000);
         _broadcastSse({ type: 'arduino_status', connected: false });
         _scheduleReconnect(myGeneration);
         break;
@@ -1205,49 +1921,21 @@ async function initSerial() {
         if (msg.path) SERIAL_PORT = msg.path;
         slog('INFO', `シリアルポートを開きました: ${msg.path || SERIAL_PORT}`);
         slog('DEBUG', 'Arduinoの初期化応答を待機中...');
-        setTimeout(async () => {
-          if (!isCurrentGeneration()) return;
-          // シリアルポートが開いただけでは、MCP23017初期化まで完了したと
-          // 判断できない。設定コマンドへの正常応答をArduinoの起動確認に使う。
-          const initialized = await pushDoorUnlockDurationsToArduino({ allowNotReady: true });
-          if (!isCurrentGeneration()) return;
-          if (!initialized) {
-            _serialReady = false;
-            slog('ERROR', 'Arduinoの初期化応答を確認できません。未接続として再試行します。');
-            _broadcastSse({ type: 'arduino_status', connected: false });
-            _scheduleReconnect(myGeneration);
-            return;
-          }
-
-          _serialReady = true;
-          _reconnecting = false;
-          slog('INFO', 'Arduinoの初期化応答を確認しました。解錠通信を開始します。');
-          _broadcastSse({ type: 'arduino_status', connected: true });
-          try {
-            const status = await getAllDoorStatus();
-            if (isCurrentGeneration() && status && status.doors) {
-              _doorCache = status.doors;
-              const anyOpen = Object.values(status.doors).some(v => v === 'open');
-              _lastDoorStatus = anyOpen ? 'open' : 'closed';
-              slog('DEBUG', '再接続後に扉状態を再取得し、キャッシュを最新化しました');
-            }
-          } catch (e) {
-            slog('WARN', `再接続後の扉状態再取得に失敗しました: ${e.message}`);
-          }
-        }, 2000);
         break;
 
       case 'error':
+        _settleSerialStartupReady(myGeneration, false);
         _serialReady = false;
-        slog('WARN', `シリアルポートエラー: ${msg.message || ''}`);
+        slogThrottled('WARN', 'arduino-serial-error', `シリアルポートエラー: ${msg.message || ''}`, 5 * 60 * 1000);
         _flushPendingSerialState('Arduinoでシリアルポートエラーが発生しました: ' + (msg.message || ''));
         _broadcastSse({ type: 'arduino_status', connected: false });
         _scheduleReconnect(myGeneration);
         break;
 
       case 'close':
+        _settleSerialStartupReady(myGeneration, false);
         _serialReady = false;
-        slog('WARN', 'シリアルポートが閉じられました。再接続を試みます...');
+        slogThrottled('WARN', 'arduino-port-closed', 'シリアルポートが閉じられました。再接続を試みます...', 5 * 60 * 1000);
         _flushPendingSerialState('Arduinoのシリアルポートが閉じられました');
         _broadcastSse({ type: 'arduino_status', connected: false });
         _scheduleReconnect(myGeneration);
@@ -1257,9 +1945,28 @@ async function initSerial() {
         _handleSerialLine(String(msg.data ?? ''));
         break;
 
-      case 'write_error':
-        slog('WARN', `Arduinoへの書き込みに失敗しました: ${msg.message || ''}`);
+      case 'write_error': {
+        let matchedWriteError = false;
+        if (typeof msg.requestId === 'string') {
+          const pendingIndex = _pendingCallbacks.findIndex(entry => entry.requestId === msg.requestId);
+          if (pendingIndex >= 0) {
+            const [entry] = _pendingCallbacks.splice(pendingIndex, 1);
+            const error = new Error(`Arduinoへの書き込みに失敗しました: ${msg.message || ''}`);
+            error.code = 'ARDUINO_WRITE_ERROR';
+            error.uncertain = true;
+            entry.reject(error);
+            matchedWriteError = true;
+          }
+        }
+        slogThrottled('WARN', 'arduino-write-error', `Arduinoへの書き込みに失敗しました: ${msg.message || ''}`, 5 * 60 * 1000);
+        if (matchedWriteError) {
+          _serialReady = false;
+          _flushPendingSerialState('Arduinoへのシリアル書き込みに失敗しました');
+          _broadcastSse({ type: 'arduino_status', connected: false });
+          _scheduleReconnect(myGeneration);
+        }
         break;
+      }
     }
   });
 
@@ -1267,9 +1974,10 @@ async function initSerial() {
   // 再接続を試みるだけ。メインプロセスには一切影響しない。
   child.on('exit', (code, signal) => {
     if (!isCurrentGeneration()) return;
+    _settleSerialStartupReady(myGeneration, false);
     if (_serialReady || _reconnecting) {
       const reason = signal ? `シグナル ${signal} で終了` : `終了コード ${code}`;
-      slog('WARN', `シリアル通信プロセスが終了しました（${reason}）。再接続します...`);
+      slogThrottled('WARN', 'arduino-process-exit', `シリアル通信プロセスが終了しました（${reason}）。再接続します...`, 5 * 60 * 1000);
     }
     _serialReady = false;
     _flushPendingSerialState('シリアル通信プロセスが終了しました');
@@ -1279,8 +1987,36 @@ async function initSerial() {
 
   child.on('error', (err) => {
     if (!isCurrentGeneration()) return;
-    slog('WARN', `シリアル通信プロセスでエラーが発生しました: ${err.message}`);
+    slogThrottled('WARN', 'arduino-process-error', `シリアル通信プロセスでエラーが発生しました: ${err.message}`, 5 * 60 * 1000);
   });
+
+  _armSerialStartupTimeout(myGeneration);
+  const ready = await startupReady;
+  if (!ready || !isCurrentGeneration()) return;
+
+  const initialized = await pushDoorUnlockDurationsToArduino({ allowNotReady: true, retries: 0 });
+  if (!isCurrentGeneration()) return;
+  if (!initialized) {
+    _serialReady = false;
+    slogThrottled('ERROR', 'arduino-init-failed', 'Arduinoの初期化応答を確認できません。シリアル通信を再初期化します。', 5 * 60 * 1000);
+    _broadcastSse({ type: 'arduino_status', connected: false });
+    _scheduleReconnect(myGeneration);
+    return;
+  }
+
+  _serialReady = true;
+  _reconnecting = false;
+  slog('INFO', 'Arduinoの初期化応答を確認しました。解錠通信を開始します。');
+  _broadcastSse({ type: 'arduino_status', connected: true });
+  try {
+    const status = await getAllDoorStatus();
+    if (isCurrentGeneration() && status && status.doors) {
+      _updateDoorCache(status.doors);
+      slog('DEBUG', '再接続後に扉状態を再取得し、キャッシュを最新化しました');
+    }
+  } catch (e) {
+    slogThrottled('WARN', 'arduino-reconnect-status', `再接続後の扉状態再取得に失敗しました: ${e.message}`, 5 * 60 * 1000);
+  }
 }
 
 function _scheduleReconnect(fromGeneration) {
@@ -1293,13 +2029,23 @@ function _scheduleReconnect(fromGeneration) {
   }, RECONNECT_DELAY_MS);
 }
 
+// 応答はチェックサムと要求IDを照合し、応答形式もコマンド種別に一致する場合だけ消費する。
+// 判定は lib/serial-protocol.js に分離し、単体テストで固定している。
 function _handleSerialLine(line) {
   const trimmed = line.trim();
   if (!trimmed) return;
+  if (trimmed.startsWith('[READY]')) {
+    _serialProtocolMode = trimmed === '[READY] コマンド待機中...'
+      ? 'legacy'
+      : 'tagged';
+    _settleSerialStartupReady(_serialGeneration, true);
+    return;
+  }
 
   let finalMsg = trimmed;
   let isSpontaneous = false;
   let hasValidChecksum = false;
+  let responseId = null;
   if (/^\[SENSOR\]/.test(trimmed) || /ロック\d/.test(trimmed) || /GPB\d/.test(trimmed)) {
     finalMsg = trimmed;
     isSpontaneous = true;
@@ -1312,17 +2058,23 @@ function _handleSerialLine(line) {
       for (let i = 0; i < msg.length; i++) sum += msg.charCodeAt(i);
       const expected = (sum % 16).toString(16).toUpperCase();
       if (checksum !== expected) {
-        slog('WARN', `Arduino受信チェックサム不一致: "${trimmed}" (期待: ${expected})`);
+        slogThrottled('WARN', 'arduino-checksum',
+          `Arduino受信チェックサム不一致: "${trimmed}" (期待: ${expected})`, 60 * 1000);
         return;
       }
       hasValidChecksum = true;
       finalMsg = msg.trim();
+      const taggedReply = parseTaggedReply(finalMsg);
+      if (taggedReply) {
+        responseId = taggedReply.requestId;
+        finalMsg = taggedReply.message;
+      }
     }
   }
 
   slog('DEBUG', `Arduino受信: "${finalMsg}"`);
 
-  if (finalMsg === 'closed' || finalMsg === 'open') {
+  if (finalMsg === 'closed' || finalMsg === 'open' || finalMsg === 'unknown') {
     if (_lastDoorStatus !== finalMsg) {
       slog('DEBUG', `[Door] 全体状態が変化しました: ${finalMsg}`);
       _lastDoorStatus = finalMsg;
@@ -1331,7 +2083,10 @@ function _handleSerialLine(line) {
 
   if (/^\[ERROR\]/.test(finalMsg) || /^\[WARN\]/.test(finalMsg)) {
     const level = /^\[ERROR\]/.test(finalMsg) ? 'ERROR' : 'WARN';
-    slog(level, `Arduinoからのハードウェア通知: ${finalMsg}`);
+    // 同じハードウェア警告（MCP23017未応答など）が数秒おきに繰り返されるため、
+    // 5分に1回へ間引く。回復しない限り同じ内容が大量に残らないようにする。
+    slogThrottled(level, `arduino-hw:${level}:${finalMsg}`,
+      `Arduinoからのハードウェア通知: ${finalMsg}`, 5 * 60 * 1000);
   }
 
   const m = finalMsg.match(/\[SENSOR\] ロック(\d{1,2}): (open|closed)/);
@@ -1342,6 +2097,11 @@ function _handleSerialLine(line) {
     if (_doorCache[deviceId] !== state) {
       slog('DEBUG', `[Door] ${deviceId} の状態が変化しました: ${state}`);
       _doorCache[deviceId] = state;
+      if (state === 'open') _doorOpenedAt[deviceId] = Date.now();
+      _doorHealth.observeDoorState(deviceId, state);
+      // 誰がいつ扉を開閉したかを後から追えるように、状態遷移を監査ログへ残す。
+      // 解錠指示のない開放は「物理解錠」として記録される。
+      _doorEvents.observe(deviceId, state, { openedAt: _doorOpenedAt[deviceId] });
       const msg = JSON.stringify({ type: 'door_change', deviceId, state });
       _sseClients.forEach(c => {
         try { c.write(`data: ${msg}\n\n`); } catch (_) { _sseClients.delete(c); }
@@ -1349,9 +2109,18 @@ function _handleSerialLine(line) {
     }
   }
 
-  if (hasValidChecksum && !isSpontaneous && _pendingCallbacks.length > 0) {
-    const cb = _pendingCallbacks.shift();
-    cb.resolve(finalMsg);
+  if (hasValidChecksum && !isSpontaneous) {
+    const index = responseId !== null
+      ? findPendingReplyIndex(_pendingCallbacks, responseId, finalMsg)
+      : _serialProtocolMode === 'legacy'
+        ? findPendingReplyIndex(_pendingCallbacks, null, finalMsg)
+        : -1;
+    if (index >= 0) {
+      const [cb] = _pendingCallbacks.splice(index, 1);
+      cb.resolve(finalMsg);
+    } else if (_pendingCallbacks.length > 0) {
+      slog('DEBUG', `待機中のコマンドと一致しないArduino応答を無視しました: "${finalMsg}"`);
+    }
   }
 }
 
@@ -1363,17 +2132,23 @@ function _rawSerialSendRecv(cmd, timeoutMs, allowNotReady = false) {
 
     const myGeneration = _serialGeneration;
     const targetSerial = _serial;
+    const requestId = crypto.randomBytes(12).toString('hex');
 
     let timer;
     let settled = false;
 
     const entry = {
+      cmd,
+      requestId,
       resolve: line => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         if (myGeneration !== _serialGeneration) {
-          reject(new Error('Arduino再接続により応答を待てませんでした'));
+          const error = new Error('Arduino再接続により応答を待てませんでした');
+          error.code = 'ARDUINO_CONNECTION_CHANGED';
+          error.uncertain = true;
+          reject(error);
           return;
         }
         resolve(line);
@@ -1390,15 +2165,17 @@ function _rawSerialSendRecv(cmd, timeoutMs, allowNotReady = false) {
       if (settled) return;
       const idx = _pendingCallbacks.indexOf(entry);
       if (idx >= 0) _pendingCallbacks.splice(idx, 1);
-      entry.reject(new Error('Arduinoの応答タイムアウト'));
+      const error = new Error('Arduinoの応答タイムアウト');
+      error.code = 'ARDUINO_REPLY_TIMEOUT';
+      error.uncertain = true;
+      entry.reject(error);
     }, timeoutMs);
 
     _pendingCallbacks.push(entry);
 
-    let sum = 0;
-    for (let i = 0; i < cmd.length; i++) sum += cmd.charCodeAt(i);
-    const checksum = (sum % 16).toString(16).toUpperCase();
-    const finalCmd = `${cmd}:${checksum}\n`;
+    const finalCmd = _serialProtocolMode === 'legacy'
+      ? encodeLegacyCommand(cmd)
+      : encodeCommand(cmd, requestId);
 
     // targetSerial は子プロセス（serial-bridge.js）。実際の書き込みは
     // IPC 経由で行う（ネイティブserialportの呼び出しは全て子プロセス側）。
@@ -1432,19 +2209,17 @@ async function _processSerialQueue() {
         success = true;
       } catch (e) {
         lastErr = e;
+        if (!_serialReady && !allowNotReady) break;
         attempt++;
         if (attempt <= retries) {
-          slog('WARN', `Arduino通信リトライ (${attempt}/${retries}): ${e.message}`);
+          _logSerialRetry(cmd, attempt, retries, e);
           await new Promise(r => setTimeout(r, 200));
         }
       }
     }
 
     if (myRunId !== _queueRunId) return;
-
-    if (!success) {
-      reject(lastErr);
-    }
+    if (!success) reject(lastErr);
   }
 
   _isProcessingQueue = false;
@@ -1452,19 +2227,48 @@ async function _processSerialQueue() {
 
 function serialSendRecv(cmd, timeoutMs = 2000, retries = 2, { allowNotReady = false } = {}) {
   return new Promise((resolve, reject) => {
-    _serialQueue.push({ cmd, timeoutMs, retries, allowNotReady, resolve, reject });
+    const entry = { cmd, timeoutMs, retries, allowNotReady, resolve, reject };
+    if (/^o\d+$/.test(cmd)) {
+      const firstNonUnlock = _serialQueue.findIndex(queued => !/^o\d+$/.test(queued.cmd));
+      if (firstNonUnlock === -1) _serialQueue.push(entry);
+      else _serialQueue.splice(firstNonUnlock, 0, entry);
+    } else {
+      _serialQueue.push(entry);
+    }
     _processSerialQueue();
   });
 }
 
 async function getAllDoorStatus() {
-  const line = await serialSendRecv('d', 2000);
+  // 状態は定期ポーリングで再取得できるため、失敗時は再試行して解錠を塞がない。
+  const line = await serialSendRecv('d', 2000, 0);
   try {
     const parsed = JSON.parse(line);
     if (parsed && parsed.doors) return parsed;
     throw new Error('doorsキーがありません');
   } catch (e) {
     throw new Error(`全扉状態のパース失敗: ${line}`);
+  }
+}
+
+async function refreshDoorStatusCache() {
+  if (_directDoorStatusRefreshPromise) return _directDoorStatusRefreshPromise;
+  const now = Date.now();
+  if (now - _lastDirectDoorStatusRefreshAt < 500) return null;
+  _lastDirectDoorStatusRefreshAt = now;
+
+  const refreshPromise = getAllDoorStatus().then(status => {
+    if (!status || !status.doors) throw new Error('扉状態を取得できませんでした');
+    _updateDoorCache(status.doors);
+    return status;
+  });
+  _directDoorStatusRefreshPromise = refreshPromise;
+  try {
+    return await refreshPromise;
+  } finally {
+    if (_directDoorStatusRefreshPromise === refreshPromise) {
+      _directDoorStatusRefreshPromise = null;
+    }
   }
 }
 
@@ -1492,12 +2296,22 @@ async function _collectRecordingFoldersIn(root) {
   async function walk(dir, depth) {
     if (depth > 5) return;
     let entries;
-    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { return; }
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true });
+    } catch (e) {
+      if (e.code === 'ENOENT') return;
+      throw e;
+    }
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
       const fp = path.join(dir, ent.name);
       let inner;
-      try { inner = await fsp.readdir(fp); } catch (e) { continue; }
+      try {
+        inner = await fsp.readdir(fp);
+      } catch (e) {
+        if (e.code === 'ENOENT') continue;
+        throw e;
+      }
       let sessionId = null;
       for (const f of inner) {
         let m = f.match(/^rec_(.+?)_cam\.(webm|mp4)$/);
@@ -1506,11 +2320,14 @@ async function _collectRecordingFoldersIn(root) {
         if (m) { sessionId = m[1]; break; }
       }
       if (sessionId) {
-        let mtime = 0;
+        let mtime;
         try {
           const stats = await Promise.all(inner.map(f => fsp.stat(path.join(fp, f))));
           mtime = Math.max(...stats.map(s => s.mtime.getTime()));
-        } catch (e) { }
+        } catch (e) {
+          if (e.code === 'ENOENT') continue;
+          throw e;
+        }
         results.push({ sessionId, folder: fp, mtime });
       } else {
         await walk(fp, depth + 1);
@@ -1521,11 +2338,38 @@ async function _collectRecordingFoldersIn(root) {
   return results;
 }
 
+async function _readRecordingFolderFiles(folder) {
+  try {
+    return await fsp.readdir(folder);
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+async function _readRecordingMetadata(metadataPath) {
+  let contents;
+  try {
+    contents = await fsp.readFile(metadataPath, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return {};
+    throw e;
+  }
+  try {
+    const metadata = JSON.parse(contents);
+    return metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : {};
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+    slog('WARN', `録画メタデータを解析できません: ${metadataPath}`);
+    return {};
+  }
+}
+
 async function _listAllRecordingFolders() {
   const results = [];
-  // 外部ストレージ使用中でも、切替前に内部で録画したデータを一覧に含める
-  const roots = [REC_DIR];
-  if (_usingSdCard && INTERNAL_REC_DIR !== REC_DIR) roots.push(INTERNAL_REC_DIR);
+  // テスト録画は一時領域だけを一覧し、本番録画と混在させない。
+  const roots = isTestModeEnabled() ? [TEST_MODE_RECORDINGS_DIR] : [REC_DIR];
+  if (!isTestModeEnabled() && _usingSdCard && INTERNAL_REC_DIR !== REC_DIR) roots.push(INTERNAL_REC_DIR);
   for (const root of roots) {
     const found = await _collectRecordingFoldersIn(root);
     results.push(...found);
@@ -1543,13 +2387,22 @@ async function _listAllRecordingFolders() {
 async function _dirSize(dir) {
   let total = 0;
   let entries;
-  try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { return 0; }
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch (e) {
+    if (e.code === 'ENOENT') return 0;
+    throw e;
+  }
   for (const ent of entries) {
     const fp = path.join(dir, ent.name);
     if (ent.isDirectory()) {
       total += await _dirSize(fp);
     } else {
-      try { total += (await fsp.stat(fp)).size; } catch (e) { }
+      try {
+        total += (await fsp.stat(fp)).size;
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+      }
     }
   }
   return total;
@@ -1581,6 +2434,8 @@ const MIGRATE_PHASE_LABELS = {
   recordings: '録画ファイルを移行中',
   backups: 'バックアップファイルを移行中'
 };
+const RECORDING_COPY_CACHE_MS = 5000;
+const _recordingCopyCache = new Map();
 
 async function _listStableBackupFiles(dir, nameRe) {
   const out = [];
@@ -1588,7 +2443,8 @@ async function _listStableBackupFiles(dir, nameRe) {
   try {
     entries = await fsp.readdir(dir, { withFileTypes: true });
   } catch (e) {
-    return out;
+    if (e.code === 'ENOENT') return out;
+    throw e;
   }
   for (const ent of entries) {
     if (!ent.isFile() || !nameRe.test(ent.name)) continue;
@@ -1597,9 +2453,70 @@ async function _listStableBackupFiles(dir, nameRe) {
       // 移行後に保持日数(保持件数)ベースの自動削除が正しく働くよう、
       // 元の atime/mtime も保存する
       out.push({ name: ent.name, src: path.join(dir, ent.name), size: st.size, mtimeMs: st.mtimeMs, atime: st.atime, mtime: st.mtime });
-    } catch (e) { }
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
   }
   return out;
+}
+
+async function _hasCompleteRecordingCopy(folder) {
+  const destination = path.join(REC_DIR, path.relative(INTERNAL_REC_DIR, folder.folder));
+  if (!fs.existsSync(destination)) return false;
+  const cached = _recordingCopyCache.get(folder.folder);
+  if (cached && cached.expiresAt > Date.now()) return cached.result;
+  const result = Promise.all([
+    _dirSize(folder.folder),
+    _dirSize(destination)
+  ]).then(([sourceSize, destinationSize]) => sourceSize === destinationSize, () => false);
+  if (!_recordingCopyCache.has(folder.folder) && _recordingCopyCache.size >= 500) {
+    const oldestPath = _recordingCopyCache.keys().next().value;
+    if (oldestPath !== undefined) _recordingCopyCache.delete(oldestPath);
+  }
+  _recordingCopyCache.set(folder.folder, {
+    expiresAt: Date.now() + RECORDING_COPY_CACHE_MS,
+    result
+  });
+  return result;
+}
+
+async function _hasCompleteBackupCopy(file, isSettings) {
+  const destination = path.join(
+    isSettings ? getSettingsBackupDir() : getBackupDir(),
+    file.name
+  );
+  try {
+    const stat = await fsp.stat(destination);
+    return stat.size === file.size;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function _getInternalMigrationCandidates({ includeFresh = false, now = Date.now() } = {}) {
+  const [allFolders, allDbBackups, allSettingsBackups] = await Promise.all([
+    _collectRecordingFoldersIn(INTERNAL_REC_DIR),
+    _listStableBackupFiles(INTERNAL_BACKUPS_DIR, BACKUP_NAME_RE),
+    _listStableBackupFiles(INTERNAL_SETTINGS_BACKUPS_DIR, SETTINGS_BACKUP_NAME_RE)
+  ]);
+  const cutoff = now - MIGRATE_FRESH_MS;
+  const recordings = [];
+  const dbBackups = [];
+  const settingsBackups = [];
+
+  for (const folder of allFolders) {
+    if (!includeFresh && folder.mtime > cutoff) continue;
+    if (!await _hasCompleteRecordingCopy(folder)) recordings.push(folder);
+  }
+  for (const file of allDbBackups) {
+    if (!includeFresh && file.mtimeMs > cutoff) continue;
+    if (!await _hasCompleteBackupCopy(file, false)) dbBackups.push(file);
+  }
+  for (const file of allSettingsBackups) {
+    if (!includeFresh && file.mtimeMs > cutoff) continue;
+    if (!await _hasCompleteBackupCopy(file, true)) settingsBackups.push(file);
+  }
+  return { recordings, dbBackups, settingsBackups };
 }
 
 // フォルダを再帰コピーする。fs.cp がある環境はタイムスタンプ毎に維持したまま。
@@ -1636,16 +2553,32 @@ async function _migrateInternalToExternal() {
   const now = Date.now();
   const movedDirs = [], movedFiles = [], failed = [];
   const skipNote = [];
+  let migrationError = null;
+  const removePartial = async (target, recursive) => {
+    try {
+      if (recursive) await fsp.rm(target, { recursive: true, force: true });
+      else await fsp.unlink(target);
+    } catch (e) {
+      if (e.code !== 'ENOENT') {
+        slog('WARN', `[Migrate] 不完全なコピーを削除できません: ${target} - ${e.message}`);
+      }
+    }
+  };
+
+  // A previous migration may have exited abnormally before updating its status.
+  // The in-process guard above ensures this is not an active migration.
+  if (_migrateStats.running) {
+    slog('WARN', '[Migrate] Stale running status found; resetting before retry');
+    _migrateStats.running = false;
+    _migrateStats.finishedAt = 0;
+    _migrateStats.current = '';
+    _migrateStats.total = 0;
+  }
 
   try {
-    // 進捗表示を始める前に、まず処理対象があるかどうかを確認する。
-    // ここで0件なら以降は一切触らずに抜ける（内部/外部どちらにも保存物が
-    // 無いのに「移行中」の表示が一瞬でも出てしまう不具合を防ぐため。この
-    // 関数は30秒ごとの定期監視からも呼ばれるが、対象0件なら画面には
-    // 何の影響も与えない静かなチェックで終わる）。
-    const folders = await _collectRecordingFoldersIn(INTERNAL_REC_DIR);
-    const dbBackups = await _listStableBackupFiles(INTERNAL_BACKUPS_DIR, BACKUP_NAME_RE);
-    const settingsBackups = await _listStableBackupFiles(INTERNAL_SETTINGS_BACKUPS_DIR, SETTINGS_BACKUP_NAME_RE);
+    // Do not start a transfer cycle for fresh files or files already copied intact.
+    const { recordings: folders, dbBackups, settingsBackups } =
+      await _getInternalMigrationCandidates({ now });
     const total = folders.length + dbBackups.length + settingsBackups.length;
     if (total === 0) return;
 
@@ -1687,15 +2620,23 @@ async function _migrateInternalToExternal() {
         // 途中中断した不完全なコピーが残っていると、以後ずっと検出漏れのまま
         // 内部側データだけが残り続けていた。ディレクトリサイズを照合して
         // 不完全なら削除し、移行し直す。
-        const dstSize = await _dirSize(destFolder).catch(() => -1);
-        const srcSize = await _dirSize(f.folder).catch(() => -1);
-        if (srcSize === -1 || dstSize === srcSize) {
+        let dstSize, srcSize;
+        try {
+          dstSize = await _dirSize(destFolder);
+          srcSize = await _dirSize(f.folder);
+        } catch (e) {
+          _migrateStats.failed++;
+          failed.push(`${f.sessionId}（サイズ確認失敗: ${e.message}）`);
+          markStep('recording', f.sessionId);
+          continue;
+        }
+        if (dstSize === srcSize) {
           _migrateStats.skipped++;
           markStep('recording', f.sessionId);
           skipNote.push(`${f.sessionId}（既に外部にある）`);
           continue;
         }
-        await fsp.rm(destFolder, { recursive: true, force: true }).catch(() => { });
+        await removePartial(destFolder, true);
         slog('WARN', `[Migrate] 不完全な録画コピーを検出して移行し直します: ${f.sessionId}`);
       }
       try {
@@ -1707,12 +2648,12 @@ async function _migrateInternalToExternal() {
           await fsp.rm(f.folder, { recursive: true, force: true });
           movedDirs.push(f.sessionId);
         } else {
-          await fsp.rm(destFolder, { recursive: true, force: true }).catch(() => { });
+          await removePartial(destFolder, true);
           _migrateStats.failed++;
           failed.push(`${f.sessionId}（サイズ不一致）`);
         }
       } catch (e) {
-        await fsp.rm(destFolder, { recursive: true, force: true }).catch(() => { });
+        await removePartial(destFolder, true);
         _migrateStats.failed++;
         failed.push(`${f.sessionId}（${e.message}）`);
       }
@@ -1747,7 +2688,7 @@ async function _migrateInternalToExternal() {
           skipNote.push(`${file.name}（既に外部にある）`);
           return;
         }
-        await fsp.unlink(dest).catch(() => { });
+        await removePartial(dest, false);
         slog('WARN', `[Migrate] 不完全なバックアップコピーを検出して移行し直します: ${file.name}`);
       }
       try {
@@ -1759,12 +2700,12 @@ async function _migrateInternalToExternal() {
           await fsp.unlink(file.src);
           movedFiles.push(file.name);
         } else {
-          await fsp.unlink(dest).catch(() => { });
+          await removePartial(dest, false);
           _migrateStats.failed++;
           failed.push(`${file.name}（サイズ不一致）`);
         }
       } catch (e) {
-        await fsp.unlink(dest).catch(() => { });
+        await removePartial(dest, false);
         _migrateStats.failed++;
         failed.push(`${file.name}（${e.message}）`);
       }
@@ -1772,23 +2713,34 @@ async function _migrateInternalToExternal() {
     };
     for (const file of dbBackups) await moveBackupFile(file, false);
     for (const file of settingsBackups) await moveBackupFile(file, true);
+  } catch (e) {
+    migrationError = e;
+    if (_migrateStats.running) {
+      failed.push(`処理中にエラー: ${e.message}`);
+      _migrateStats.failed++;
+      slog('ERROR', `[Migrate] 移行処理を完了できませんでした: ${e.message}`);
+    } else {
+      slog('WARN', `[Migrate] 移行対象の確認に失敗しました: ${e.message}`);
+    }
   } finally {
     _migrating.delete('running');
-  }
-
-  const totalMoved = movedDirs.length + movedFiles.length;
-  _migrateStats.running = false;
-  _migrateStats.finishedAt = Date.now();
-  _migrateStats.current = '';
-  _migrateStats.summary =
-    `録画 ${movedDirs.length}件 / バックアップ ${movedFiles.length}件を移行しました` +
-    (_migrateStats.skipped ? `（スキップ ${_migrateStats.skipped}件）` : '') +
-    (failed.length ? `（失敗 ${failed.length}件: ${failed.join(', ')}）` : '');
-  if (totalMoved > 0 || failed.length > 0) {
-    slog('INFO',
-      `[Migrate] 外部ストレージへ移行しました: 録画 ${movedDirs.length}件 / バックアップ ${movedFiles.length}件` +
-      (failed.length ? `（失敗 ${failed.length}件は内部に保持します: ${failed.join(', ')}）` : '')
-    );
+    if (_migrateStats.running) {
+      const totalMoved = movedDirs.length + movedFiles.length;
+      _migrateStats.running = false;
+      _migrateStats.finishedAt = Date.now();
+      _migrateStats.current = '';
+      _migrateStats.summary = migrationError
+        ? `移行を中断しました（失敗 ${failed.length}件: ${failed.join(', ')}）`
+        : `録画 ${movedDirs.length}件 / バックアップ ${movedFiles.length}件を移行しました` +
+          (_migrateStats.skipped ? `（スキップ ${_migrateStats.skipped}件）` : '') +
+          (failed.length ? `（失敗 ${failed.length}件: ${failed.join(', ')}）` : '');
+      if (totalMoved > 0 || failed.length > 0) {
+        slog('INFO',
+          `[Migrate] 外部ストレージへ移行しました: 録画 ${movedDirs.length}件 / バックアップ ${movedFiles.length}件` +
+          (failed.length ? `（失敗 ${failed.length}件は内部に保持します: ${failed.join(', ')}）` : '')
+        );
+      }
+    }
   }
 }
 
@@ -1804,14 +2756,15 @@ async function _countPendingInternalMigration() {
   if (!EXTERNAL_ROOT) return zero;
 
   try {
-    const [folders, dbBackups, settingsBackups] = await Promise.all([
-      _collectRecordingFoldersIn(INTERNAL_REC_DIR),
-      _listStableBackupFiles(INTERNAL_BACKUPS_DIR, BACKUP_NAME_RE),
-      _listStableBackupFiles(INTERNAL_SETTINGS_BACKUPS_DIR, SETTINGS_BACKUP_NAME_RE),
-    ]);
-    const recordings = folders.length;
-    const total = recordings + dbBackups.length + settingsBackups.length;
-    return { recordings, dbBackups: dbBackups.length, settingsBackups: settingsBackups.length, total };
+    const pending = await _getInternalMigrationCandidates({ includeFresh: true });
+    const recordings = pending.recordings.length;
+    const total = recordings + pending.dbBackups.length + pending.settingsBackups.length;
+    return {
+      recordings,
+      dbBackups: pending.dbBackups.length,
+      settingsBackups: pending.settingsBackups.length,
+      total
+    };
   } catch (e) {
     slog('WARN', `[Migrate] 移行待ち件数の集計に失敗しました: ${e.message}`);
     return zero;
@@ -1819,6 +2772,7 @@ async function _countPendingInternalMigration() {
 }
 
 async function _pruneOldRecordingsByRetention() {
+  if (isTestModeEnabled()) return;
   try {
     const settings = getCurrentSettings();
     // 管理画面の「録画の自動削除（日数超過分）」トグルと連動させる。
@@ -1841,7 +2795,10 @@ async function _pruneOldRecordingsByRetention() {
         }
       }
     }
-    if (deletedCount > 0) slog('INFO', `[Prune/日数] ${days}日以上前の録画 ${deletedCount} 件を削除しました`);
+    if (deletedCount > 0) {
+      slog('INFO', `[Prune/日数] ${days}日以上前の録画 ${deletedCount} 件を削除しました`);
+      analyticsLog.record('recording_pruned', { reason: 'retention', count: deletedCount });
+    }
   } catch (e) {
     slog('ERROR', `[Prune/日数] 削除エラー: ${e.message}`);
   }
@@ -1856,11 +2813,14 @@ async function _getFreeDiskBytes() {
       const s = await fs.promises.statfs(REC_DIR);
       return s.bavail * s.bsize;
     }
-  } catch (e) { }
+  } catch (e) {
+    slog('WARN', `空き容量を確認できません: ${e.message || e}`);
+  }
   return null;
 }
 
 async function _pruneByCapacity() {
+  if (isTestModeEnabled()) return;
   try {
     const free = await _getFreeDiskBytes();
     if (free === null) return;
@@ -1888,6 +2848,7 @@ async function _pruneByCapacity() {
     }
     if (deletedCount > 0) {
       slog('INFO', `[Prune/容量] 容量不足のため古い録画 ${deletedCount} 件を削除しました（解放: ${(freed / 1024 / 1024).toFixed(0)}MB）`);
+      analyticsLog.record('recording_pruned', { reason: 'capacity', count: deletedCount });
     } else {
       slog('WARN', '[Prune/容量] 空き容量が少ないですが、削除できる録画がありませんでした');
     }
@@ -1902,25 +2863,41 @@ async function _pruneByCapacity() {
 const ORPHAN_MIN_AGE_MS = 10 * 60 * 1000;
 
 async function _pruneOrphanRecordings() {
+  if (isTestModeEnabled()) return;
   try {
     const folders = await _listAllRecordingFolders();
     const now = Date.now();
     let orphanCount = 0;
     for (const f of folders) {
       let files;
-      try { files = await fsp.readdir(f.folder); } catch (e) { continue; }
+      try {
+        files = await fsp.readdir(f.folder);
+      } catch (e) {
+        if (e.code !== 'ENOENT') {
+          slog('WARN', `[Orphan] フォルダーの確認に失敗しました: ${f.sessionId} - ${e.message}`);
+        }
+        continue;
+      }
       const hasMeta = files.some(name => /^rec_.+\.json$/.test(name));
       if (!hasMeta) {
         try {
           // フォルダ内で最も新しいファイル更新時刻を確認する
           // （フォルダ自体の mtime はチャンク追記では更新されないため）
           let newest = 0;
+          let inspectionFailed = false;
           for (const name of files) {
             try {
               const st = await fsp.stat(path.join(f.folder, name));
               if (st.mtimeMs > newest) newest = st.mtimeMs;
-            } catch (_) { }
+            } catch (e) {
+              if (e.code !== 'ENOENT') {
+                slog('WARN', `[Orphan] ファイルの確認に失敗したため削除を保留します: ${f.sessionId}/${name} - ${e.message}`);
+                inspectionFailed = true;
+                break;
+              }
+            }
           }
+          if (inspectionFailed) continue;
           if (newest && now - newest < ORPHAN_MIN_AGE_MS) continue;
           await fsp.rm(f.folder, { recursive: true, force: true });
           slog('DEBUG', `[Orphan] 孤立録画フォルダを削除: ${f.sessionId}`);
@@ -1930,7 +2907,10 @@ async function _pruneOrphanRecordings() {
         }
       }
     }
-    if (orphanCount > 0) slog('DEBUG', `[Orphan] 孤立録画 ${orphanCount} 件を削除しました`);
+    if (orphanCount > 0) {
+      slog('DEBUG', `[Orphan] 孤立録画 ${orphanCount} 件を削除しました`);
+      analyticsLog.record('recording_pruned', { reason: 'orphan', count: orphanCount });
+    }
     else slog('DEBUG', '[Orphan] 孤立録画なし');
   } catch (e) {
     slog('ERROR', `[Orphan] クリーンアップエラー: ${e.message}`);
@@ -1959,7 +2939,13 @@ async function remuxAndConvert(sessionId, folderOverride) {
       slog('DEBUG', `動画の修復が完了: ${path.basename(src)}`);
     } catch (e) {
       slog('WARN', `動画の修復に失敗 (${path.basename(src)}): ${e.message}`);
-      try { if (fs.existsSync(tmp)) await fsp.unlink(tmp); } catch (_) { }
+      try {
+        if (fs.existsSync(tmp)) await fsp.unlink(tmp);
+      } catch (cleanupError) {
+        if (cleanupError.code !== 'ENOENT') {
+          slog('WARN', `修復一時ファイルを削除できません (${path.basename(tmp)}): ${cleanupError.message}`);
+        }
+      }
     }
     const outMp4 = path.join(folder, `rec_${sessionId}_cam.mp4`);
     try {
@@ -1975,7 +2961,13 @@ async function remuxAndConvert(sessionId, folderOverride) {
       }
     } catch (e) {
       slog('WARN', `MP4変換に失敗 (${path.basename(src)}): ${e.message}`);
-      try { if (fs.existsSync(outMp4)) await fsp.unlink(outMp4); } catch (_) { }
+      try {
+        if (fs.existsSync(outMp4)) await fsp.unlink(outMp4);
+      } catch (cleanupError) {
+        if (cleanupError.code !== 'ENOENT') {
+          slog('WARN', `不完全なMP4を削除できません (${path.basename(outMp4)}): ${cleanupError.message}`);
+        }
+      }
     }
   } catch (e) {
     slog('ERROR', `動画処理中にエラーが発生しました (${sessionId}): ${e.message}`);
@@ -1984,7 +2976,11 @@ async function remuxAndConvert(sessionId, folderOverride) {
 
 function verifySession(req, queryToken) {
   const auth = req.headers['authorization'] || '';
-  const headerToken = auth.replace('Bearer ', '');
+  // RFC 6750: Authorization スキーム名は大文字小文字不問（case-insensitive）。
+  // replace('Bearer ', '') は先頭一致でないため 'XBearer token' のような
+  // 不正なヘッダ値でも誤ってトークンを抽出してしまう可能性がある。
+  // startsWith + slice で先頭の 'Bearer '（大文字小文字問わず）のみを除去する。
+  const headerToken = /^bearer /i.test(auth) ? auth.slice(7) : '';
   const token = headerToken || queryToken || '';
   if (!token || !_adminSessions.has(token)) return false;
 
@@ -1994,8 +2990,23 @@ function verifySession(req, queryToken) {
     return false;
   }
 
+  if (ADMIN_PASSWORD_IS_INITIAL) {
+    const pathname = new URL(req.url || '/', `http://localhost:${PORT}`).pathname;
+    if (pathname !== '/api/security-status' && pathname !== '/api/change-admin-password') {
+      return false;
+    }
+  }
+
   session.expires = new Date(Date.now() + SESSION_TTL);
   return true;
+}
+
+// 管理者パスワードが未設定（または旧既定値 735657）の場合は、既知の
+// パスワードでログインさせず、管理画面の初回設定で必ず設定させる。
+// 起動時に値を自動生成したり、標準出力へ出したりはしない
+// (systemd 運用では logs/systemd.log に残ってしまうため)。
+if (ADMIN_PASSWORD_IS_INITIAL) {
+  slog('WARN', '管理者パスワードが未設定です。管理画面の初回設定で設定してください');
 }
 
 let _restoreInProgress = false;
@@ -2005,9 +3016,26 @@ const server = http.createServer(async (req, res) => {
   const method = req.method.toUpperCase();
   const isRestoreRequest = method === 'POST' && url.pathname === '/backups/restore';
 
-  setCors(res);
+  setCors(res, url.pathname);
 
   if (method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+
+  // CSP Report-Only diagnostics are deliberately unauthenticated because the
+  // browser sends them before any admin session exists. logCspReport removes
+  // control characters and URL query strings before writing a rate-limited log.
+  if (method === 'POST' && url.pathname === '/api/csp-report') {
+    try {
+      // CSP レポートはブラウザが自動送信する小さな JSON だけなので、
+      // 未認証で受け付ける以上 64KB に制限する（メモリ・CPU の枯渇対策）。
+      const parsed = JSON.parse(await readBody(req, { limit: SMALL_JSON_BODY_LIMIT }));
+      logCspReport(parsed['csp-report']);
+    } catch (_) {
+      // CSP reports are optional diagnostics; malformed reports are ignored.
+    }
+    res.writeHead(204);
+    res.end();
+    return;
+  }
 
   if (_restoreInProgress && isRestoreRequest) {
     return json(res, 409, { ok: false, error: '別のデータベース復元が進行中です' });
@@ -2043,19 +3071,120 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    let _timedOut = false;
     const requestTimeout = url.pathname === '/api/sync-now'
       ? SYNC_REQUEST_TIMEOUT_MS
-      : REQUEST_TIMEOUT_MS;
+      : url.pathname === '/api/gas'
+        ? GAS_PROXY_TIMEOUT_MS + 5000
+        : REQUEST_TIMEOUT_MS;
+    // タイムアウト時は 408 を返して接続を閉じる。以降の処理が応答済みの
+    // リクエストへ json() で返そうとしても、json() 側が writableEnded を
+    // 確認して安全に無視するため、二重応答にはならない。
     req.setTimeout(requestTimeout, () => {
-      if (!res.writableEnded) {
-        _timedOut = true;
-        res.writeHead(408);
-        res.end('Request Timeout');
-      }
+      if (res.writableEnded || res.destroyed) return;
+      if (res.headersSent) return res.destroy();
+      res.writeHead(408);
+      res.end('Request Timeout');
     });
 
+    if (method === 'GET' && url.pathname === '/api/setup-status') {
+      // 初回設定が必要かどうかだけを返す（桁数などの手掛かりは返さない）。
+      return json(res, 200, { ok: true, setupRequired: ADMIN_PASSWORD_IS_INITIAL });
+    }
+
+    if (method === 'POST' && url.pathname === '/api/setup-admin-password') {
+      if (!ADMIN_PASSWORD_IS_INITIAL) {
+        return json(res, 409, {
+          ok: false,
+          code: 'ALREADY_CONFIGURED',
+          error: '管理者パスワードは設定済みです。ログインしてください。'
+        });
+      }
+
+      const body = await readBody(req, { limit: SMALL_JSON_BODY_LIMIT });
+      let parsedBody;
+      try {
+        parsedBody = JSON.parse(body);
+      } catch (e) {
+        return json(res, 400, {
+          ok: false,
+          error: 'リクエスト形式が不正です。入力内容を確認してください。',
+          code: 'INVALID_JSON'
+        });
+      }
+
+      const newPassword = parsedBody && parsedBody.newPassword;
+      if (typeof newPassword !== 'string' || !newPassword) {
+        return json(res, 400, {
+          ok: false,
+          error: '新しいパスワードを入力してください。',
+          code: 'PASSWORD_REQUIRED',
+          field: 'newPassword'
+        });
+      }
+      if (typeof parsedBody.confirmPassword !== 'string' || !parsedBody.confirmPassword) {
+        return json(res, 400, {
+          ok: false,
+          error: '確認用パスワードを入力してください。',
+          code: 'PASSWORD_REQUIRED',
+          field: 'confirmPassword'
+        });
+      }
+      const confirmationError = validatePasswordConfirmation(newPassword, parsedBody);
+      if (confirmationError) return json(res, confirmationError.status, confirmationError.body);
+
+      if (newPassword.length < 6 || newPassword.length > 12) {
+        return json(res, 400, {
+          ok: false,
+          error: newPassword.length < 6
+            ? '新しいパスワードは6桁以上で入力してください。'
+            : '新しいパスワードは12桁以内で入力してください。',
+          code: newPassword.length < 6 ? 'PASSWORD_TOO_SHORT' : 'PASSWORD_TOO_LONG',
+          field: 'newPassword'
+        });
+      }
+      if (!/^[0-9]+$/.test(newPassword)) {
+        return json(res, 400, {
+          ok: false,
+          error: '新しいパスワードは数字のみで入力してください。',
+          code: 'PASSWORD_INVALID_FORMAT',
+          field: 'newPassword'
+        });
+      }
+      // 公開されている旧既定値は、初期値としても新しい値としても使わせない。
+      if (timingSafeStringEqual(newPassword, _DEFAULT_ADMIN_PASSWORD)) {
+        return json(res, 400, {
+          ok: false,
+          error: 'この番号は使用できません。別のパスワードを設定してください。',
+          code: 'PASSWORD_IS_DEFAULT',
+          field: 'newPassword'
+        });
+      }
+
+      if (!writeConfigEnvValue('ADMIN_PW', newPassword)) {
+        return json(res, 500, {
+          ok: false,
+          error: '設定ファイルに保存できなかったため、パスワードは設定されていません。',
+          code: 'PASSWORD_PERSISTENCE_FAILED'
+        });
+      }
+
+      ADMIN_PASSWORD = newPassword;
+      ADMIN_PASSWORD_IS_INITIAL = false;
+      _adminSessions.clear();
+      slog('INFO', '初期管理者パスワードが設定されました(config.envに保存済み)');
+      _audit('初期パスワード設定', '初期管理者パスワードを設定しました', '', { force: true });
+      return json(res, 200, { ok: true, message: '管理者パスワードを設定しました' });
+    }
+
     if (method === 'POST' && url.pathname === '/admin/login') {
+      if (ADMIN_PASSWORD_IS_INITIAL) {
+        return json(res, 409, {
+          ok: false,
+          code: 'SETUP_REQUIRED',
+          error: '初期パスワードが未設定です。管理画面の初回設定で設定してください。'
+        });
+      }
+
       const rawIp = req.socket.remoteAddress || '';
       const ip = rawIp.replace(/^::ffff:/, '');
       const attempt = _loginAttempts.get(ip) || { count: 0, lockedUntil: null, _ts: Date.now() };
@@ -2065,7 +3194,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 429, { ok: false, error: `安全のためログインを一時停止しています。約${remaining}秒後に再試行してください。` });
       }
 
-      const body = await readBody(req);
+      const body = await readBody(req, { limit: SMALL_JSON_BODY_LIMIT });
       let password;
       try {
         ({ password } = JSON.parse(body));
@@ -2083,112 +3212,22 @@ const server = http.createServer(async (req, res) => {
         _adminSessions.set(token, { expires: new Date(Date.now() + SESSION_TTL) });
         _loginAttempts.delete(ip);
         slog('INFO', `管理者ログイン成功: ${ip}`);
+        _audit('ログイン', '管理者としてログインしました', ip, { force: true });
         return json(res, 200, { ok: true, token });
       } else {
         attempt.count++;
         if (attempt.count >= MAX_ATTEMPTS) {
           attempt.lockedUntil = new Date(Date.now() + LOCKOUT_MS);
           slog('WARN', `管理者ログイン失敗 (ロックアウト): ${ip}`);
+          _audit('ログイン停止', 'パスワード誤入力が上限に達したためログインを一時停止しました', ip, { force: true });
         } else {
           slog('WARN', `管理者ログイン失敗 (${attempt.count}/${MAX_ATTEMPTS}): ${ip}`);
+          _audit('ログイン失敗', `パスワードが一致しません（${attempt.count}/${MAX_ATTEMPTS}）`, ip, { force: true });
         }
         attempt._ts = Date.now();
         _loginAttempts.set(ip, attempt);
         return json(res, 401, { ok: false, error: 'パスワードが違います' });
       }
-    }
-
-    // 隠しタップ順の結果を受ける。認証は掛けられない(生徒が叩く必要がある)が、
-    // 受け付けるのは「どの端末タイルを押したか」だけ。順序と進行状態はサーバー
-    // 側にあるため、クライアントは成功を自己判定できず、このサーバーが許可
-    // しないと管理ログイン画面は開かない。
-    //   tap が次の端末と一致 → 進行を1進める。全部揃ったら state:'match'
-    //   一致しない → 進行していた時だけ失敗として記録し、閾値でロック
-    //   ロック中 → 進行があっても 429(監査ログも書かない = ログ肥大化防止)
-    if (method === 'POST' && url.pathname === '/api/admin-trigger') {
-      const body = await readBody(req);
-      let tap = '';
-      try { ({ tap } = JSON.parse(body)); } catch (_) {
-        return json(res, 400, { ok: false, error: 'リクエスト形式が不正です' });
-      }
-      if (typeof tap !== 'string' || !ALL_DEVICES.includes(tap)) {
-        return json(res, 400, { ok: false, error: '端末番号が不正です' });
-      }
-
-      const now = Date.now();
-      // ロック中は進行があっても拒否する。ここで監査ログも書かないため、
-      // ロック中にタップを繰り返してもログを増やせない(ログ肥大化の防止)。
-      if (_adminTriggerState.lockedUntil > now) {
-        const retryAfterMs = _adminTriggerState.lockedUntil - now;
-        return json(res, 429, {
-          ok: false,
-          locked: true,
-          retryAfterMs,
-          error: `試行が多いため一時的に停止しています(約${Math.max(1, Math.ceil(retryAfterMs / 60000))}分後にお試しください)`
-        });
-      }
-
-      // 4秒以上空いたら進行をやり直す。生徒がグリッドをぱらぱら触るだけで
-      // 進行が溜まってしまうのを防ぐ。ここでは失敗に数えない
-      // (通常運用のタップを邪魔しないため)。
-      if (now - _adminTriggerState.lastTapAt > ADMIN_TAP_TIMEOUT_MS) {
-        _adminTriggerState.progress = 0;
-      }
-      _adminTriggerState.lastTapAt = now;
-
-      const expected = ADMIN_DEVICE_SEQUENCE[_adminTriggerState.progress];
-      if (tap === expected) {
-        _adminTriggerState.progress++;
-        if (_adminTriggerState.progress >= ADMIN_DEVICE_SEQUENCE.length) {
-          _adminTriggerState.progress = 0;
-          _adminTriggerState.failures = 0;
-          try {
-            await writeAuditLog('admin_trigger_matched', '隠しタップ順に到達し管理ログイン画面を開いた');
-          } catch (_) { /* 監査ログが書けなくても到達自体は止めない */ }
-          return json(res, 200, { ok: true, state: 'match' });
-        }
-        return json(res, 200, { ok: true, state: 'progress', progress: _adminTriggerState.progress });
-      }
-
-      // 一致しなかった。進行していた時だけ「失敗」として扱う。
-      // 進行ゼロでの外しは生徒が普段タイルを触る操作なので数えず、
-      // 通常運用でロックが誤発生しないようにしている。
-      const hadProgress = _adminTriggerState.progress > 0;
-      // ただし今回のタップが1手目と一致するなら、そこから仕切り直せる。
-      _adminTriggerState.progress = (tap === ADMIN_DEVICE_SEQUENCE[0]) ? 1 : 0;
-      if (!hadProgress) {
-        return json(res, 200, { ok: true, state: 'ok', progress: _adminTriggerState.progress });
-      }
-
-      _adminTriggerState.failures++;
-      try {
-        await writeAuditLog('admin_trigger_failed', `隠しタップ順の失敗を検知(連続${_adminTriggerState.failures}回)`);
-      } catch (e) {
-        slog('WARN', `監査ログの書き込みに失敗しました: ${e.message}`);
-      }
-
-      if (_adminTriggerState.failures >= ADMIN_TRIGGER_MAX_FAILURES) {
-        _adminTriggerState.lockCount++;
-        const lockMs = Math.min(
-          ADMIN_TRIGGER_BASE_LOCK_MS * Math.pow(ADMIN_TRIGGER_LOCK_GROWTH, _adminTriggerState.lockCount - 1),
-          ADMIN_TRIGGER_MAX_LOCK_MS
-        );
-        const minutes = Math.round(lockMs / 60000);
-        _adminTriggerState.lockedUntil = now + lockMs;
-        _adminTriggerState.failures = 0;
-        try {
-          await writeAuditLog('admin_trigger_locked', `隠しタップ順の連続${ADMIN_TRIGGER_MAX_FAILURES}回の失敗により${minutes}分間ロック`);
-        } catch (_) { /* 監査ログが書けなくてもロック自体は有効にする */ }
-        slog('WARN', `隠しタップ順: 連続${ADMIN_TRIGGER_MAX_FAILURES}回の失敗により${minutes}分間ロックします`);
-        return json(res, 429, {
-          ok: false,
-          locked: true,
-          retryAfterMs: lockMs,
-          error: `試行が多いため${minutes}分間停止します`
-        });
-      }
-
-      return json(res, 200, { ok: true, state: 'fail', failures: _adminTriggerState.failures });
     }
 
     // 改善: 管理画面にセッションを明示的に終了する手段(ログアウト)が無く、
@@ -2197,9 +3236,27 @@ const server = http.createServer(async (req, res) => {
     // 離席時などに管理者が任意のタイミングでセッションを無効化できるようにする。
     if (method === 'POST' && url.pathname === '/admin/logout') {
       const auth = req.headers['authorization'] || '';
-      const token = auth.replace('Bearer ', '');
-      if (token) _adminSessions.delete(token);
+      // verifySession と同じ RFC 6750 準拠の抽出方式に統一する。
+      const token = /^bearer /i.test(auth) ? auth.slice(7) : '';
+      const removed = token ? _adminSessions.delete(token) : false;
+      if (removed) _audit('ログアウト', '管理者がログアウトしました', '', { force: true });
       return json(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && url.pathname === '/api/display/suspend') {
+      const remoteAddress = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+      if (!['127.0.0.1', '::1'].includes(remoteAddress) ||
+        req.headers.origin !== `http://localhost:${PORT}`) {
+        return json(res, 403, { ok: false, error: 'ローカルのキオスク画面からのみ実行できます' });
+      }
+      try {
+        await suspendDisplay();
+        slog('INFO', '夜間の無操作によりDPMSでモニターを消灯しました');
+        return json(res, 200, { ok: true });
+      } catch (error) {
+        slog('ERROR', `DPMSによるモニター消灯に失敗: ${error.message}`);
+        return json(res, error.status || 503, { ok: false, error: error.message });
+      }
     }
 
     // 管理者がキオスクの全画面ロックから抜け出すための明示的な終了。
@@ -2224,6 +3281,7 @@ const server = http.createServer(async (req, res) => {
         });
       }, 400);
       slog('INFO', '管理者操作: キオスク画面の終了を実行');
+      _audit('キオスク終了', '管理者がキオスク画面の終了を実行しました', '', { force: true });
       return json(res, 200, { ok: true });
     }
 
@@ -2233,26 +3291,46 @@ const server = http.createServer(async (req, res) => {
       // 「現在のパスワード」の一致だけでは/admin/loginにある5回失敗で
       // 15分ロックアウトの仕組みを経由せずに総当たりを試行できてしまうため、
       // 他の管理APIと同様にログイン済みセッションを必須にする。
-      if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
+      if (!verifySession(req)) return json(res, 403, {
+        ok: false,
+        error: '管理者としてログインしてください。',
+        code: 'AUTH_REQUIRED'
+      });
 
       const rawIp = req.socket.remoteAddress || '';
       const ip = rawIp.replace(/^::ffff:/, '');
       const attempt = _loginAttempts.get(ip) || { count: 0, lockedUntil: null, _ts: Date.now() };
       if (attempt.lockedUntil && attempt.lockedUntil > new Date()) {
         const remaining = Math.ceil((attempt.lockedUntil - new Date()) / 1000);
-        return json(res, 429, { ok: false, error: `安全のためパスワード変更を一時停止しています。約${remaining}秒後に再試行してください。` });
+        return json(res, 429, {
+          ok: false,
+          error: `安全のためパスワード変更を一時停止しています。約${remaining}秒後に再試行してください。`,
+          code: 'RATE_LIMITED'
+        });
       }
 
-      const body = await readBody(req);
+      const body = await readBody(req, { limit: SMALL_JSON_BODY_LIMIT });
+      let parsedBody;
       let currentPassword, newPassword;
       try {
-        ({ currentPassword, newPassword } = JSON.parse(body));
+        parsedBody = JSON.parse(body);
+        ({ currentPassword, newPassword } = parsedBody);
       } catch (e) {
-        return json(res, 400, { ok: false, error: 'リクエスト形式が不正です' });
+        return json(res, 400, {
+          ok: false,
+          error: 'リクエスト形式が不正です。入力内容を確認してください。',
+          code: 'INVALID_JSON'
+        });
       }
 
-      if (!currentPassword || !newPassword) {
-        return json(res, 400, { ok: false, error: 'パスワードを入力してください' });
+      if (typeof currentPassword !== 'string' || typeof newPassword !== 'string'
+        || !currentPassword || !newPassword) {
+        return json(res, 400, {
+          ok: false,
+          error: '現在のパスワードと新しいパスワードを入力してください。',
+          code: 'PASSWORD_REQUIRED',
+          field: 'newPassword'
+        });
       }
 
       if (!timingSafeStringEqual(currentPassword, ADMIN_PASSWORD)) {
@@ -2266,12 +3344,27 @@ const server = http.createServer(async (req, res) => {
         }
         attempt._ts = Date.now();
         _loginAttempts.set(ip, attempt);
-        return json(res, 401, { ok: false, error: '現在のパスワードが違います' });
+        return json(res, 401, {
+          ok: false,
+          error: '現在のパスワードが正しくありません。',
+          code: 'INVALID_CURRENT_PASSWORD',
+          field: 'currentPassword'
+        });
       }
       _loginAttempts.delete(ip);
 
+      const confirmationError = validatePasswordConfirmation(newPassword, parsedBody);
+      if (confirmationError) return json(res, confirmationError.status, confirmationError.body);
+
       if (newPassword.length < 6 || newPassword.length > 12) {
-        return json(res, 400, { ok: false, error: 'パスワードは6〜12桁で設定してください' });
+        return json(res, 400, {
+          ok: false,
+          error: newPassword.length < 6
+            ? '新しいパスワードは6桁以上で入力してください。'
+            : '新しいパスワードは12桁以内で入力してください。',
+          code: newPassword.length < 6 ? 'PASSWORD_TOO_SHORT' : 'PASSWORD_TOO_LONG',
+          field: 'newPassword'
+        });
       }
 
       // フロント側(js/admin.js)にも数字のみの入力チェックがあるが、
@@ -2280,23 +3373,28 @@ const server = http.createServer(async (req, res) => {
       // チェックをAPI直叩き等で回避された場合に、二度とログインできない
       // パスワードが設定されてしまう(管理者が完全にロックアウトされる)。
       if (!/^[0-9]+$/.test(newPassword)) {
-        return json(res, 400, { ok: false, error: 'パスワードは数字のみで入力してください(ログイン画面はテンキーのため、数字以外は設定できません)' });
-      }
-
-      ADMIN_PASSWORD = newPassword;
-      _adminSessions.clear();
-      const persisted = writeConfigEnvValue('ADMIN_PW', newPassword);
-      if (persisted) {
-        slog('INFO', '管理者パスワードが変更されました(config.envに保存済み)');
-        return json(res, 200, { ok: true, message: '管理者パスワードを変更しました' });
-      } else {
-        slog('WARN', '管理者パスワードは変更されましたが、config.envへの保存に失敗しました(次回起動時に元に戻る可能性があります)');
-        return json(res, 200, {
-          ok: true,
-          message: '管理者パスワードを変更しました(注意: 設定ファイルへの保存に失敗したため、サーバー再起動後は元のパスワードに戻ります。手動でconfig.envのADMIN_PWを書き換えてください)',
-          persistWarning: true
+        return json(res, 400, {
+          ok: false,
+          error: '新しいパスワードは数字のみで入力してください。',
+          code: 'PASSWORD_INVALID_FORMAT',
+          field: 'newPassword'
         });
       }
+
+      const persisted = writeConfigEnvValue('ADMIN_PW', newPassword);
+      if (!persisted) {
+        return json(res, 500, {
+          ok: false,
+          error: '設定ファイルに保存できなかったため、パスワードは変更されていません。',
+          code: 'PASSWORD_PERSISTENCE_FAILED'
+        });
+      }
+      ADMIN_PASSWORD = newPassword;
+      ADMIN_PASSWORD_IS_INITIAL = false;
+      _adminSessions.clear();
+      slog('INFO', '管理者パスワードが変更されました(config.envに保存済み)');
+      _audit('パスワード変更', '管理者パスワードを変更しました（既存セッションを終了）', '', { force: true });
+      return json(res, 200, { ok: true, message: '管理者パスワードを変更しました' });
     }
 
     if (method === 'GET' && url.pathname === '/ffmpeg-status') {
@@ -2311,34 +3409,30 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, info);
     }
 
-
     if (method === 'POST' && url.pathname === '/students/lookup') {
-      const body = await readBody(req);
+      let payload;
       try {
-        const { email } = JSON.parse(body);
-        if (!email) {
-          return json(res, 400, { ok: false, error: 'メールアドレスが必要です' });
-        }
-
-        const students = await loadStudentData();
-        if (!students) {
-          return json(res, 500, { ok: false, error: '学生データファイル (students.csv) が見つかりません' });
-        }
-
-        const { normalizeEmail } = require('./local-db/normalize');
-        const wanted = normalizeEmail(email);
-        const student = students.find(s => normalizeEmail(s.email) === wanted);
-
-        if (student) {
-          slog('DEBUG', `[Lookup] 学生が見つかりました: ${student.name} (${email})`);
-          return json(res, 200, { ok: true, name: student.name });
-        } else {
-          slog('WARN', `[Lookup] 一致する学生が見つかりません: Email=${email}`);
-          return json(res, 404, { ok: false, error: 'メールアドレスが正しくありません。名簿に登録されていない可能性があります。' });
-        }
+        payload = JSON.parse(await readBody(req, { limit: SMALL_JSON_BODY_LIMIT }));
       } catch (e) {
-        return json(res, 400, { ok: false, error: 'リクエストの解析に失敗しました' });
+        slog('WARN', `学生名簿照合リクエストが不正です: ${e.message}`);
+        return json(res, e.status || 400, { ok: false, error: 'リクエスト形式が不正です' });
       }
+
+      const email = typeof payload?.email === 'string' ? payload.email.trim() : '';
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+        return json(res, 400, { ok: false, error: '正しいメールアドレスを入力してください' });
+      }
+
+      const students = await loadStudentData();
+      if (!students) {
+        return json(res, 500, { ok: false, error: '学生データファイル (students.csv) が見つからないか、読み込めません' });
+      }
+
+      const student = findStudentByEmail(students, email);
+      if (!student) {
+        return json(res, 404, { ok: false, error: 'メールアドレスが正しくありません。名簿に登録されていない可能性があります。' });
+      }
+      return json(res, 200, { ok: true, name: student.name });
     }
 
     if (method === 'POST' && url.pathname === '/arduino/open') {
@@ -2346,7 +3440,7 @@ const server = http.createServer(async (req, res) => {
         slog('WARN', '解錠要求: Arduino未接続');
         return json(res, 503, { ok: false, error: 'Arduino未接続', connected: false });
       }
-      const body = await readBody(req);
+      const body = await readBody(req, { limit: SMALL_JSON_BODY_LIMIT });
       let deviceId = '';
       try {
         const parsed = JSON.parse(body);
@@ -2356,26 +3450,65 @@ const server = http.createServer(async (req, res) => {
       if (lockIndex < 0) {
         return json(res, 400, { ok: false, error: '端末番号が不正です', connected: _serialReady });
       }
+      if (isTestModeEnabled()) {
+        const simulatedLoan = initializeTestModeStorage().db.prepare(`
+          SELECT 1 FROM active_loans
+          WHERE device_id = ? AND id LIKE ?
+        `).get(deviceId, `${TestModeScenarios.OVERDUE_LOAN_ID_PREFIX}%`);
+        if (simulatedLoan) {
+          return json(res, 409, {
+            ok: false,
+            error: 'シナリオ用の貸出に割り当てられた端末は物理解錠できません',
+            connected: _serialReady
+          });
+        }
+      }
 
       const isAdmin = verifySession(req);
       const hasUnlockAuth = _consumeUnlockAuthorization(deviceId);
       if (!isAdmin && !hasUnlockAuth) {
         slog('WARN', `解錠要求を拒否しました（未認証・許可なし）: ${deviceId}`);
+        _audit('解錠拒否', `${deviceId} の解錠要求を拒否しました（管理者セッション・解錠許可なし）`, deviceId, { force: true });
         return json(res, 403, { ok: false, error: '解錠が許可されていません', connected: _serialReady });
       }
 
       const cmd = `o${lockIndex + 1}`;
 
       try {
-        const reply = await serialSendRecv(cmd, 3000);
+        // 解錠コマンドは応答消失後に再送すると二重動作するため、再試行しない。
+        const reply = await serialSendRecv(cmd, 3000, 0);
         if (reply !== 'ok') {
+          _doorHealth.recordFailure(deviceId, `Arduinoが解錠を拒否しました: ${reply}`);
           slog('ERROR', `解錠失敗: Arduinoが解錠を拒否しました (${deviceId}, 応答: "${reply}")`);
+          _audit('解錠失敗', `${deviceId} の解錠に失敗しました（Arduino応答: ${reply}）`, deviceId, { force: true });
           return json(res, 502, { ok: false, error: `Arduinoが解錠を拒否しました: ${reply}`, connected: _serialReady });
         }
+        _doorHealth.expectOpen(deviceId);
+        _doorEvents.expectUnlock(deviceId);
         slog('DEBUG', `解錠完了: ${deviceId} (送信コマンド: ${cmd}) → Arduino応答: "${reply}"`);
+        _audit(
+          '扉解錠',
+          `${deviceId} の扉を解錠しました（${isAdmin ? '管理画面' : '貸出・返却'}）`,
+          deviceId,
+          { force: true }
+        );
         return json(res, 200, { ok: true, reply });
       } catch (e) {
+        if (e.uncertain === true) {
+          _doorHealth.recordFailure(deviceId, e.message || 'Arduinoから解錠応答を確認できませんでした');
+          slog('WARN', `解錠応答を確認できません: ${deviceId} (${e.message || '通信タイムアウト'})`);
+          _audit('解錠応答不明', `${deviceId} の解錠コマンドは送信された可能性がありますが、Arduinoの応答を確認できませんでした`, deviceId, { force: true });
+          return json(res, 202, {
+            ok: false,
+            uncertain: true,
+            code: e.code || 'ARDUINO_REPLY_UNKNOWN',
+            error: e.message || 'Arduinoから解錠応答を確認できませんでした',
+            connected: _serialReady
+          });
+        }
+        _doorHealth.recordFailure(deviceId, e.message || '解錠コマンドに失敗しました');
         slog('ERROR', `解錠失敗: ${e.message}`);
+        _audit('解錠失敗', `${deviceId} の解錠に失敗しました（${e.message || '通信エラー'}）`, deviceId, { force: true });
         return json(res, 500, { ok: false, error: e.message, connected: _serialReady });
       }
     }
@@ -2384,20 +3517,56 @@ const server = http.createServer(async (req, res) => {
       if (!_serialReady) {
         return json(res, 503, {
           ok: false,
-          error: 'Arduino未接続のため扉を解錠できません。貸出予約は安全のため残ります。管理者に確認してください。',
+          error: 'Arduino未接続のため扉を解錠できません。貸出・返却記録は保持されています。管理者に確認してください。',
           connected: false
         });
       }
-      const body = await readBody(req);
-      let loanId = '', deviceId = '';
+      const body = await readBody(req, { limit: SMALL_JSON_BODY_LIMIT });
+      let loanId = '', deviceId = '', purpose = 'checkout';
       try {
         const parsed = JSON.parse(body);
         loanId = parsed.loanId || '';
         deviceId = parsed.deviceId || '';
+        purpose = parsed.purpose || 'checkout';
       } catch (_) { }
 
-      if (!loanId || !deviceId || !ALL_DEVICES.includes(deviceId)) {
+      if (isTestModeEnabled() && typeof loanId === 'string'
+        && loanId.startsWith(TestModeScenarios.OVERDUE_LOAN_ID_PREFIX)) {
+        return json(res, 409, {
+          ok: false,
+          error: 'シナリオ用の貸出では物理扉を操作できません',
+          connected: _serialReady
+        });
+      }
+
+      if (!loanId || !deviceId || !ALL_DEVICES.includes(deviceId)
+        || !['checkout', 'return'].includes(purpose)) {
         return json(res, 400, { ok: false, error: '不正なリクエストです', connected: _serialReady });
+      }
+
+      const actionDb = getOperationalLDB();
+      if (purpose === 'checkout') {
+        const cutoffMessage = actionDb.getCheckoutCutoffMessage();
+        if (cutoffMessage) {
+          _audit('解錠拒否', `${deviceId} の貸出解錠を拒否しました（${cutoffMessage}）`, deviceId, { force: true });
+          return json(res, 403, { ok: false, error: cutoffMessage, connected: _serialReady });
+        }
+      } else {
+        // The daily cutoff stops new loans, never returns. Validate the active
+        // loan and its return verification before issuing a one-time unlock.
+        try {
+          const authorization = actionDb.authorizeReturnUnlock({ loanId, deviceId });
+          if (!authorization.success) {
+            _audit('解錠拒否', `${deviceId} の返却解錠を拒否しました（${authorization.message || '返却記録を確認できません'}）`, deviceId, { force: true });
+            return json(res, 403, { ok: false, error: authorization.message, connected: _serialReady });
+          }
+          _authorizeUnlock(deviceId);
+          slog('DEBUG', `返却解錠許可を発行しました: ${deviceId} (loanId: ${loanId})`);
+          return json(res, 200, { ok: true });
+        } catch (e) {
+          slog('ERROR', `返却解錠許可の検証に失敗しました: ${e.message}`);
+          return json(res, 502, { ok: false, error: '返却記録の確認に失敗しました', connected: _serialReady });
+        }
       }
 
       // 貸出情報の照合は、必ずローカルSQLite(このリクエストが処理される
@@ -2417,16 +3586,18 @@ const server = http.createServer(async (req, res) => {
       // 書き込む「真の」データソースなので、ここを直接参照すれば
       // 待ち時間なし・タイムラグなしで正しく照合できる。
       try {
-        const localLoans = (LDB.getLoans().loans) || [];
+        const localLoans = (getOperationalLDB().getLoans().loans) || [];
         const match = localLoans.some(l => String(l.id) === String(loanId) && String(l.deviceId) === String(deviceId));
 
         if (!match) {
           slog('WARN', `解錠許可を拒否しました（loanId不一致）: loanId=${loanId} deviceId=${deviceId}`);
+          _audit('解錠拒否', `${deviceId} の貸出解錠を拒否しました（貸出情報を確認できませんでした）`, deviceId, { force: true });
           return json(res, 403, { ok: false, error: '貸出情報を確認できませんでした', connected: _serialReady });
         }
 
-        const marked = LDB.markCheckoutUnlockAuthorized({ loanId, deviceId });
+        const marked = getOperationalLDB().markCheckoutUnlockAuthorized({ loanId, deviceId });
         if (!marked.success) {
+          _audit('解錠拒否', `${deviceId} の貸出解錠を拒否しました（${marked.message || '解錠許可を記録できませんでした'}）`, deviceId, { force: true });
           return json(res, 403, { ok: false, error: marked.message, connected: _serialReady });
         }
         _authorizeUnlock(deviceId);
@@ -2449,6 +3620,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && url.pathname === '/arduino/status/all') {
+      if (url.searchParams.get('refresh') === '1') {
+        if (!_serialReady) {
+          return json(res, 503, { ok: false, connected: false, error: 'Arduino未接続' });
+        }
+        try {
+          await refreshDoorStatusCache();
+        } catch (e) {
+          slogThrottled('WARN', 'door-status-refresh-failed', `扉状態の直接取得に失敗しました: ${e.message}`, 60 * 1000);
+          return json(res, 502, { ok: false, connected: _serialReady, error: '扉状態を取得できませんでした' });
+        }
+      }
       // _doorCache は Arduino から届く生の文字列 'open' / 'closed' をそのまま
       // 保持している（js/app.js・js/ui.js は文字列のまま比較している）。
       // ここでは形式を変えずにそのまま返す。
@@ -2459,7 +3641,10 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         ok: true,
         connected: _serialReady,
-        doors: doors
+        doors: doors,
+        // 扉ごとの「最後に開いた時刻」(epoch ms)。開閉が一瞬で
+        // ポーリングに乗らなかった場合でも、開いた事実を判定できる。
+        openedAt: { ..._doorOpenedAt }
       });
     }
 
@@ -2471,6 +3656,7 @@ const server = http.createServer(async (req, res) => {
       });
       res.write(':connected\n\n');
       _sseClients.add(res);
+      res.write(`data: ${JSON.stringify(_getOperatingModeSsePayload())}\n\n`);
       req.on('close', () => {
         _sseClients.delete(res);
         res.destroy();
@@ -2483,10 +3669,16 @@ const server = http.createServer(async (req, res) => {
 
 
     if (method === 'POST' && url.pathname === '/api/camera-alert') {
-      const body = await readBody(req);
-      let payload = {};
-      try { payload = JSON.parse(body); } catch (_) { }
-      if (!payload || typeof payload !== 'object') payload = {};
+      const body = await readBody(req, { limit: SMALL_JSON_BODY_LIMIT });
+      let payload;
+      try {
+        payload = JSON.parse(body);
+      } catch (_) {
+        return json(res, 400, { ok: false, error: 'リクエスト形式が不正です' });
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return json(res, 400, { ok: false, error: 'リクエスト形式が不正です' });
+      }
       const stripControlChars = (s) => String(s || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
       const message = stripControlChars(payload.message || 'カメラで問題が発生しました').slice(0, 300);
       const deviceContext = stripControlChars(payload.context || '').slice(0, 200);
@@ -2503,6 +3695,11 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && url.pathname === '/upload') {
       const sessionId = sanitize(req.headers['x-session-id'] || '');
       const streamType = 'cam';
+      const requestTestMode = req.headers['x-test-mode'];
+      if (requestTestMode !== undefined && (requestTestMode === 'true') !== isTestModeEnabled()) {
+        req.resume();
+        return json(res, 409, { ok: false, error: 'モードが切り替わったため録画を保存できません。画面を再読み込みしてください。' });
+      }
       const rawExt = (req.headers['x-file-ext'] || 'webm').replace(/[^a-z0-9]/g, '');
       const fileExt = (rawExt === 'mp4') ? 'mp4' : 'webm';
       if (!sessionId) {
@@ -2516,29 +3713,96 @@ const server = http.createServer(async (req, res) => {
 
       const filename = `rec_${sessionId}_${streamType}.${fileExt}`;
       const filepath = path.join(folder, filename);
+      const rawChunkIndex = req.headers['x-chunk-index'];
+      const chunkIndex = /^\d+$/.test(String(rawChunkIndex || '')) ? String(rawChunkIndex) : null;
+      const chunkKey = chunkIndex === null ? null : `${sessionId}:${streamType}:${chunkIndex}`;
+      if (chunkKey && _recordingChunkResults.has(chunkKey)) {
+        req.resume();
+        try {
+          const previous = await _recordingChunkResults.get(chunkKey);
+          return json(res, 200, { ok: true, filename, bytes: previous.bytes, duplicate: true });
+        } catch (_) {
+          return json(res, 503, { ok: false, error: '同じ録画チャンクの保存に失敗しました。再試行してください。' });
+        }
+      }
       let existingSize = 0;
-      try { existingSize = (await fsp.stat(filepath)).size; } catch (_) { }
+      let fileExisted = false;
+      try {
+        existingSize = (await fsp.stat(filepath)).size;
+        fileExisted = true;
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+      }
       let received = 0;
       // 録画は MediaRecorder の timeslice(2秒毎)チャンクごとに /upload が複数回呼ばれ、
       // 同じセッションIDのファイルへ追記していく想定。'w' だと呼び出す度に上書きされ、
       // 最後の2秒分しか残らない致命的なバグになるため 'a'（追記）を使用する。
       const ws = fs.createWriteStream(filepath, { flags: 'a' });
-      try {
-        await new Promise((resolve, reject) => {
-          req.on('data', chunk => {
-            received += chunk.length;
-            // MAX_VIDEO_SIZE は録画全体（既存の追記済みバイト数を含む）に対する上限。
-            if (existingSize + received > MAX_VIDEO_SIZE) { ws.destroy(); reject(new Error('ファイルサイズ上限超過')); return; }
-            ws.write(chunk);
-          });
-          req.on('end', () => { ws.end(); });
-          req.on('error', reject);
-          ws.on('error', reject);
-          ws.on('finish', resolve);
+      const writePromise = new Promise((resolve, reject) => {
+        let settled = false;
+        req.on('data', chunk => {
+          if (settled) return;
+          received += chunk.length;
+          // MAX_VIDEO_SIZE は録画全体（既存の追記済みバイト数を含む）に対する上限。
+          if (existingSize + received > MAX_VIDEO_SIZE) {
+            settled = true;
+            ws.destroy();
+            const error = new Error('ファイルサイズ上限超過');
+            error.status = 413;
+            error.code = 'UPLOAD_TOO_LARGE';
+            reject(error);
+            return;
+          }
+          if (!ws.write(chunk)) {
+            req.pause();
+            ws.once('drain', () => req.resume());
+          }
         });
+        req.on('end', () => { if (!settled) ws.end(); });
+        req.on('aborted', () => {
+          if (settled) return;
+          settled = true;
+          ws.destroy();
+          const error = new Error('録画チャンクのアップロードが中断されました');
+          error.code = 'REQUEST_ABORTED';
+          reject(error);
+        });
+        req.on('error', error => {
+          if (settled) return;
+          settled = true;
+          ws.destroy();
+          reject(error);
+        });
+        ws.on('error', error => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        });
+        ws.on('finish', () => {
+          if (settled) return;
+          settled = true;
+          resolve({ filename, bytes: received });
+        });
+      });
+      if (chunkKey) {
+        _recordingChunkResults.set(chunkKey, writePromise);
+        if (_recordingChunkResults.size > 20000) {
+          const oldestKey = _recordingChunkResults.keys().next().value;
+          if (oldestKey !== undefined) _recordingChunkResults.delete(oldestKey);
+        }
+      }
+      try {
+        await writePromise;
       } catch (e) {
-        // 上限超過などで失敗した場合は、それまでに追記された録画全体を破棄する
-        try { await fsp.rm(filepath, { force: true }); } catch (_) { }
+        if (chunkKey) _recordingChunkResults.delete(chunkKey);
+        req.resume();
+        try {
+          if (!ws.closed) await new Promise(resolve => ws.once('close', resolve));
+          if (fileExisted) await fsp.truncate(filepath, existingSize);
+          else await fsp.rm(filepath, { force: true });
+        } catch (truncateError) {
+          slog('ERROR', `録画チャンク失敗後の部分データ回復に失敗しました: ${truncateError.message}`);
+        }
         throw e;
       }
       return json(res, 200, { ok: true, filename, bytes: received });
@@ -2555,9 +3819,27 @@ const server = http.createServer(async (req, res) => {
       const sid = sanitize(sessionId || '');
       if (!sid) return json(res, 400, { ok: false, error: 'セッションIDが必要です' });
       if (!meta || typeof meta !== 'object' || Array.isArray(meta)) meta = {};
+      if (typeof meta.testMode === 'boolean' && meta.testMode !== isTestModeEnabled()) {
+        return json(res, 409, { ok: false, error: 'モードが切り替わったため録画を保存できません。画面を再読み込みしてください。' });
+      }
 
       let folder = await findRecordingFolder(sid);
       if (!folder) folder = getRecordingFolder(sid, null, null);
+      let hasVideoData = false;
+      for (const ext of ['mp4', 'webm']) {
+        try {
+          const stat = await fsp.stat(path.join(folder, `rec_${sid}_cam.${ext}`));
+          if (stat.size > 0) {
+            hasVideoData = true;
+            break;
+          }
+        } catch (e) {
+          if (e.code !== 'ENOENT') throw e;
+        }
+      }
+      if (!hasVideoData) {
+        return json(res, 409, { ok: false, error: '録画データがないため保存を確定できません' });
+      }
 
       const targetFolder = getRecordingFolder(sid, meta && meta.deviceId, meta && meta.name, meta);
       if (folder !== targetFolder) {
@@ -2573,18 +3855,23 @@ const server = http.createServer(async (req, res) => {
       await fsp.mkdir(folder, { recursive: true });
       const metaFile = path.join(folder, `rec_${sid}.json`);
       await fsp.writeFile(metaFile, JSON.stringify({ ...meta, finalizedAt: new Date().toISOString() }, null, 2));
-      slog('INFO', `録画を保存しました: ${meta.name || sid} (${folder})`);
-      remuxAndConvert(sid, folder).catch(err => slog('ERROR', `変換処理エラー: ${err.message}`));
-      _pruneOldRecordingsByRetention().catch(err => slog('ERROR', `[Prune] 自動削除エラー: ${err.message}`));
-      _pruneByCapacity().catch(err => slog('ERROR', `[Prune] 容量不足による自動削除エラー: ${err.message}`));
+      if (isTestModeEnabled()) {
+        slog('INFO', `テスト録画を一時保存しました: ${sid}`);
+      } else {
+        slog('INFO', `録画を保存しました: ${meta.name || sid} (${folder})`);
+        analyticsLog.record('recording_finalized', { outcome: 'success' });
+        remuxAndConvert(sid, folder).catch(err => slog('ERROR', `変換処理エラー: ${err.message}`));
+        _pruneOldRecordingsByRetention().catch(err => slog('ERROR', `[Prune] 自動削除エラー: ${err.message}`));
+        _pruneByCapacity().catch(err => slog('ERROR', `[Prune] 容量不足による自動削除エラー: ${err.message}`));
+      }
       return json(res, 200, { ok: true });
     }
 
     if (method === 'DELETE' && url.pathname === '/recording') {
       const body = await readBody(req);
-      let sessionId, reason;
+      let sessionId, reason, testMode;
       try {
-        ({ sessionId, reason } = JSON.parse(body));
+        ({ sessionId, reason, testMode } = JSON.parse(body));
       } catch (_) {
         return json(res, 400, { ok: false, error: 'リクエスト形式が不正です' });
       }
@@ -2596,7 +3883,8 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true, deleted: [], kept: true });
       }
 
-      const folder = await findRecordingFolder(sid);
+      const testRecording = typeof testMode === 'boolean' ? testMode : isTestModeEnabled();
+      const folder = await findRecordingFolder(sid, testRecording ? TEST_MODE_RECORDINGS_DIR : REC_DIR);
 
       // 「保存済み（/finalize 済み = メタJSONあり）」の録画を消せるのは管理者操作のみ。
       // キオスク自身によるキャンセル/孤立録画の自己クリーンアップ（reason: cancel/orphan）は、
@@ -2608,21 +3896,34 @@ const server = http.createServer(async (req, res) => {
         try {
           const files = await fsp.readdir(folder);
           isFinalized = files.some(f => f === `rec_${sid}.json`);
-        } catch (_) { /* フォルダが読めない場合は未確定として扱う */ }
+        } catch (e) {
+          if (e.code !== 'ENOENT') {
+            slog('ERROR', `録画の確定状態を確認できません: ${folder} - ${e.message}`);
+            return json(res, 500, { ok: false, code: 'RECORDING_STATUS_READ_FAILED', error: '録画の状態を確認できませんでした。' });
+          }
+        }
       }
 
-      if (reason === 'admin' || isFinalized) {
-        if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
+      const adminRequest = verifySession(req);
+      if ((reason === 'admin' || isFinalized) && !adminRequest) {
+        return json(res, 403, { ok: false, error: '認証されていません' });
       }
 
       let deleted = [];
       if (folder) {
         try {
           const files = await fsp.readdir(folder);
-          deleted = files;
           await fsp.rm(folder, { recursive: true, force: true });
+          deleted = files;
         } catch (err) {
-          slog('ERROR', `フォルダ削除失敗: ${folder}`, err.message);
+          if (err.code !== 'ENOENT') {
+            slog('ERROR', `フォルダ削除失敗: ${folder}`, err.message);
+            return json(res, 500, {
+              ok: false,
+              code: 'RECORDING_DELETE_FAILED',
+              error: '録画を削除できませんでした。一部ファイルが削除された可能性があります。'
+            });
+          }
         }
       }
       const msg = reason === 'cancel' ? 'キャンセルにより録画を削除' :
@@ -2630,6 +3931,9 @@ const server = http.createServer(async (req, res) => {
           reason === 'admin' ? '管理者操作により録画を削除' : '録画を削除';
       if (deleted.length > 0) {
         slog('INFO', `${msg}: ${sid}`);
+        if (adminRequest) {
+          _audit('録画削除', `録画を削除しました（${sid}）`, sid, { force: true });
+        }
       } else {
         slog('DEBUG', `${msg}（対象ファイルなし）: ${sid}`);
       }
@@ -2660,6 +3964,22 @@ const server = http.createServer(async (req, res) => {
         blockedEmpty: !!s.empty_sync_blocked,
         lastNonemptyCount: s.last_nonempty_count
       });
+    }
+
+    if (method === 'POST' && url.pathname === '/api/sync-reset-error') {
+      if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証が必要です' });
+      // 同期エラー記録をリセット（consecutive_failures / last_error / last_error_at をクリア）。
+      // last_ok_at と last_nonempty_count は保持したまま、エラーカウントだけを0にする。
+      db.prepare(`
+        INSERT INTO sync_state (id, consecutive_failures, last_error, last_error_at)
+        VALUES (1, 0, NULL, NULL)
+        ON CONFLICT(id) DO UPDATE SET
+          consecutive_failures = 0,
+          last_error           = NULL,
+          last_error_at        = NULL
+      `).run();
+      slog('INFO', '管理者がGAS同期エラー記録をリセットしました');
+      return json(res, 200, { ok: true });
     }
 
     if (method === 'POST' && url.pathname === '/api/sync-now') {
@@ -2702,7 +4022,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && url.pathname === '/logs') {
-      const body = await readBody(req);
+      const body = await readBody(req, { limit: SMALL_JSON_BODY_LIMIT });
       try {
         const { level, msg, stack, ua } = JSON.parse(body);
         // バグ修正: クライアントが送る level をそのまま slog() へ渡していたため、
@@ -2729,11 +4049,56 @@ const server = http.createServer(async (req, res) => {
     if (method === 'DELETE' && url.pathname === '/logs') {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
       if (fs.existsSync(LOG_FILE)) { await fsp.truncate(LOG_FILE, 0); slog('INFO', 'ログファイルをクリアしました'); }
+      _audit('システムログ削除', '管理者がシステムログをクリアしました', '', { force: true });
       return json(res, 200, { ok: true });
+    }
+
+    if (method === 'GET' && url.pathname === '/test-mode/scenario') {
+      return json(res, 200, { ok: true, ...getPublicTestModeScenario() });
+    }
+
+    if (method === 'POST' && url.pathname === '/test-mode/scenario') {
+      if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
+      if (!isTestModeEnabled()) {
+        return json(res, 409, { ok: false, error: 'テストモードが有効な場合のみシナリオを設定できます' });
+      }
+      let requested;
+      try {
+        requested = JSON.parse(await readBody(req));
+      } catch (_) {
+        return json(res, 400, { ok: false, error: 'Invalid JSON' });
+      }
+      const scenario = TestModeScenarios.normalizeScenario(requested);
+      if (!scenario) {
+        return json(res, 400, { ok: false, error: 'シナリオまたは画面の指定が不正です' });
+      }
+      try {
+        const instance = initializeTestModeStorage();
+        TestModeScenarios.applyScenario(instance.db, ALL_DEVICES, scenario);
+        const state = { scenario: scenario.scenario, pageId: scenario.pageId || '' };
+        const scenarioLabels = {
+          none: '通常表示', 'eco-mode': 'エコモード', overdue: '延滞',
+          'daily-checkout-closed': '本日の受付終了', maintenance: 'メンテナンス',
+          'lending-suspended': '貸出休止', 'arduino-disconnected': 'Arduino切断',
+          'page-preview': '画面プレビュー'
+        };
+        _audit(
+          'テストシナリオ',
+          `テストシナリオを「${scenarioLabels[scenario.scenario] || scenario.scenario}」${scenario.pageId ? `（画面: ${scenario.pageId}）` : ''}に設定しました`,
+          scenario.scenario,
+          { force: true }
+        );
+        _broadcastSse({ type: 'test_scenario_changed', ...state });
+        return json(res, 200, { ok: true, ...state });
+      } catch (e) {
+        slog('ERROR', 'テストシナリオの適用に失敗しました', e.message);
+        return json(res, 500, { ok: false, error: 'テストシナリオを適用できませんでした。テストデータの状態を確認してください。' });
+      }
     }
 
     if (method === 'GET' && url.pathname === '/settings') {
       const settings = { ...(await getCurrentSettings()) };
+      settings.testScenario = getPublicTestModeScenario();
 
       // このエンドポイントは生徒キオスクからも認証なしで取得されるため、
       // 先生宛メールアドレス(通知先・定期レポート宛先)は含めない。
@@ -2770,38 +4135,113 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && url.pathname === '/settings/meta') {
       await getCurrentSettings(true);
+      // ログイン前の自動送信に必要な桁数のみを常に返し、更新者・更新日時などの
+      // 運用情報は認証済みの管理画面にだけ返す（未認証での情報露出を抑える）。
+      const authed = !!verifySession(req);
+      const meta = { ok: true, adminPasswordLength: ADMIN_PASSWORD.length };
+      if (authed) {
+        meta.updatedAt = _settingsUpdatedAt;
+        meta.updatedBy = _settingsUpdatedBy;
+        meta.offline = !!(_settingsCache && _settingsCache._offline);
+      }
+      return json(res, 200, meta);
+    }
+
+    if (method === 'GET' && url.pathname === '/settings/operating-status') {
+      const settings = await getCurrentSettings(true);
       return json(res, 200, {
         ok: true,
-        updatedAt: _settingsUpdatedAt,
-        updatedBy: _settingsUpdatedBy,
-        offline: !!(_settingsCache && _settingsCache._offline),
-        adminPasswordLength: ADMIN_PASSWORD.length
+        maintenanceMode: settings.maintenanceMode === true,
+        lendingSuspended: settings.lendingSuspended === true,
+        testMode: settings.testMode === true,
+        lendingSuspendedUntil: typeof settings.lendingSuspendedUntil === 'string'
+          ? settings.lendingSuspendedUntil
+          : '',
+        overdueLendingSuspendedUntil: typeof settings.overdueLendingSuspendedUntil === 'string'
+          ? settings.overdueLendingSuspendedUntil
+          : ''
       });
     }
 
     if (method === 'POST' && url.pathname === '/settings') {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
       const body = await readBody(req);
+      let incoming;
       try {
-        const incoming = JSON.parse(body);
+        incoming = JSON.parse(body);
+      } catch (_) {
+        return json(res, 400, { ok: false, error: '設定データのJSON形式が不正です' });
+      }
+      if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+        return json(res, 400, { ok: false, error: '設定データの形式が不正です' });
+      }
+      try {
         const { assetConfig, captureDeviceId, isKiosk, settingsUpdatedAt, settingsUpdatedBy, ...remoteFields } = incoming;
-
-        const local = await readLocalConfig();
-        if (assetConfig !== undefined) {
-          local.assetConfig = assetConfig;
+        const localValidationError = validateLocalSettings({ assetConfig, captureDeviceId });
+        if (localValidationError) {
+          return json(res, 400, { ok: false, code: 'INVALID_SETTINGS', error: localValidationError });
         }
-        if (captureDeviceId !== undefined) {
-          local.captureDeviceId = captureDeviceId;
+        if (remoteFields.testMode !== undefined && typeof remoteFields.testMode !== 'boolean') {
+          return json(res, 400, { ok: false, error: 'testMode は true または false で指定してください' });
         }
-        await writeLocalConfig(local);
 
-        const result = await pushSettingsLocal(remoteFields, '教室PC(管理画面)');
+        const result = await applySettingsTransaction({
+          assetConfig,
+          captureDeviceId,
+          remoteSettings: remoteFields,
+          readLocalConfig,
+          writeLocalConfig,
+          getSettings: () => getCurrentSettings(true),
+          applySettings: settings => pushSettingsLocal(settings, '教室PC(管理画面)'),
+          validateBeforeApply: previousSettings => {
+            const wasTestModeEnabled = previousSettings.testMode === true;
+            const willEnableTestMode = remoteFields.testMode === undefined
+              ? wasTestModeEnabled
+              : remoteFields.testMode;
+            if (!wasTestModeEnabled && willEnableTestMode && (LDB.getLoans().loans || []).length > 0) {
+              return {
+                status: 409,
+                body: {
+                  ok: false,
+                  error: '本番の貸出中・準備中記録がある間はテストモードを開始できません。すべて返却してから開始してください。'
+                }
+              };
+            }
+            return null;
+          },
+          afterApply: ({ previousSettings }) => {
+            const wasTestModeEnabled = previousSettings.testMode === true;
+            const willEnableTestMode = remoteFields.testMode === undefined
+              ? wasTestModeEnabled
+              : remoteFields.testMode;
+            if (!wasTestModeEnabled && willEnableTestMode) {
+              initializeTestModeStorage({ fresh: true });
+              _audit('テストモード開始', 'テストモードを開始しました（本番DBとは別の一時領域を使用）', '', { force: true });
+            } else if (wasTestModeEnabled && !willEnableTestMode) {
+              removeTestModeStorage();
+              _audit('テストモード終了', 'テストモードを終了しました（一時データを削除）', '', { force: true });
+            } else if (willEnableTestMode) {
+              initializeTestModeStorage();
+            }
+          },
+          operation: 'SETTINGS_UPDATE',
+          logger: { error: m => slog('ERROR', m) }
+        });
+        if (result.status !== 200) return json(res, result.status, result.body);
         slog('INFO', 'システム設定を更新しました（ローカルDBに保存、スプレッドシートへは順次同期）');
+        const changedKeys = Object.keys(remoteFields);
+        if (assetConfig !== undefined) changedKeys.push('assetConfig');
+        if (captureDeviceId !== undefined) changedKeys.push('captureDeviceId');
+        _audit('設定変更', `運用設定を更新しました（${changedKeys.length ? changedKeys.join('、') : '変更項目なし'}）`, '', { force: true });
         snapshotSettingsBackup('auto'); // 復元用の世代を残す(結果は待たない)
-        return json(res, 200, { ok: true, updatedAt: result.updatedAt });
+        return json(res, 200, result.body);
       } catch (e) {
         slog('ERROR', '設定の保存に失敗しました', e.message);
-        return json(res, 400, { ok: false, error: '設定の保存に失敗しました: ' + e.message });
+        return json(res, 500, {
+          ok: false,
+          code: 'SETTINGS_UPDATE_FAILED',
+          error: '設定を保存できませんでした。時間をおいて再度お試しください。'
+        });
       }
     }
 
@@ -2810,19 +4250,24 @@ const server = http.createServer(async (req, res) => {
       const folders = await _listAllRecordingFolders();
       const recordings = [];
       for (const f of folders) {
-        let files;
-        try { files = await fsp.readdir(f.folder); } catch (e) { continue; }
+        const files = await _readRecordingFolderFiles(f.folder);
+        if (!files) continue;
         const metaFile = files.find(n => /^rec_.+\.json$/.test(n));
-        let meta = {};
-        if (metaFile) {
-          try { meta = JSON.parse(await fsp.readFile(path.join(f.folder, metaFile), 'utf8')); } catch (_) { }
-        }
+        const meta = metaFile
+          ? await _readRecordingMetadata(path.join(f.folder, metaFile))
+          : {};
         const streams = {};
         for (const name of files) {
           const m = name.match(/^rec_.+?_cam\.(webm|mp4)$/);
           if (!m) continue;
           const ext = m[1];
-          const stat = await fsp.stat(path.join(f.folder, name));
+          let stat;
+          try {
+            stat = await fsp.stat(path.join(f.folder, name));
+          } catch (e) {
+            if (e.code === 'ENOENT') continue;
+            throw e;
+          }
           if (!streams.cam || ext === 'mp4') streams.cam = { size: stat.size, ext };
         }
         const relFolder = path.relative(REC_DIR, f.folder);
@@ -2870,6 +4315,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
       slog('DEBUG', `メンテナンス: ${days}日以上前の録画フォルダを削除 (${deletedCount}件)`);
+      _audit('録画一括削除', `${days}日以上前の録画を削除しました（${deletedCount}件）`, '', { force: true });
       return json(res, 200, { ok: true, deletedCount });
     }
 
@@ -2882,9 +4328,14 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'POST' && url.pathname === '/backups/run') {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
-      const result = await runBackup({ kind: 'manual', logger: { info: (m) => slog('INFO', m), warn: (m) => slog('WARN', m) } });
+      const result = await runBackup({
+        kind: 'manual',
+        logger: { info: (m) => slog('INFO', m), warn: (m) => slog('WARN', m) },
+        onResult: ({ kind, outcome }) => analyticsLog.record('backup_completed', { kind, outcome })
+      });
       if (!result.success) return json(res, 500, { ok: false, error: result.message });
       slog('INFO', `管理画面から手動バックアップを実行しました: ${result.filename}`);
+      _audit('バックアップ', `手動バックアップを作成しました（${result.filename}）`, result.filename, { force: true });
       return json(res, 200, { ok: true, filename: result.filename });
     }
 
@@ -2930,6 +4381,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       slog('WARN', `管理画面からDB復元を開始します: ${name} (復元前バックアップ: ${prepared.safetyBackupFilename})`);
+      _audit('バックアップ復元', `バックアップ ${name} から復元を開始しました（復元前バックアップ: ${prepared.safetyBackupFilename}）`, name, { force: true });
       json(res, 202, {
         ok: true,
         restarting: true,
@@ -2991,45 +4443,12 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    if (method === 'GET' && url.pathname === '/backups/download') {
-      const queryToken = url.searchParams.get('token');
-      if (!verifySession(req, queryToken)) return json(res, 403, { ok: false, error: '認証されていません' });
-      const name = url.searchParams.get('name') || '';
-      const location = url.searchParams.get('location') || '';
-      // ディレクトリトラバーサル対策: ファイル名の形式を厳密に検証してから
-      // resolveBackupPath() でトラバーサル不可能な安全なパスに解決する。
-      // location('internal'/'external')は一覧表示(/backups)が返した値を
-      // そのまま渡してもらうことで、移行待ちで内部に残っているファイルも
-      // 「今どこにあるか」を取り違えずに正しく参照できる。
-      let filePath;
-      try {
-        filePath = resolveBackupPath(name, location);
-      } catch (e) {
-        return json(res, 400, { ok: false, error: '無効なファイル名です' });
-      }
-      try {
-        const stat = await fsp.stat(filePath);
-        res.writeHead(200, {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': stat.size,
-          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}; filename="${name}"`
-        });
-        const stream = fs.createReadStream(filePath);
-        stream.on('error', () => { try { res.destroy(); } catch (_) { } });
-        stream.pipe(res);
-        return;
-      } catch (e) {
-        return json(res, 404, { ok: false, error: 'バックアップファイルが見つかりません' });
-      }
-    }
-
     if (method === 'DELETE' && url.pathname === '/backups') {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
       // バグ修正: クライアント(js/admin.js の deleteBackup)は削除対象のファイル名を
       // クエリパラメータ(/backups?name=...)で送信しているが、以前はJSONボディからしか
       // 読んでいなかったため、name が常に undefined になり削除が必ず失敗していた。
-      // ダウンロード(/backups/download)と同じくクエリパラメータを正としつつ、
-      // ボディ経由での指定にも後方互換で対応する。
+      // クエリパラメータを正としつつ、ボディ経由での指定にも後方互換で対応する。
       let name = url.searchParams.get('name') || '';
       let location = url.searchParams.get('location') || '';
       if (!name) {
@@ -3044,16 +4463,23 @@ const server = http.createServer(async (req, res) => {
       try {
         await fsp.unlink(resolveBackupPath(name, location));
         slog('INFO', `管理画面からバックアップを削除しました: ${name}${location === 'internal' ? '(内部・移行待ち)' : ''}`);
+        _audit('バックアップ削除', `バックアップを削除しました（${name}）`, name, { force: true });
         return json(res, 200, { ok: true });
       } catch (e) {
-        return json(res, 404, { ok: false, error: 'バックアップファイルが見つからないか、削除に失敗しました' });
+        if (e.code === 'ENOENT') return json(res, 404, { ok: false, error: 'バックアップファイルが見つかりません' });
+        slog('ERROR', `バックアップの削除に失敗しました: ${e.message}`);
+        return json(res, 500, { ok: false, error: 'バックアップを削除できませんでした' });
       }
     }
 
     // 保存先ストレージの現在状態（USB/SD検出・空き容量・移行待ち件数）を組み立てる
     async function _buildStorageStatus() {
       const free = await _getFreeDiskBytes();
-      const used = await _dirSize(REC_DIR).catch(() => null);
+      const [used, dbBackupsUsed, settingsBackupsUsed] = await Promise.all([
+        _dirSize(REC_DIR).catch(() => null),
+        _dirSize(getBackupDir()).catch(() => null),
+        _dirSize(getSettingsBackupDir()).catch(() => null)
+      ]);
       let totalBytes = null;
       try {
         const st = await fsp.statfs(REC_DIR);
@@ -3061,6 +4487,16 @@ const server = http.createServer(async (req, res) => {
       } catch (_) { }
       const externalStorage = !!EXTERNAL_ROOT;
       const pendingMigration = await _countPendingInternalMigration();
+      const analytics = await analyticsLog.status();
+      const storageAllocation = totalBytes ? {
+        recordings: { usedBytes: used, targetBytes: Math.floor(totalBytes * 0.60) },
+        backups: {
+          usedBytes: dbBackupsUsed === null || settingsBackupsUsed === null ? null : dbBackupsUsed + settingsBackupsUsed,
+          targetBytes: Math.floor(totalBytes * 0.15)
+        },
+        reservedBytes: Math.floor(totalBytes * 0.17),
+        otherTargetBytes: Math.floor(totalBytes * 0.08)
+      } : null;
       return {
         ok: true,
         usingSdCard: _usingSdCard,
@@ -3073,6 +4509,8 @@ const server = http.createServer(async (req, res) => {
         freeBytes: free,
         totalBytes,
         recordingsUsedBytes: used,
+        analytics,
+        storageAllocation,
         lowCapacityThresholdBytes: CAPACITY_MIN_FREE_BYTES,
         // 外部ストレージ使用中に限り意味を持つ値。内部使用中は常に0を返す
         // (すべてのデータがそのまま「内部が正」の状態のため「移行待ち」という概念がない)。
@@ -3083,6 +4521,48 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && url.pathname === '/recordings/storage-status') {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
       return json(res, 200, await _buildStorageStatus());
+    }
+
+    if (method === 'GET' && url.pathname === '/api/analytics/summary') {
+      const result = await handleAnalyticsSummaryRequest({
+        req,
+        url,
+        verifySession,
+        analyticsLog,
+        onError: error => slog('ERROR', `分析ログの集計に失敗しました: ${error.message}`)
+      });
+      return json(res, result.status, result.body);
+    }
+
+    if (method === 'GET' && url.pathname === '/api/usage/grade-class') {
+      const result = await handleGradeClassUsageRequest({
+        req,
+        method,
+        url,
+        verifySession,
+        lendingAnalytics: {
+          summarizeByGradeClass: (from, to) => getOperationalLDB().getGradeClassUsageSummary(from, to)
+        },
+        onError: error => slog('ERROR', `学年・学級別利用状況の処理に失敗しました: ${error.message}`)
+      });
+      return json(res, result.status, result.body);
+    }
+
+    if (method === 'GET' && url.pathname === '/api/analytics/logs') {
+      const result = await handleAnalyticsLogListRequest({
+        req,
+        url,
+        verifySession,
+        analyticsLog,
+        readSystemLogs: (from, to) => _readRecentRotatedLogs(LOG_FILE, from, to),
+        onError: error => slog('ERROR', `分析ログ一覧の取得に失敗しました: ${error.message}`)
+      });
+      return json(res, result.status, result.body);
+    }
+
+    if (method === 'GET' && url.pathname === '/api/board-analytics') {
+      const result = await boardAnalyticsApi.handleRequest();
+      return json(res, result.status, result.body);
     }
 
     // 管理画面の「USB/SDを再確認」ボタンからの再検出要求。
@@ -3129,7 +4609,7 @@ const server = http.createServer(async (req, res) => {
         });
       } catch (e) {
         slog('ERROR', `外部ストレージの診断に失敗しました: ${e.message}`);
-        return json(res, 500, { ok: false, error: '診断信息的取得に失敗しました' });
+        return json(res, 500, { ok: false, error: '診断情報の取得に失敗しました' });
       }
     }
 
@@ -3174,7 +4654,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 403, { ok: false, error: '認証されていません' });
       }
       const id = sanitize(url.pathname.replace('/recording/', ''));
-      const folder = await findRecordingFolder(id) || REC_DIR;
+      const folder = await findRecordingFolder(id) || getRecordingStorageDir();
       const candidates = [
         { path: path.join(folder, `rec_${id}_cam.mp4`), mime: 'video/mp4' },
         { path: path.join(folder, `rec_${id}_cam.webm`), mime: 'video/webm' },
@@ -3219,7 +4699,7 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && url.pathname === '/api/assets') {
       try {
-        const files = await fsp.readdir(ASSETS_DIR);
+        const files = (await fsp.readdir(ASSETS_DIR)).filter(name => !isTemporaryAssetName(name));
 
         const local = await readLocalConfig();
         const assetConfig = local.assetConfig || {};
@@ -3235,25 +4715,45 @@ const server = http.createServer(async (req, res) => {
         }));
         return json(res, 200, { ok: true, assets });
       } catch (e) {
-        return json(res, 500, { ok: false, error: e.message });
+        slog('ERROR', 'アセット一覧の取得に失敗しました', e.message);
+        return json(res, 500, { ok: false, error: 'アセット一覧を取得できませんでした。' });
       }
     }
 
     if (method === 'POST' && url.pathname === '/api/assets/toggle') {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
       const body = await readBody(req);
+      let incoming;
       try {
-        const { name, enabled } = JSON.parse(body);
-        if (!name) return json(res, 400, { ok: false, error: 'ファイル名が必要です' });
-
-        const local = await readLocalConfig();
-        if (!local.assetConfig) local.assetConfig = {};
-        local.assetConfig[name] = !!enabled;
-        await writeLocalConfig(local);
+        incoming = JSON.parse(body);
+      } catch (_) {
+        return json(res, 400, { ok: false, error: 'リクエストのJSON形式が不正です' });
+      }
+      if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+        return json(res, 400, { ok: false, error: 'リクエストの形式が不正です' });
+      }
+      const { name, enabled } = incoming;
+      if (typeof name !== 'string' || name.trim() === '') {
+        return json(res, 400, { ok: false, error: 'ファイル名が必要です' });
+      }
+      if (['__proto__', 'constructor', 'prototype'].includes(name)) {
+        return json(res, 400, { ok: false, error: 'ファイル名が不正です' });
+      }
+      if (typeof enabled !== 'boolean') {
+        return json(res, 400, { ok: false, error: '有効状態は true または false で指定してください' });
+      }
+      try {
+        await withSettingsTransactionLock(async () => {
+          const local = await readLocalConfig();
+          if (!local.assetConfig) local.assetConfig = {};
+          local.assetConfig[name] = enabled;
+          await writeLocalConfig(local);
+        });
         slog('DEBUG', `アセットの状態を更新しました: ${name} (${enabled ? 'ON' : 'OFF'})`);
         return json(res, 200, { ok: true });
       } catch (e) {
-        return json(res, 400, { ok: false, error: '設定の更新に失敗しました: ' + e.message });
+        slog('ERROR', 'アセット設定の更新に失敗しました', e.message);
+        return json(res, 500, { ok: false, error: 'アセット設定を更新できませんでした。' });
       }
     }
 
@@ -3276,27 +4776,35 @@ const server = http.createServer(async (req, res) => {
       if (!sanitizedBase) sanitizedBase = 'asset_' + Date.now();
       const filename = sanitizedBase + ext;
       const filepath = path.join(ASSETS_DIR, filename);
-
-      let received = 0;
-      const ws = fs.createWriteStream(filepath);
+      const tempPath = path.join(ASSETS_DIR, `._upload_${crypto.randomBytes(12).toString('hex')}.tmp`);
       try {
-        await new Promise((resolve, reject) => {
-          req.on('data', chunk => {
-            received += chunk.length;
-            if (received > MAX_VIDEO_SIZE) { ws.destroy(); reject(new Error('ファイルサイズ上限超過')); return; }
-            ws.write(chunk);
-          });
-          req.on('end', () => { ws.end(); });
-          req.on('error', reject);
-          ws.on('error', reject);
-          ws.on('finish', resolve);
-        });
-        slog('DEBUG', `アセットをアップロードしました: ${filename}`);
-        return json(res, 200, { ok: true, filename });
+        await writeRequestBodyToFile(req, tempPath, MAX_VIDEO_SIZE);
+        await fsp.rename(tempPath, filepath);
       } catch (e) {
-        if (fs.existsSync(filepath)) await fsp.unlink(filepath).catch(() => { });
-        return json(res, 500, { ok: false, error: e.message });
+        try {
+          await fsp.unlink(tempPath);
+        } catch (cleanupError) {
+          if (cleanupError.code !== 'ENOENT') {
+            slog('ERROR', `アセットアップロードの一時ファイルを削除できません: ${cleanupError.message}`);
+            return json(res, 500, {
+              ok: false,
+              code: 'ASSET_UPLOAD_CLEANUP_FAILED',
+              error: 'アップロードに失敗し、一時ファイルの整理にも失敗しました。管理者に連絡してください。'
+            });
+          }
+        }
+        if (e.code === 'UPLOAD_ABORTED') {
+          slog('WARN', 'アセットアップロードがクライアントにより中断されました');
+          return;
+        }
+        if (e.status === 413) {
+          return json(res, 413, { ok: false, code: 'UPLOAD_TOO_LARGE', error: 'アップロードできるファイルサイズの上限を超えています。' });
+        }
+        slog('ERROR', `アセットアップロードに失敗しました: ${e.message}`);
+        return json(res, 500, { ok: false, error: 'アセットをアップロードできませんでした。' });
       }
+      slog('DEBUG', `アセットをアップロードしました: ${filename}`);
+      return json(res, 200, { ok: true, filename });
     }
 
     if (method === 'DELETE' && url.pathname.startsWith('/api/assets/')) {
@@ -3319,6 +4827,7 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && url.pathname.startsWith('/assets/')) {
       const name = url.pathname.replace('/assets/', '');
+      if (isTemporaryAssetName(name)) return json(res, 404, { ok: false, error: 'ファイルが見つかりません' });
       if (!isPathSafe(ASSETS_DIR, name)) return json(res, 403, { ok: false, error: 'アクセスが拒否されました' });
       const filepath = path.join(ASSETS_DIR, name);
 
@@ -3326,10 +4835,17 @@ const server = http.createServer(async (req, res) => {
         const ext = path.extname(filepath).toLowerCase();
         const mimes = {
           '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+          '.webp': 'image/webp', '.gif': 'image/gif',
+          '.svg': 'image/svg+xml; charset=utf-8',
           '.webm': 'video/webm', '.mp4': 'video/mp4'
         };
         const contentType = mimes[ext] || 'application/octet-stream';
-        res.writeHead(200, { 'Content-Type': contentType });
+        const headers = { 'Content-Type': contentType };
+        // アップロードされたSVGを同一オリジンで直接開いた場合に、埋め込まれた
+        // スクリプトが管理画面のセッションで実行されるのを防ぐ。
+        // sandbox はスクリプトを無効化しつつ、画像としての表示は維持する。
+        if (ext === '.svg') headers['Content-Security-Policy'] = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+        res.writeHead(200, headers);
         const stream3 = fs.createReadStream(filepath);
         stream3.on('error', () => { try { res.destroy(); } catch (_) { } });
         stream3.pipe(res);
@@ -3350,13 +4866,12 @@ const server = http.createServer(async (req, res) => {
       const action = params.searchParams.get('action');
       if (!action) return json(res, 400, { ok: false, error: 'action が必要です' });
 
-      // 認証なしで GET を許すのは、副作用を伴わない参照処理だけ。
+      // 認証なしで GET を許すのは、個人情報を含まないキオスク用参照処理だけ。
       // 書き込み系を GET で許すと、URL を読み込んだだけで貸出・返却が
       // 実行できてしまう（CSRF）。管理者セッションがある場合は従来どおり
       // どちらのメソッドでも実行できる。
       const GAS_SAFE_GET_ACTIONS = new Set([
-        'getLoans', 'getHistory', 'getBlacklist', 'getFailures',
-        'getAvailableDevice'
+        'getKioskLoans', 'getKioskFailures', 'getAvailableDevice'
       ]);
       const sessionOk = verifySession(req);
       if (!GAS_SAFE_GET_ACTIONS.has(action) && !sessionOk) {
@@ -3422,9 +4937,17 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'POST' && url.pathname === '/api/gas') {
       const body = await readBody(req);
-      let action = '';
-      let parsedBody = {};
-      try { parsedBody = JSON.parse(body); action = parsedBody.action || ''; } catch (_) { }
+      let parsedBody;
+      try {
+        parsedBody = JSON.parse(body);
+      } catch {
+        return json(res, 400, { ok: false, error: 'リクエスト形式が不正です' });
+      }
+      if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+        return json(res, 400, { ok: false, error: 'リクエスト形式が不正です' });
+      }
+      const action = typeof parsedBody.action === 'string' ? parsedBody.action : '';
+      if (!action.trim()) return json(res, 400, { ok: false, error: 'action が必要です' });
 
       const GAS_UNSAFE_POST_ACTIONS = new Set([
         'clearData', 'addBlacklist', 'removeBlacklist', 'updateSettings', 'sendTestEmail',
@@ -3434,6 +4957,9 @@ const server = http.createServer(async (req, res) => {
         'addFailure', 'resolveFailure'
       ]);
       const sessionOk = verifySession(req);
+      if (ADMIN_READ_ACTIONS.has(action) && !sessionOk) {
+        return json(res, 403, { ok: false, error: '認証が必要です' });
+      }
       if (GAS_UNSAFE_POST_ACTIONS.has(action) && !sessionOk) {
         return json(res, 403, { ok: false, error: '認証が必要です' });
       }
@@ -3452,7 +4978,9 @@ const server = http.createServer(async (req, res) => {
         if (action === 'checkoutCommit' && actionParams.adminRecovery === true && !sessionOk) {
           return json(res, 403, { ok: false, error: '貸出の復旧には管理者ログインが必要です' });
         }
-        if (['checkoutPrepare', 'checkoutAuto', 'checkout'].includes(action) && !_serialReady) {
+        // テストモードはArduino未接続でも貸出フローの確認を行えるようにする
+        // （実際の解錠可否は /arduino/open 側で判定する）。
+        if (['checkoutPrepare', 'checkoutAuto', 'checkout'].includes(action) && !_serialReady && !isTestModeEnabled()) {
           return json(res, 503, {
             success: false,
             code: 'arduino_disconnected',
@@ -3460,26 +4988,38 @@ const server = http.createServer(async (req, res) => {
           });
         }
         if (action === 'clearData' && actionParams.target === 'history') {
-          const loans = LDB.getLoans().loans || [];
+          const loans = getOperationalLDB().getLoans().loans || [];
           if (loans.length > 0) {
             return json(res, 409, { success: false, message: '貸出中または準備中の記録があるため、履歴を削除できません。' });
           }
-          const safetyBackup = await runBackup({
-            kind: 'manual',
-            logger: { info: (message) => slog('INFO', message), warn: (message) => slog('WARN', message) }
-          });
-          if (!safetyBackup.success) {
-            return json(res, 503, {
-              success: false,
-              message: `削除前の安全バックアップを作成できなかったため、履歴は削除していません: ${safetyBackup.message}`
+          if (!isTestModeEnabled()) {
+            const safetyBackup = await runBackup({
+              kind: 'manual',
+              logger: { info: (message) => slog('INFO', message), warn: (message) => slog('WARN', message) },
+              onResult: ({ kind, outcome }) => analyticsLog.record('backup_completed', { kind, outcome })
             });
+            if (!safetyBackup.success) {
+              return json(res, 503, {
+                success: false,
+                message: `削除前の安全バックアップを作成できなかったため、履歴は削除していません: ${safetyBackup.message}`
+              });
+            }
+            slog('WARN', `全履歴削除前の安全バックアップを作成しました: ${safetyBackup.filename}`);
           }
-          slog('WARN', `全履歴削除前の安全バックアップを作成しました: ${safetyBackup.filename}`);
         }
         try {
           const result = callLocalAction(action, actionParams, { sessionVerified: sessionOk });
+          if (LOCAL_WRITE_ACTIONS.has(action) && !isTestModeEnabled()) {
+            analyticsLog.record('local_action', {
+              action,
+              outcome: result && result.success === false ? 'failure' : 'success'
+            });
+          }
           return json(res, 200, result);
         } catch (e) {
+          if (LOCAL_WRITE_ACTIONS.has(action) && !isTestModeEnabled()) {
+            analyticsLog.record('local_action', { action, outcome: 'failure' });
+          }
           slog('ERROR', `[local:${action}] エラー: ${e.message}`);
           return json(res, 200, { success: false, message: 'サーバーエラー: ' + e.message });
         }
@@ -3491,13 +5031,11 @@ const server = http.createServer(async (req, res) => {
       // ローカル未対応のアクション(sendTestEmailなど)は引き続きGASへ転送する。
       let modifiedBody = body;
       if (GAS_UNSAFE_POST_ACTIONS.has(action)) {
-        try {
-          // 管理者パスワード(ADMIN_PASSWORD)そのものをGASへ送るのは避け、
-          // 「サーバー側で認証済み」の証として固定値のプロキシパスコードを使う。
-          // GAS側は非空検証のみのため、実パスワードは外部へ送出しない。
-          parsedBody.passcode = GAS_PROXY_PASSCODE;
-          modifiedBody = JSON.stringify(parsedBody);
-        } catch (_) { }
+        // 管理者パスワード(ADMIN_PASSWORD)そのものをGASへ送るのは避け、
+        // 「サーバー側で認証済み」の証として固定値のプロキシパスコードを使う。
+        // GAS側は非空検証のみのため、実パスワードは外部へ送出しない。
+        parsedBody.passcode = GAS_PROXY_PASSCODE;
+        modifiedBody = JSON.stringify(parsedBody);
       }
       return proxyToGas(req, res, GAS_URL, modifiedBody);
     }
@@ -3506,7 +5044,7 @@ const server = http.createServer(async (req, res) => {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
       return json(res, 200, {
         ok: true,
-        adminPasswordIsDefault: ADMIN_PASSWORD === _DEFAULT_ADMIN_PASSWORD,
+        adminPasswordIsDefault: ADMIN_PASSWORD_IS_INITIAL,
       });
     }
 
@@ -3521,7 +5059,7 @@ const server = http.createServer(async (req, res) => {
       const warnings = [];
 
       // 1. 管理者パスワードが初期値のまま
-      const adminPasswordIsDefault = ADMIN_PASSWORD === _DEFAULT_ADMIN_PASSWORD;
+      const adminPasswordIsDefault = ADMIN_PASSWORD_IS_INITIAL;
       if (adminPasswordIsDefault) {
         warnings.push({
           level: 'warning',
@@ -3550,10 +5088,14 @@ const server = http.createServer(async (req, res) => {
           message: syncStatus.last_error || 'ローカルDBの主要データが空になっているため、スプレッドシートへの同期を安全のため中断しています。'
         });
       } else if (syncEnabled && syncStatus.consecutive_failures >= 3) {
+        const syncError = syncStatus.last_error || '不明';
+        const syncAdvice = /HTTP 503/i.test(syncError)
+          ? 'GASまたは通信経路からHTTP 503が返されています。GASの実行履歴と通信状態を確認してください。'
+          : '表示されたエラーに応じてGAS_URL、SYNC_TOKEN、GAS側の実行履歴を確認してください。';
         warnings.push({
           level: 'warning',
           code: 'sync_failing',
-          message: `スプレッドシートへの同期が${syncStatus.consecutive_failures}回連続で失敗しています(直近のエラー: ${syncStatus.last_error || '不明'})。貸出・返却自体には影響ありませんが、スプレッドシート上のデータが古いままになっています。GAS_URLとconfig.envのSYNC_TOKENを確認してください。GAS側がまだペアリングされていない場合は、GASスクリプトエディタで resetSyncPairing() を実行してください。`
+          message: `スプレッドシートへの同期が${syncStatus.consecutive_failures}回連続で失敗しています(直近のエラー: ${syncError})。貸出・返却自体には影響ありませんが、スプレッドシート上のデータが古いままになっています。${syncAdvice}`
         });
       }
 
@@ -3593,6 +5135,14 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      _doorHealth.getIssues().forEach(issue => {
+        warnings.push({
+          level: 'danger',
+          code: 'door_unlock_failed',
+          message: `${issue.deviceId}の扉の開放を確認できませんでした（${issue.detectedAt}）。${issue.reason}。扉・鍵・Arduinoを確認し、実際に開くことを確認してください。`
+        });
+      });
+
       const ntpSynchronized = await new Promise(resolve => {
         child_process.execFile('timedatectl', ['show', '--property=NTPSynchronized', '--value'], { timeout: 1500 }, (error, stdout) => {
           resolve(error ? '' : String(stdout || '').trim());
@@ -3625,7 +5175,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
       } catch (e) {
-        // 警告ファイルの読み取りに失敗してもヘルスチェック全体は止めない
+        slog('WARN', `キオスク異常終了の警告情報を読み込めませんでした: ${e.message}`);
       }
 
       if (_cameraStatus.state === 'error') {
@@ -3680,6 +5230,70 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (method === 'POST' && url.pathname === '/api/admin-trigger') {
+      const now = Date.now();
+      if (_adminTriggerState.lockedUntil > now) {
+        return json(res, 429, {
+          ok: false,
+          state: 'locked',
+          lockMs: _adminTriggerState.lockedUntil - now
+        });
+      }
+
+      let parsed;
+      let body;
+      try {
+        body = await readBody(req);
+        parsed = JSON.parse(body);
+      } catch (_) {
+        return json(res, 400, { ok: false, error: 'JSON形式が不正です' });
+      }
+      const tap = parsed && parsed.tap;
+      if (!ALL_DEVICES.includes(tap)) {
+        return json(res, 400, { ok: false, error: '未知の端末IDです' });
+      }
+
+      if (now - _adminTriggerState.updatedAt > ADMIN_TRIGGER_TIMEOUT_MS) {
+        _adminTriggerState.progress = 0;
+        _adminTriggerState.updatedAt = 0;
+      }
+
+      if (tap === ADMIN_DEVICE_SEQUENCE[_adminTriggerState.progress]) {
+        _adminTriggerState.progress++;
+        _adminTriggerState.updatedAt = now;
+        if (_adminTriggerState.progress >= ADMIN_DEVICE_SEQUENCE.length) {
+          _adminTriggerState.progress = 0;
+          _adminTriggerState.failures = 0;
+          _adminTriggerState.updatedAt = 0;
+          void writeAuditLog('admin_trigger_matched', '隠しタップ順が一致しました', tap)
+            .catch(error => slog('WARN', `管理者タップの監査ログ書き込みに失敗しました: ${error.message || error}`));
+          return json(res, 200, { ok: true, state: 'match' });
+        }
+        return json(res, 200, { ok: true, state: 'progress' });
+      }
+
+      const hadProgress = _adminTriggerState.progress > 0;
+      _adminTriggerState.progress = 0;
+      _adminTriggerState.updatedAt = 0;
+      if (!hadProgress) {
+        return json(res, 200, { ok: true, state: 'miss' });
+      }
+
+      _adminTriggerState.failures++;
+      if (_adminTriggerState.failures >= ADMIN_TRIGGER_MAX_FAILURES) {
+        const lockMs = ADMIN_TRIGGER_LOCK_MS;
+        _adminTriggerState.lockedUntil = now + lockMs;
+        _adminTriggerState.failures = 0;
+        void writeAuditLog('admin_trigger_locked', '連続失敗により管理者タップを一時停止しました', tap)
+          .catch(error => slog('WARN', `管理者タップの監査ログ書き込みに失敗しました: ${error.message || error}`));
+        return json(res, 429, { ok: false, state: 'locked', lockMs });
+      }
+
+      void writeAuditLog('admin_trigger_failed', '隠しタップ順が一致しませんでした', tap)
+        .catch(error => slog('WARN', `管理者タップの監査ログ書き込みに失敗しました: ${error.message || error}`));
+      return json(res, 200, { ok: true, state: 'miss' });
+    }
+
     if (method === 'GET' && url.pathname === '/api/audit') {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
       if (!fs.existsSync(AUDIT_FILE)) return json(res, 200, { ok: true, logs: [] });
@@ -3692,18 +5306,34 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'POST' && url.pathname === '/api/audit') {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
-      const body = await readBody(req);
-      try {
-        const { action, detail, target } = JSON.parse(body);
-        await writeAuditLog(action, detail, target);
-        slog('INFO', `監査: ${action} ${detail}`);
-        return json(res, 200, { ok: true });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: '監査ログの書き込みに失敗しました: ' + e.message });
+      if (isTestModeEnabled()) {
+        return json(res, 200, { ok: true, skipped: true, reason: 'テストモード中は監査ログを保存しません' });
       }
+      const body = await readBody(req);
+      const auditWriter = (action, detail, target) => writeAuditLog(action, detail, target);
+      const result = await handleAuditWriteRequest({
+        body,
+        writeAuditLog: auditWriter,
+        onError: error => slog('ERROR', `監査ログの書き込みに失敗しました: ${error.message || error}`)
+      });
+      if (result.audit) {
+        slog('INFO', `監査: ${result.audit.action} ${result.audit.detail}`);
+      }
+      return json(res, result.status, result.body);
     }
 
 
+
+    if (method === 'DELETE' && url.pathname === '/api/audit/clear') {
+      if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
+      if (fs.existsSync(AUDIT_FILE)) {
+        await fsp.truncate(AUDIT_FILE, 0);
+      }
+      slog('INFO', '管理者が操作ログをクリアしました');
+      // クリアした事実自体は新しい操作ログとして残す（証跡の空白を作らない）。
+      _audit('操作ログ削除', '管理者が操作ログをクリアしました', '', { force: true });
+      return json(res, 200, { ok: true });
+    }
 
     if (url.pathname === '/api/remote-settings' || url.pathname.startsWith('/api/remote-settings/')) {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
@@ -3712,41 +5342,56 @@ const server = http.createServer(async (req, res) => {
       return json(res, rsResult.status, rsResult.body);
     }
 
-    if (method === 'GET' && url.pathname === '/api/settings/export') {
-      if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
-      const data = JSON.stringify(await buildSettingsExportData(), null, 2);
-      res.writeHead(200, {
-        'Content-Type': 'application/json',
-        'Content-Disposition': 'attachment; filename="settings-backup.json"'
-      });
-      res.end(data);
-      return;
-    }
-
     if (method === 'POST' && url.pathname === '/api/settings/import') {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
       const body = await readBody(req);
+      let incoming;
       try {
-        const incoming = JSON.parse(body);
-        const { assetConfig, captureDeviceId, isKiosk, settingsUpdatedAt, settingsUpdatedBy, ...remoteFields } = incoming;
-        // 復元(上書き)する前の状態を残しておく。一覧選択で違うものを選び直したい/
-        // 誤って復元してしまった場合に、直前の状態へ戻せるようにするため。
-        await snapshotSettingsBackup('auto');
-        const local = await readLocalConfig();
-        if (assetConfig !== undefined) {
-          local.assetConfig = assetConfig;
-        }
-        if (captureDeviceId !== undefined) {
-          local.captureDeviceId = captureDeviceId;
-        }
-        await writeLocalConfig(local);
-        await pushSettingsLocal(remoteFields, '教室PC(インポート)');
-        slog('INFO', '設定をインポートしました（ローカルDBに保存、スプレッドシートへは順次同期）');
-        await snapshotSettingsBackup('auto'); // 復元後の状態も一覧に残す
-        return json(res, 200, { ok: true });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: '設定のインポートに失敗しました: ' + e.message });
+        incoming = JSON.parse(body);
+      } catch (_) {
+        return json(res, 400, { ok: false, error: '設定データのJSON形式が不正です' });
       }
+      if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+        return json(res, 400, { ok: false, error: '設定データの形式が不正です' });
+      }
+      const { assetConfig, captureDeviceId, isKiosk, settingsUpdatedAt, settingsUpdatedBy, ...remoteFields } = incoming;
+      const result = await applySettingsTransaction({
+        assetConfig,
+        captureDeviceId,
+        remoteSettings: remoteFields,
+        readLocalConfig,
+        writeLocalConfig,
+        getSettings: () => getCurrentSettings(true),
+        applySettings: settings => pushSettingsLocal(settings, '教室PC(インポート)'),
+        createSafetyBackup: async (settings, local) => {
+          const backup = await saveSettingsBackup({
+            ...settings,
+            assetConfig: local.assetConfig || {},
+            captureDeviceId: local.captureDeviceId || ''
+          }, {
+            kind: 'auto',
+            logger: { info: m => slog('INFO', m), warn: m => slog('WARN', m) }
+          });
+          if (!backup.success) return backup;
+          const prune = await pruneOldSettingsBackups({
+            logger: { info: m => slog('INFO', m), warn: m => slog('WARN', m) }
+          });
+          if (!prune.success) slog('WARN', '設定インポート前バックアップの古い世代を整理できませんでした', prune.message);
+          return backup;
+        },
+        logger: { error: (m) => slog('ERROR', m) }
+      });
+      if (result.status === 200) {
+        slog('INFO', '設定をインポートしました（ローカルDBに保存、スプレッドシートへは順次同期）');
+        _audit(
+          '設定インポート',
+          `設定データをインポートしました（${Object.keys(remoteFields).join('、') || '変更項目なし'}）`,
+          '',
+          { force: true }
+        );
+        await snapshotSettingsBackup('auto'); // 復元後の状態も一覧に残す
+      }
+      return json(res, result.status, result.body);
     }
 
     if (method === 'GET' && url.pathname === '/api/settings/backups') {
@@ -3759,12 +5404,66 @@ const server = http.createServer(async (req, res) => {
       if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
       try {
         const data = await buildSettingsExportData();
-        const result = await saveSettingsBackup(data, { kind: 'manual' });
+        const result = await saveSettingsBackup(data, {
+          kind: 'manual',
+          logger: { info: m => slog('INFO', m), warn: m => slog('WARN', m) }
+        });
         if (!result.success) throw new Error(result.message || 'バックアップの作成に失敗しました');
-        await pruneOldSettingsBackups();
-        return json(res, 200, { ok: true, filename: result.filename });
+        let cleanupWarning = false;
+        try {
+          const prune = await pruneOldSettingsBackups({
+            logger: { info: m => slog('INFO', m), warn: m => slog('WARN', m) }
+          });
+          cleanupWarning = !prune.success;
+        } catch (e) {
+          slog('WARN', '設定バックアップは作成しましたが、古い世代を整理できませんでした', e.message);
+          cleanupWarning = true;
+        }
+        _audit('設定バックアップ', `設定バックアップを作成しました（${result.filename}）`, result.filename, { force: true });
+        return json(res, 200, {
+          ok: true,
+          filename: result.filename,
+          warning: cleanupWarning ? 'バックアップは作成されましたが、古いバックアップの整理に失敗しました。' : undefined
+        });
       } catch (e) {
-        return json(res, 400, { ok: false, error: 'バックアップの作成に失敗しました: ' + e.message });
+        slog('ERROR', '設定バックアップの作成に失敗しました', e.message);
+        return json(res, 500, {
+          ok: false,
+          code: 'SETTINGS_BACKUP_FAILED',
+          error: '設定バックアップを作成できませんでした。時間をおいて再度お試しください。'
+        });
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // データ整合性の確認と修復(管理画面の「バックアップ」タブから)。
+    // 確認(GET)は読み取り専用で、ローカルDBを一切変更しない。
+    // 修復(POST)は local-db/integrity.js が「既存コードが行うのと同じ処理」だけを
+    // 実行し、判断を要する項目は修正せず警告として返す。どちらも管理者セッション必須。
+    if (method === 'GET' && url.pathname === '/api/integrity') {
+      if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
+      try {
+        const result = runIntegrityCheck(db, { deviceIds: ALL_DEVICES });
+        return json(res, 200, Object.assign({ ok: true }, result));
+      } catch (e) {
+        slog('ERROR', 'データ整合性の確認に失敗: ' + e.message);
+        return json(res, 500, { ok: false, error: 'データ整合性の確認に失敗しました: ' + e.message });
+      }
+    }
+
+    if (method === 'POST' && url.pathname === '/api/integrity/repair') {
+      if (!verifySession(req)) return json(res, 403, { ok: false, error: '認証されていません' });
+      try {
+        const result = runIntegrityRepair(db, { deviceIds: ALL_DEVICES });
+        const summary = result.actions.length > 0
+          ? result.actions.map(a => `${a.label}: ${a.fixed}件`).join(' / ')
+          : '自動修復できる問題はありませんでした';
+        await writeAuditLog('integrity_repair', summary, '', { force: true });
+        slog('INFO', 'データ整合性の修復を実行: ' + summary);
+        return json(res, 200, Object.assign({ ok: true }, result));
+      } catch (e) {
+        slog('ERROR', 'データ整合性の修復に失敗: ' + e.message);
+        return json(res, 500, { ok: false, error: 'データ整合性の修復に失敗しました: ' + e.message });
       }
     }
 
@@ -3788,29 +5487,32 @@ const server = http.createServer(async (req, res) => {
     //   人手を介さず起動するため、管理者パスコードでのログインを
     //   前提にできない(できてしまうとパスコードをスクリプトに
     //   平文で持たせることになり、かえって安全性が下がる)。
-    // - 返す内容は「今どの端末が誰に貸し出されているか」という、
-    //   もともと部室・職員室等の目の届く場所での掲示を想定した情報に
-    //   限定している。氏名を含むため、設置場所は生徒が自由に閲覧できない
-    //   場所(職員室・貸出カウンターの管理者側等)を推奨する。
-    // - ブラックリスト等、より機微な情報は既定で含めない
-    //   (boardShowBlacklist設定でも氏名と期限のみ・理由は含めない)。
+    // - ボードには端末の利用状態と現在の貸出者名・学年・学級・出席番号を返す。
+    //   メールアドレスなど不要な個人情報やブラックリストの氏名は含めない。
     if (method === 'GET' && url.pathname === '/api/board-status') {
       try {
         const settings = getCurrentSettings();
         const now = new Date();
+        // 表示設定はフロントエンドだけでなくAPIでも適用する。
+        // 非表示にした情報をレスポンスへ残すと、ボードのHTML/JSを書き換えるだけで
+        // 個人情報を取得できてしまうため。
+        const showStudentDetails = settings.boardShowStudentDetails !== false;
+        const showEventTimes = settings.boardShowEventTimes !== false;
+        const showTodayActivity = settings.boardShowTodayActivity !== false;
 
-        const loansResult = LDB.getLoans();
-        const failuresResult = LDB.getFailures();
-        const historyResult = LDB.getHistory();
+        const activeLdb = getOperationalLDB();
+        const loansResult = activeLdb.getLoans();
+        const failuresResult = activeLdb.getFailures();
+        const historyResult = activeLdb.getHistory();
 
-        const deadlineHour = Number.isFinite(settings.returnDeadlineHour) ? settings.returnDeadlineHour : 16;
+        const deadlineHour = Number.isFinite(settings.returnDeadlineHour) ? settings.returnDeadlineHour : 17;
         const deadlineMinute = Number.isFinite(settings.returnDeadlineMinute) ? settings.returnDeadlineMinute : 0;
         const graceMin = Number.isFinite(settings.gracePeriodMinutes) ? settings.gracePeriodMinutes : 0;
 
         // 期限計算はローカルDBの単一実装(LDB.getLoanDeadline)を正とする。
         // ここで別の式写在くと、盤面表示と返却記録の「延滞」判定がずれる。
         function deadlineFor(loan) {
-          return LDB.getLoanDeadline(loan, { returnDeadlineHour: deadlineHour, returnDeadlineMinute: deadlineMinute, gracePeriodMinutes: graceMin });
+          return activeLdb.getLoanDeadline(loan, { returnDeadlineHour: deadlineHour, returnDeadlineMinute: deadlineMinute, gracePeriodMinutes: graceMin });
         }
 
         const usedDevices = new Set();
@@ -3819,10 +5521,13 @@ const server = http.createServer(async (req, res) => {
           const dl = deadlineFor(l);
           return {
             deviceId: l.deviceId,
-            // name はボード表示で使用しないため除外（board.js は「貸出中」固定表示）
-            checkoutTime: l.checkoutTime || '',
-            dueTime: dl ? dl.toISOString() : null,
-            overdue: LDB.isOverdueLoan(l, { returnDeadlineHour: deadlineHour, returnDeadlineMinute: deadlineMinute, gracePeriodMinutes: graceMin }, now)
+            name: l.name || '',
+            grade: showStudentDetails ? (l.grade || '') : '',
+            className: showStudentDetails ? (l.className || '') : '',
+            attendanceNumber: showStudentDetails ? (l.attendanceNumber || '') : '',
+            checkoutTime: showEventTimes ? (l.checkoutTime || '') : '',
+            dueTime: showEventTimes && dl ? dl.toISOString() : null,
+            overdue: activeLdb.isOverdueLoan(l, { returnDeadlineHour: deadlineHour, returnDeadlineMinute: deadlineMinute, gracePeriodMinutes: graceMin }, now)
           };
         }).sort((a, b) => String(a.deviceId).localeCompare(String(b.deviceId)));
 
@@ -3842,6 +5547,11 @@ const server = http.createServer(async (req, res) => {
           return {
             deviceId,
             inUse: !!loan,
+            borrowerName: loan ? loan.name : '',
+            grade: loan && showStudentDetails ? loan.grade : '',
+            className: loan && showStudentDetails ? loan.className : '',
+            attendanceNumber: loan && showStudentDetails ? loan.attendanceNumber : '',
+            checkoutTime: loan && showEventTimes ? loan.checkoutTime : '',
             broken: failedDevices.has(deviceId),
             overdue: !!(loan && loan.overdue)
           };
@@ -3859,27 +5569,63 @@ const server = http.createServer(async (req, res) => {
         const todayCheckouts = history.filter(h => isSameDay(h.checkoutTime)).length;
         const todayReturns = history.filter(h => h.status !== '貸出中' && isSameDay(h.returnTime)).length;
         const todayLateReturns = history.filter(h => h.status === '延滞返却' && isSameDay(h.returnTime)).length;
+        const todayActivities = buildBoardTodayActivities(history, isSameDay);
 
         let blacklistCount = 0;
         let blacklist = [];
         try {
-          const blResult = LDB.getBlacklist();
-          const blRows = blResult.blacklist || [];
+          const blResult = activeLdb.getBlacklist();
+          const blRows = Array.isArray(blResult.blacklist) ? blResult.blacklist : [];
           blacklistCount = blRows.length;
-          if (settings.boardShowBlacklist) {
-            blacklist = blRows.map(b => ({ name: b.name || '', expiry: b.expiry || '' }));
+          if (settings.boardShowBlacklist === true) {
+            blacklist = blRows.map(row => ({ name: typeof row.name === 'string' ? row.name : '' }));
           }
         } catch (_) { /* ブラックリスト取得失敗はボード全体を止めない */ }
 
         const syncStatus = (() => { try { return getSyncStatus(); } catch (_) { return null; } })();
+        const syncSchedule = syncJob.getSchedule();
+
+        // 貸出休止は「手動設定」と「延滞による自動停止」の2系統がある。
+        // ボードには個別の設定値ではなく、実際にいま貸出を止めているか
+        // （有効期限も含む）を返し、画面側で同じ判定を重複実装しない。
+        const localDateString = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+        const manualUntil = typeof settings.lendingSuspendedUntil === 'string' ? settings.lendingSuspendedUntil : '';
+        const manualSuspended = settings.lendingSuspended === true &&
+          (!/^\d{4}-\d{2}-\d{2}$/.test(manualUntil) || manualUntil >= localDateString(now));
+        const automaticUntil = typeof settings.overdueLendingSuspendedUntil === 'string' ? settings.overdueLendingSuspendedUntil : '';
+        const automaticEnd = Date.parse(automaticUntil);
+        const automaticSuspended = Number.isFinite(automaticEnd) && automaticEnd > now.getTime();
+        let effectiveSuspendedUntil = '';
+        if (manualSuspended && !/^\d{4}-\d{2}-\d{2}$/.test(manualUntil)) {
+          // 手動の無期限停止が最優先。再開予定日は表示しない。
+          effectiveSuspendedUntil = '';
+        } else if (manualSuspended && automaticSuspended) {
+          const [year, month, day] = manualUntil.split('-').map(Number);
+          const manualEnd = new Date(year, month - 1, day, 23, 59, 59, 999).getTime();
+          effectiveSuspendedUntil = automaticEnd > manualEnd ? automaticUntil : manualUntil;
+        } else if (manualSuspended) {
+          effectiveSuspendedUntil = manualUntil;
+        } else if (automaticSuspended) {
+          effectiveSuspendedUntil = automaticUntil;
+        }
 
         return json(res, 200, {
           ok: true,
           serverTime: now.toISOString(),
+          operating: {
+            maintenanceMode: settings.maintenanceMode === true,
+            lendingSuspended: manualSuspended || automaticSuspended,
+            lendingSuspendedUntil: effectiveSuspendedUntil,
+            manualSuspended,
+            automaticSuspended
+          },
           settings: {
-            boardEnabled: settings.boardEnabled !== false,
+            testMode: settings.testMode === true,
             boardSlideIntervalSec: settings.boardSlideIntervalSec || 8,
             boardShowBlacklist: !!settings.boardShowBlacklist,
+            boardShowTodayActivity: settings.boardShowTodayActivity !== false,
+            boardShowStudentDetails: settings.boardShowStudentDetails !== false,
+            boardShowEventTimes: settings.boardShowEventTimes !== false,
             returnDeadlineHour: deadlineHour,
             returnDeadlineMinute: deadlineMinute
           },
@@ -3887,13 +5633,24 @@ const server = http.createServer(async (req, res) => {
           deviceList,
           loans,
           failures,
-          today: { checkouts: todayCheckouts, returns: todayReturns, lateReturns: todayLateReturns },
+          today: {
+            checkouts: todayCheckouts,
+            returns: todayReturns,
+            lateReturns: todayLateReturns,
+            activities: showTodayActivity ? todayActivities : []
+          },
           blacklistCount,
           blacklist,
           system: {
             arduinoConnected: !!_serialReady,
             syncOk: !syncStatus || (syncStatus.consecutive_failures || 0) === 0,
-            syncBlockedEmpty: !!(syncStatus && syncStatus.empty_sync_blocked)
+            syncBlockedEmpty: !!(syncStatus && syncStatus.empty_sync_blocked),
+            spreadsheetSync: {
+              ...syncSchedule,
+              lastOkAt: syncStatus && syncStatus.last_ok_at,
+              consecutiveFailures: syncStatus ? syncStatus.consecutive_failures : 0,
+              lastError: syncStatus && syncStatus.last_error
+            }
           }
         });
       } catch (e) {
@@ -3904,7 +5661,7 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && url.pathname.startsWith('/api/docs/')) {
       // バグ修正: SPECIFICATION.md / GUIDE.md には内部アーキテクチャ・API一覧・
-      // 管理者パスワードの既定値・隠しタップ順が書かれていたが、このエンドポイントは
+      // 管理者パスワードの既定値が書かれていたが、このエンドポイントは
       // 認証が抜けていたため、キオスク画面の JS から誰でも取得できてしまった。
       // 参照するのは管理画面の「ドキュメント」タブ(ログイン後、admin.js loadDoc)だけ
       // のため、管理セッションを必須にしても機能は失われない。
@@ -3924,8 +5681,10 @@ const server = http.createServer(async (req, res) => {
         const content = await fsp.readFile(docPath, 'utf8');
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end(content);
-      } catch (_) {
-        return json(res, 404, { ok: false, error: 'ドキュメントが見つかりません' });
+      } catch (e) {
+        if (e.code === 'ENOENT') return json(res, 404, { ok: false, error: 'ドキュメントが見つかりません' });
+        slog('ERROR', `ドキュメントの読み込みに失敗しました: ${e.message}`);
+        return json(res, 500, { ok: false, error: 'ドキュメントを読み込めませんでした' });
       }
       return;
     }
@@ -3977,25 +5736,91 @@ const server = http.createServer(async (req, res) => {
     json(res, 404, { ok: false, error: '見つかりません' });
 
   } catch (e) {
-    slog('ERROR', e.message || e);
-    json(res, 500, { ok: false, error: e.message });
+    if (e && e.code === 'REQUEST_ABORTED') {
+      slog('WARN', 'クライアントがリクエストの受信を中断しました');
+      return;
+    }
+    slog('ERROR', (e && e.message) || e);
+    const status = e && (e.status === 413 || e.status === 504) ? e.status : 500;
+    analyticsLog.record('api_error', {
+      component: 'server',
+      category: status === 413 ? 'http_4xx' : 'internal',
+      statusCode: status
+    });
+    const error = status === 413
+      ? '送信するデータが大きすぎます。'
+      : status === 504
+        ? 'GASから時間内に応答がありませんでした。時間をおいて再度お試しください。'
+      : 'サーバー内部でエラーが発生しました。時間をおいて再度お試しください。';
+    json(res, status, {
+      ok: false,
+      error,
+      ...(status === 413
+        ? { code: 'PAYLOAD_TOO_LARGE' }
+        : status === 504
+          ? { code: e.code || 'GAS_PROXY_TIMEOUT' }
+          : {})
+    });
   }
 });
 
+let _shuttingDown = false;
+
+// Node.js は未処理例外後の実行継続を保証しない。特にこのサーバーは SQLite・
+// 録画ファイル・シリアル解錠を扱うため、壊れた状態のまま新規操作を受けるより
+// systemd に再起動させる方が安全である。通常の終了シグナルも同じ経路を通し、
+// 定期ジョブやシリアル子プロセスを残さない。
+function beginGracefulShutdown(reason, exitCode = 1) {
+  if (_shuttingDown) return;
+  _shuttingDown = true;
+  slog(exitCode === 0 ? 'INFO' : 'ERROR', `サーバーを安全停止します: ${reason}`);
+
+  try { syncJob.stop(); } catch (_) { }
+  try { remoteSettingsJob.stop(); } catch (_) { }
+  try { emailQueueWorker.stop(); } catch (_) { }
+  try { backupJob.stop(); } catch (_) { }
+
+  if (_reconnectTimer) {
+    clearTimeout(_reconnectTimer);
+    _reconnectTimer = null;
+  }
+  _serialGeneration++;
+  _serialReady = false;
+  _flushPendingSerialState('サーバーを安全停止しています');
+  const serial = _serial;
+  _serial = null;
+  if (serial && !serial.killed) {
+    try { serial.kill('SIGTERM'); } catch (_) { }
+  }
+
+  const finish = () => process.exit(exitCode);
+  const forceTimer = setTimeout(() => {
+    try { server.closeAllConnections?.(); } catch (_) { }
+    finish();
+  }, 10000);
+  forceTimer.unref?.();
+
+  if (!server.listening) {
+    finish();
+    return;
+  }
+  server.close(() => {
+    clearTimeout(forceTimer);
+    finish();
+  });
+}
+
 process.on('unhandledRejection', (reason) => {
   const msg = reason?.stack || reason?.message || String(reason);
-  slog('WARN', `未処理のPromise rejection:\n${msg}`);
+  beginGracefulShutdown(`未処理の Promise rejection:\n${msg}`, 1);
 });
 
-// Arduino未接続時などに、想定外の同期エラー（例: シリアル関連コードの
-// バグ）が起きても、キオスク全体（起動・貸出・返却UI）を巻き添えで
-// 落とさないための最終防衛ライン。
-// 通常はここに来ないはずだが、来た場合でも「無表示のまま落ちて開かない」
-// を避け、ログに残した上でプロセスを継続する（Arduino機能だけが
-// 使えなくなる程度に被害を留める）。
 process.on('uncaughtException', (err) => {
-  slog('ERROR', `未処理の例外が発生しましたが、サーバーは継続します:\n${err?.stack || err}`);
+  beginGracefulShutdown(`未処理の例外:\n${err?.stack || err}`, 1);
 });
+
+process.once('SIGTERM', () => beginGracefulShutdown('SIGTERM を受信しました', 0));
+process.once('SIGINT', () => beginGracefulShutdown('SIGINT を受信しました', 0));
 
 server.listen(PORT, '127.0.0.1', async () => {
   if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
@@ -4028,9 +5853,8 @@ server.listen(PORT, '127.0.0.1', async () => {
     slog('INFO', 'リモート設定（承認制）の定期取得を開始しました');
   }
 
-  // 貸出・返却確認メールの送信キューはSMTP設定のみに依存する
-  // (SYNC_TOKEN/スプレッドシート同期とは無関係)。SMTP未設定時は
-  // ワーカー内部で自動的にスキップされる。
+  // 貸出・返却確認メールの送信キューはGAS連携設定に依存する。
+  // 未送信メールが無い間はタイマーを持たず、登録・再試行時だけ起動する。
   emailQueueWorker.start();
   slog('INFO', '貸出・返却確認メールの送信キューを開始しました');
 
@@ -4040,11 +5864,14 @@ server.listen(PORT, '127.0.0.1', async () => {
   // 外部ストレージ（USB / SD）の検出（lsblk含む）を確定し、
   // 以降は30秒ごとに監視して差し込み・取り外しに自動追従する。
   await refreshStorageTarget(true);
+  analyticsLog.record('server_started');
   // 起動時に既に外部ストレージが使える場合は、前回内部へ退避されたままの
   // データ（録画・バックアップ）も移行して外部に集約する。
   if (EXTERNAL_ROOT) {
     await _migrateInternalToExternal();
+    scheduleGradeClassUsageRefresh();
   }
+  scheduleDailyGradeClassUsageRefresh();
   slog('INFO', `録画・バックアップの保存先: ${EXTERNAL_ROOT ? `外部ストレージ（${EXTERNAL_ROOT}）` : '内部ストレージ'}`);
 
   function _runStorageRefreshCycle() {
@@ -4070,6 +5897,8 @@ server.listen(PORT, '127.0.0.1', async () => {
   // ネット）として残す。そのため以前より短い周期にしても、常時
   // detect()を叩き続けるほどの負荷にはならない(readdir中心の軽い処理)。
   setInterval(_runStorageRefreshCycle, 10 * 1000).unref();
+  _processOverdueLoansAndSync();
+  setInterval(_processOverdueLoansAndSync, 30 * 1000).unref();
 
   setTimeout(async () => {
     if (_serialReady) {
@@ -4077,9 +5906,7 @@ server.listen(PORT, '127.0.0.1', async () => {
         slog('DEBUG', '扉状態の初期キャッシュを構築中...');
         const status = await getAllDoorStatus();
         if (status && status.doors) {
-          _doorCache = status.doors;
-          const anyOpen = Object.values(status.doors).some(v => v === 'open');
-          _lastDoorStatus = anyOpen ? 'open' : 'closed';
+          _updateDoorCache(status.doors);
           slog('DEBUG', '扉状態の初期キャッシュ完了');
         }
       } catch (e) {
@@ -4103,13 +5930,27 @@ server.listen(PORT, '127.0.0.1', async () => {
       try {
         const status = await getAllDoorStatus();
         if (status && status.doors) {
-          _doorCache = status.doors;
-          const anyOpen = Object.values(status.doors).some(v => v === 'open');
-          _lastDoorStatus = anyOpen ? 'open' : 'closed';
+          _updateDoorCache(status.doors);
         }
       } catch (e) {
-        slog('DEBUG', '定期的な扉状態の取得に失敗しました:', e.message);
+        slog('DEBUG', `定期的な扉状態の取得に失敗しました: ${e.message}`);
       }
     }
   }, 10000);
 });
+
+function _processOverdueLoansAndSync() {
+  try {
+    const result = getOperationalLDB().processOverdueLoans();
+    if (result.processed > 0) {
+      slog('INFO', `延滞を検出し、本人の貸出制限と全体の自動貸出停止を設定しました (${result.processed}件)`);
+      if (!isTestModeEnabled()) {
+        scheduleSync('updateSettings');
+        getCurrentSettings(true);
+        _broadcastSse(_getOperatingModeSsePayload());
+      }
+    }
+  } catch (e) {
+    slog('ERROR', `延滞による自動貸出停止の処理に失敗しました: ${e.message}`);
+  }
+}
